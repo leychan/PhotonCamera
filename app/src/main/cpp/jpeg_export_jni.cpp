@@ -62,8 +62,10 @@ struct EncodedJpeg {
 };
 
 EncodedJpeg encodeJpeg(JNIEnv *env, jobject bitmap, jint quality,
-                       jbyteArray icc_profile, bool is_gainmap) {
-  const char *label = is_gainmap ? "Gain map JPEG" : "JPEG 4:4:4";
+                       jbyteArray icc_profile, bool is_gainmap,
+                       bool chroma_444) {
+  const char *label = is_gainmap ? "Gain map JPEG"
+                                 : (chroma_444 ? "JPEG 4:4:4" : "JPEG 4:2:0");
   AndroidBitmapInfo info{};
   if (!bitmap ||
       AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
@@ -88,9 +90,11 @@ EncodedJpeg encodeJpeg(JNIEnv *env, jobject bitmap, jint quality,
   }
 
   const bool grayscale = info.format == ANDROID_BITMAP_FORMAT_A_8;
+  const int subsamp = grayscale ? TJSAMP_GRAY
+                                : (chroma_444 ? TJSAMP_444 : TJSAMP_420);
   if (tj3Set(encoder.get(), TJPARAM_QUALITY,
              std::clamp(static_cast<int>(quality), 1, 100)) < 0 ||
-      tj3Set(encoder.get(), TJPARAM_SUBSAMP, grayscale ? TJSAMP_GRAY : TJSAMP_444) < 0 ||
+      tj3Set(encoder.get(), TJPARAM_SUBSAMP, subsamp) < 0 ||
       tj3Set(encoder.get(), TJPARAM_OPTIMIZE, 1) < 0) {
     LOGE("%s encode failed to configure libjpeg-turbo: %s", label,
          tj3GetErrorStr(encoder.get()));
@@ -168,13 +172,16 @@ bool copyFloat3(JNIEnv *env, jfloatArray source,
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_hinnka_mycamera_gallery_Jpeg444ExportEncoder_writeNative(
     JNIEnv *env, jobject /* this */, jobject bitmap, jint output_fd,
-    jint quality, jbyteArray icc_profile, jbyteArray exif) {
+    jint quality, jbyteArray icc_profile, jbyteArray exif,
+    jboolean chroma_444) {
   try {
     if (output_fd < 0) {
       return 0;
     }
+    const bool use_444 = chroma_444 == JNI_TRUE;
     const auto encode_start = Clock::now();
-    const auto jpeg = encodeJpeg(env, bitmap, quality, icc_profile, false);
+    const auto jpeg =
+        encodeJpeg(env, bitmap, quality, icc_profile, false, use_444);
     if (!jpeg.data) {
       return 0;
     }
@@ -189,14 +196,14 @@ Java_com_hinnka_mycamera_gallery_Jpeg444ExportEncoder_writeNative(
     if ((!prefix.empty() && !photon::writeJpegToFd(output_fd, prefix.data(), prefix.size())) ||
         !photon::writeJpegToFd(output_fd, jpeg.data.get() + jpeg_offset,
                                 jpeg.size - jpeg_offset)) {
-      LOGE("JPEG 4:4:4 failed to write to output");
+      LOGE("JPEG %s failed to write to output", use_444 ? "4:4:4" : "4:2:0");
       return 0;
     }
-    LOGD("JPEG 4:4:4 timing baseEncodeMs=%lld writeMs=%lld", encode_ms,
-         elapsedMs(write_start));
+    LOGD("JPEG %s timing baseEncodeMs=%lld writeMs=%lld",
+         use_444 ? "4:4:4" : "4:2:0", encode_ms, elapsedMs(write_start));
     return static_cast<jlong>(prefix.size() + jpeg.size - jpeg_offset);
   } catch (const std::exception &error) {
-    LOGE("JPEG 4:4:4 export failed: %s", error.what());
+    LOGE("JPEG export failed: %s", error.what());
     return 0;
   }
 }
@@ -208,7 +215,8 @@ Java_com_hinnka_mycamera_gallery_Jpeg444ExportEncoder_writeJpegRNative(
     jbyteArray exif, jint base_color_gamut, jfloatArray ratio_min,
     jfloatArray ratio_max, jfloatArray gamma, jfloatArray epsilon_sdr,
     jfloatArray epsilon_hdr, jfloat display_ratio_sdr,
-    jfloat display_ratio_hdr, jboolean use_base_color_space) {
+    jfloat display_ratio_hdr, jboolean use_base_color_space,
+    jboolean chroma_444) {
   try {
     photon::JpegRGainmapMetadata metadata;
     if (output_fd < 0 ||
@@ -223,16 +231,19 @@ Java_com_hinnka_mycamera_gallery_Jpeg444ExportEncoder_writeJpegRNative(
     metadata.display_ratio_sdr = display_ratio_sdr;
     metadata.display_ratio_hdr = display_ratio_hdr;
     metadata.use_base_color_space = use_base_color_space == JNI_TRUE;
+    const bool use_444 = chroma_444 == JNI_TRUE;
 
     const auto base_start = Clock::now();
-    auto base = encodeJpeg(env, base_bitmap, quality, icc_profile, false);
+    auto base =
+        encodeJpeg(env, base_bitmap, quality, icc_profile, false, use_444);
     if (!base.data) {
       return 0;
     }
     const auto base_ms = elapsedMs(base_start);
 
     const auto gainmap_start = Clock::now();
-    const auto gainmap = encodeJpeg(env, gainmap_bitmap, gainmap_quality, nullptr, true);
+    const auto gainmap =
+        encodeJpeg(env, gainmap_bitmap, gainmap_quality, nullptr, true, true);
     if (!gainmap.data) {
       return 0;
     }

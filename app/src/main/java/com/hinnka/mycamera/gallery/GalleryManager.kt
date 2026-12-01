@@ -187,9 +187,18 @@ object GalleryManager {
         val failedCount: Int
     )
 
-    private data class PhotoExportDestination(
-        val savePath: PhotoSavePath,
-        val treeUri: String?
+    private sealed interface PhotoExportDestination {
+        data class MediaStoreDirectory(val relativePath: String) : PhotoExportDestination
+        data class DocumentTree(val treeUri: String) : PhotoExportDestination
+    }
+
+    /**
+     * 描述某批待删除照片所涉及的外部 URI 分布，便于区分 MediaStore 系统确认删除与 SAF 直接删除。
+     */
+    data class ExportedDeletePlan(
+        val mediaStoreDeleteIntent: PendingIntent?,
+        val hasMediaStoreUris: Boolean,
+        val hasDocumentUris: Boolean,
     )
 
     val processingScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -198,6 +207,15 @@ object GalleryManager {
     private val rawDngWriteMutex = Mutex()
     private class DeferredRawDngWrite(val start: CompletableDeferred<Unit>, val job: Job)
     private val deferredRawDngWrites = ConcurrentHashMap<String, DeferredRawDngWrite>()
+    private val pendingLivePhotoVideoSaves = ConcurrentHashMap<String, Deferred<Unit>>()
+
+    fun registerPendingVideoSave(photoId: String, job: Deferred<Unit>) {
+        pendingLivePhotoVideoSaves[photoId] = job
+    }
+
+    fun clearPendingVideoSave(photoId: String) {
+        pendingLivePhotoVideoSaves.remove(photoId)
+    }
     private val gainmapProducer = UnifiedGainmapProducer()
 
     @Volatile
@@ -1495,19 +1513,24 @@ object GalleryManager {
         captureInfo: CaptureInfo,
         gainmapResult: GainmapResult? = null,
         preferJpeg444: Boolean = false,
+        allowNativeEncoder: Boolean = true,
     ): Boolean {
-        if (preferJpeg444) {
+        if (allowNativeEncoder && Jpeg444ExportEncoder.isSupported) {
             val encoded = Jpeg444ExportEncoder.write(
                 bitmap = bitmap,
                 outputFile = outputFile,
                 quality = quality,
                 gainmapResult = gainmapResult,
                 captureInfo = captureInfo,
+                chroma444 = preferJpeg444,
             )
             if (encoded) {
                 return true
             }
-            PLog.w(TAG, "JPEG 4:4:4 export failed, falling back to standard JPEG")
+            PLog.w(
+                TAG,
+                "Native JPEG ${if (preferJpeg444) "4:4:4" else "4:2:0"} export failed, falling back to platform JPEG"
+            )
         }
 
         val encoded = FileOutputStream(outputFile).use { outputStream ->
@@ -1746,14 +1769,42 @@ object GalleryManager {
             .firstOrNull()
         val savePath = preferences?.photoSavePath ?: PhotoSavePath.DCIM_PHOTON
         val treeUri = preferences?.photoSaveTreeUri?.takeIf { it.isNotBlank() }
+        val defaultRelativePath = requireNotNull(PhotoSavePath.DCIM_PHOTON.relativePath)
         return if (savePath == PhotoSavePath.EXTERNAL_TREE && treeUri != null) {
-            PhotoExportDestination(savePath, treeUri)
+            val primaryRelativePath = PhotoSavePath.resolvePrimaryMediaStoreRelativePath(treeUri)
+            if (primaryRelativePath != null) {
+                PhotoExportDestination.MediaStoreDirectory(primaryRelativePath)
+            } else {
+                PhotoExportDestination.DocumentTree(treeUri)
+            }
         } else {
             if (savePath == PhotoSavePath.EXTERNAL_TREE) {
                 PLog.w(TAG, "Photo external save path selected without tree URI, falling back to MediaStore")
             }
-            PhotoExportDestination(PhotoSavePath.DCIM_PHOTON, null)
+            PhotoExportDestination.MediaStoreDirectory(defaultRelativePath)
         }
+    }
+
+    /**
+     * 将已编码的图片文件导出到当前配置的照片保存目录（供拼图等辅助功能复用同一保存策略）。
+     */
+    suspend fun exportImageFileToConfiguredPhotoStorage(
+        context: Context,
+        displayName: String,
+        mimeType: String,
+        sourceFile: File,
+        dateTaken: Long?,
+    ): Uri? = withContext(Dispatchers.IO) {
+        val destination = resolvePhotoExportDestination(context)
+        exportFileToConfiguredPhotoStorage(
+            context = context,
+            destination = destination,
+            collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            displayName = displayName,
+            mimeType = mimeType,
+            sourceFile = sourceFile,
+            dateTaken = dateTaken,
+        )
     }
 
     private fun createPhotoExportUri(
@@ -1764,18 +1815,20 @@ object GalleryManager {
         mimeType: String,
         dateTaken: Long?,
     ): Uri? {
-        return if (destination.savePath == PhotoSavePath.EXTERNAL_TREE) {
-            createPhotoExportTreeUri(context, destination.treeUri, displayName, mimeType)
-        } else {
-            val relativePath = destination.savePath.relativePath ?: PhotoSavePath.DCIM_PHOTON.relativePath
-            val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-                dateTaken?.let { put(MediaStore.MediaColumns.DATE_TAKEN, it) }
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+        return when (destination) {
+            is PhotoExportDestination.DocumentTree -> {
+                createPhotoExportTreeUri(context, destination.treeUri, displayName, mimeType)
             }
-            context.contentResolver.insert(collectionUri, contentValues)
+            is PhotoExportDestination.MediaStoreDirectory -> {
+                val contentValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, destination.relativePath)
+                    dateTaken?.let { put(MediaStore.MediaColumns.DATE_TAKEN, it) }
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                context.contentResolver.insert(collectionUri, contentValues)
+            }
         }
     }
 
@@ -1784,7 +1837,7 @@ object GalleryManager {
         destination: PhotoExportDestination,
         uri: Uri,
     ): Boolean {
-        if (destination.savePath == PhotoSavePath.EXTERNAL_TREE) return true
+        if (destination is PhotoExportDestination.DocumentTree) return true
 
         return try {
             val updatedRows = context.contentResolver.update(
@@ -1933,7 +1986,7 @@ object GalleryManager {
         return uri
     }
 
-    private fun exportJpeg444ToMediaStore(
+    private fun exportStandardJpegToMediaStore(
         context: Context,
         destination: PhotoExportDestination,
         displayName: String,
@@ -1942,6 +1995,81 @@ object GalleryManager {
         quality: Int,
         captureInfo: CaptureInfo,
         gainmapResult: GainmapResult?,
+        fallbackFile: File,
+    ): Uri? {
+        val mimeType = "image/jpeg"
+        val uri = createPhotoExportUri(
+            context = context,
+            destination = destination,
+            collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            displayName = displayName,
+            mimeType = mimeType,
+            dateTaken = dateTaken,
+        ) ?: return null
+        var published = false
+        try {
+            var encodedDirect = false
+            val elapsed = measureTimeMillis {
+                val descriptor = runCatching {
+                    context.contentResolver.openFileDescriptor(uri, "rw")
+                }.getOrNull()
+                if (descriptor != null) {
+                    encodedDirect = descriptor.use { pfd ->
+                        val fd = pfd.fileDescriptor
+                        val outputStream = FileOutputStream(fd)
+                        val wrote = writeFinalJpeg(
+                            bitmap = bitmap,
+                            outputStream = outputStream,
+                            quality = quality,
+                            gainmapResult = gainmapResult,
+                        )
+                        outputStream.flush()
+                        if (wrote) {
+                            android.system.Os.lseek(fd, 0L, android.system.OsConstants.SEEK_SET)
+                            ExifWriter.writeExif(fd, captureInfo)
+                        }
+                        wrote
+                    }
+                }
+            }
+            PLog.d(TAG, "exportPhoto direct JPEG encode and EXIF took ${elapsed}ms, success=$encodedDirect")
+            if (!encodedDirect) {
+                if (!writeExportJpeg(
+                        bitmap = bitmap,
+                        outputFile = fallbackFile,
+                        quality = quality,
+                        captureInfo = captureInfo,
+                        gainmapResult = gainmapResult,
+                        allowNativeEncoder = false,
+                    )
+                ) {
+                    return null
+                }
+                val output = context.contentResolver.openOutputStream(uri, "wt") ?: return null
+                output.use { stream -> fallbackFile.inputStream().use { it.copyTo(stream) } }
+            }
+            published = publishPhotoExportUri(context, destination, uri)
+            if (!published) return null
+            PLog.d(TAG, "Published photo export: uri=$uri, mimeType=$mimeType")
+            return uri
+        } catch (error: Exception) {
+            PLog.e(TAG, "Failed to write direct JPEG export: $uri", error)
+            return null
+        } finally {
+            if (!published) discardPhotoExportUri(context, uri)
+        }
+    }
+
+    private fun exportNativeJpegToMediaStore(
+        context: Context,
+        destination: PhotoExportDestination,
+        displayName: String,
+        dateTaken: Long,
+        bitmap: Bitmap,
+        quality: Int,
+        captureInfo: CaptureInfo,
+        gainmapResult: GainmapResult?,
+        chroma444: Boolean,
         fallbackFile: File,
     ): Uri? {
         val mimeType = "image/jpeg"
@@ -1966,13 +2094,23 @@ object GalleryManager {
                         quality = quality,
                         gainmapResult = gainmapResult,
                         captureInfo = captureInfo,
+                        chroma444 = chroma444,
                     )
                 }
             }
-            PLog.d(TAG, "exportPhoto JPEG 4:4:4 encode and write took ${elapsed}ms, success=$encoded")
+            val subsamplingLabel = if (chroma444) "4:4:4" else "4:2:0"
+            PLog.d(TAG, "exportPhoto native JPEG $subsamplingLabel encode and write took ${elapsed}ms, success=$encoded")
             if (!encoded) {
-                PLog.w(TAG, "JPEG 4:4:4 export failed, falling back to standard JPEG")
-                if (!writeExportJpeg(bitmap, fallbackFile, quality, captureInfo, gainmapResult)) {
+                PLog.w(TAG, "Native JPEG $subsamplingLabel export failed, falling back to platform JPEG")
+                if (!writeExportJpeg(
+                        bitmap = bitmap,
+                        outputFile = fallbackFile,
+                        quality = quality,
+                        captureInfo = captureInfo,
+                        gainmapResult = gainmapResult,
+                        allowNativeEncoder = false,
+                    )
+                ) {
                     return null
                 }
                 val output = context.contentResolver.openOutputStream(uri, "wt") ?: return null
@@ -2035,11 +2173,9 @@ object GalleryManager {
                 val shouldPreferJpeg444 = if (hasEncodingOverride) {
                     preferHeicExport != true && preferJpeg444Export == true
                 } else {
-                    (exportPreferences?.useJpeg444Export ?: false) && !shouldPreferHeic
+                    (exportPreferences?.useJpeg444Export ?: true) && !shouldPreferHeic
                 }
-                val exportDestination = if (metadata.usesSystemCaptureStorage) {
-                    PhotoExportDestination(PhotoSavePath.DCIM_PHOTON, null)
-                } else resolvePhotoExportDestination(context)
+                val exportDestination = resolvePhotoExportDestination(context)
                 val exportInputBitmap = bitmap
 
                 if (
@@ -2144,6 +2280,7 @@ object GalleryManager {
                 framedBitmap = outputBitmap
                 val outputGainmapResult = hdrOutput?.gainmapResult ?: gainmapResult
 
+                pendingLivePhotoVideoSaves.remove(id)?.await()
                 val videoFile = File(getPhotoDir(context, id), VIDEO_FILE)
                 val isLivePhoto = videoFile.isFile && videoFile.length() > 0L
                 if (metadata.usesSystemCaptureStorage &&
@@ -2189,9 +2326,12 @@ object GalleryManager {
                     imageWidth = outputBitmap.width,
                     imageHeight = outputBitmap.height
                 )
-                val directJpeg444 = shouldPreferJpeg444 && !isLivePhoto &&
-                    exportDestination.savePath != PhotoSavePath.EXTERNAL_TREE && Jpeg444ExportEncoder.isSupported
-                if (!directJpeg444) {
+                val directNativeJpeg = !isLivePhoto &&
+                    exportDestination is PhotoExportDestination.MediaStoreDirectory &&
+                    Jpeg444ExportEncoder.isSupported
+                val directStandardJpeg = !directNativeJpeg && !isLivePhoto &&
+                    exportDestination is PhotoExportDestination.MediaStoreDirectory
+                if (!directNativeJpeg && !directStandardJpeg) {
                     var jpegEncoded = false
                     val exportWriteElapsed = measureTimeMillis {
                         jpegEncoded = writeExportJpeg(
@@ -2219,8 +2359,21 @@ object GalleryManager {
                     }
                 }
 
-                val uri = if (directJpeg444) {
-                    exportJpeg444ToMediaStore(
+                val uri = if (directNativeJpeg) {
+                    exportNativeJpegToMediaStore(
+                        context = context,
+                        destination = exportDestination,
+                        displayName = filename,
+                        dateTaken = date,
+                        bitmap = outputBitmap,
+                        quality = photoQuality,
+                        captureInfo = captureInfo,
+                        gainmapResult = outputGainmapResult,
+                        chroma444 = shouldPreferJpeg444,
+                        fallbackFile = tempExportFile,
+                    )
+                } else if (directStandardJpeg) {
+                    exportStandardJpegToMediaStore(
                         context = context,
                         destination = exportDestination,
                         displayName = filename,
@@ -2515,9 +2668,7 @@ object GalleryManager {
                     .format(Date(dateTaken))
                 val dngSuffix = if (metadata.usesSystemCaptureStorage) "_${photoId.take(8)}" else ""
                 val dngFilename = "PhotonCamera_${timestamp}${dngSuffix}.dng"
-                val destination = if (metadata.usesSystemCaptureStorage) {
-                    PhotoExportDestination(PhotoSavePath.DCIM_PHOTON, null)
-                } else resolvePhotoExportDestination(context)
+                val destination = resolvePhotoExportDestination(context)
                 val uri = exportBytesToConfiguredPhotoStorage(
                     context = context,
                     destination = destination,
@@ -2561,9 +2712,7 @@ object GalleryManager {
                     .format(Date(dateTaken))
                 val dngSuffix = if (metadata.usesSystemCaptureStorage) "_${photoId.take(8)}" else ""
                 val dngFilename = "PhotonCamera_${timestamp}${dngSuffix}.dng"
-                val destination = if (metadata.usesSystemCaptureStorage) {
-                    PhotoExportDestination(PhotoSavePath.DCIM_PHOTON, null)
-                } else resolvePhotoExportDestination(context)
+                val destination = resolvePhotoExportDestination(context)
                 val uri = exportFileToConfiguredPhotoStorage(
                     context = context,
                     destination = destination,
@@ -2727,9 +2876,15 @@ object GalleryManager {
             check(videoInfo != null && videoInfo.width > 0 && videoInfo.height > 0 && videoInfo.durationMs > 0L) {
                 "实况视频无有效图像轨道: $photoId"
             }
-            cacheVideoFile.copyTo(videoFile, overwrite = true)
-            cacheVideoFile.delete()
-            check(saveMetadata(context, photoId, metadata.copy(presentationTimestampUs = livePhotoResult.second))) {
+            if (!cacheVideoFile.renameTo(videoFile)) {
+                cacheVideoFile.copyTo(videoFile, overwrite = true)
+                cacheVideoFile.delete()
+            }
+            checkNotNull(
+                updateMetadata(context, photoId) { current ->
+                    current.copy(presentationTimestampUs = livePhotoResult.second)
+                }
+            ) {
                 "实况视频元数据保存失败: $photoId"
             }
             return
@@ -2806,11 +2961,14 @@ object GalleryManager {
         photoQuality: Int,
     ) {
         val bokeh = renderAndSaveBokehPhoto(context, photoId, metadata, bitmap)
+        val isLivePhotoRequested = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
         var source: GainmapSourceSet? = null
         try {
-            source = photoProcessor.prepareUltraHdrSourceFromProcessedSdr(
-                context, photoId, bokeh, metadata, sharpening,
-            )
+            if (!isLivePhotoRequested) {
+                source = photoProcessor.prepareUltraHdrSourceFromProcessedSdr(
+                    context, photoId, bokeh, metadata, sharpening,
+                )
+            }
             check(exportPhoto(
                 context = context,
                 id = photoId,
@@ -3013,6 +3171,7 @@ object GalleryManager {
             val tempDngFile = File(dngFile.parentFile, "temp_${photoId}.dng")
             val tempFile = File(photoDir, "temp.jpg")
             val willExportPhoto = shouldAutoSave || metadata.usesSystemCaptureStorage
+            val isLivePhotoRequested = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
 
             val resolvedCaptureResult = captureResult
             DngCaptureDiagnostics.put("capture.cameraId", metadata.cameraId)
@@ -3182,10 +3341,11 @@ object GalleryManager {
             }
 
             val jpegRenderSettings = resolveRawJpegRenderSettings(context, updatedMetadata)
+            val needsExportHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto && !isLivePhotoRequested
             suspend fun renderPersistedDng() = processor.processForHdrSources(
                 context,
                 dngFile.absolutePath,
-                includeHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto,
+                includeHdrReference = needsExportHdrReference,
                 includeHdrSidecar = !metadata.usesSystemCaptureStorage &&
                     updatedMetadata.manualHdrEffectEnabled && supportsRawHdrSidecar(updatedMetadata),
                 aspectRatio = aspectRatio,
@@ -3267,7 +3427,7 @@ object GalleryManager {
             val inMemoryResult = if (renderMetadata != null && embeddedRenderPlan != null) {
                 processor.processDngBufferForHdrSources(
                     context = context,
-                    includeHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto,
+                    includeHdrReference = needsExportHdrReference,
                     includeHdrSidecar = !metadata.usesSystemCaptureStorage &&
                         updatedMetadata.manualHdrEffectEnabled && supportsRawHdrSidecar(updatedMetadata),
                     photonHdrRatio = preparedProfile.hdrRatio,
@@ -3368,7 +3528,11 @@ object GalleryManager {
                     rawHdrSidecar = hdrSidecarTexture, rawHdrOriginalGeneration = hdrSidecarGeneration,
                 )
             } else {
-                saveMetadata(context, photoId, updatedMetadata)
+                updateMetadata(context, photoId) { current ->
+                    updatedMetadata.copy(
+                        presentationTimestampUs = updatedMetadata.presentationTimestampUs ?: current.presentationTimestampUs,
+                    )
+                }
             }
             val archive = if (RawAdrcReplayCapture.isEnabled()) {
                 val snapshot = RawAdrcReplayCapture.takePreparedSnapshot()
@@ -3419,7 +3583,7 @@ object GalleryManager {
                 }
             }
             val bokehBitmap = renderAndSaveBokehPhoto(context, photoId, updatedMetadata, bitmap)
-            val preparedUltraHdrSource = if (updatedMetadata.manualHdrEffectEnabled && willExportPhoto) {
+            val preparedUltraHdrSource = if (needsExportHdrReference) {
                 photoProcessor.prepareUltraHdrSourceFromRawResult(
                     context = context,
                     photoId = photoId,
@@ -3445,8 +3609,8 @@ object GalleryManager {
             if (!metadata.usesSystemCaptureStorage) {
                 val sidecarSaved = saveRawHdrSidecar(photoId, photoFile, updatedMetadata, hdrSidecarTexture, hdrSidecarGeneration)
                 if (!sidecarSaved && updatedMetadata.manualHdrEffectEnabled) _detailHdrReadyEvents.tryEmit(photoId)
+                updateThumbnail(context, photoId, photoProcessor, updatedMetadata, bitmap)
             }
-            updateThumbnail(context, photoId, photoProcessor, updatedMetadata, bitmap)
             if (willExportPhoto) {
                 val jpegExported = exportPhoto(
                     context,
@@ -4152,6 +4316,7 @@ object GalleryManager {
             }
             val tempFile = File(photoDir, "temp.jpg")
             val willExportPhoto = shouldAutoSave || metadata.usesSystemCaptureStorage
+            val isLivePhotoRequested = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
 
             characteristics ?: return@withContext
             captureResult ?: return@withContext
@@ -4647,10 +4812,11 @@ object GalleryManager {
                     }
                 }
 
+                val needsExportHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto && !isLivePhotoRequested
                 suspend fun renderPersistedDng() = processor.processForHdrSources(
                     context,
                     dngFile.absolutePath,
-                    includeHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto,
+                    includeHdrReference = needsExportHdrReference,
                     includeHdrSidecar = !metadata.usesSystemCaptureStorage &&
                         updatedMetadata.manualHdrEffectEnabled && supportsRawHdrSidecar(updatedMetadata),
                     aspectRatio = aspectRatio,
@@ -4737,7 +4903,7 @@ object GalleryManager {
                     val renderStartMs = System.currentTimeMillis()
                     val inMemoryResult = processor.processDngBufferForHdrSources(
                         context = context,
-                        includeHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto,
+                        includeHdrReference = needsExportHdrReference,
                         includeHdrSidecar = !metadata.usesSystemCaptureStorage &&
                             updatedMetadata.manualHdrEffectEnabled && supportsRawHdrSidecar(updatedMetadata),
                         photonHdrRatio = dngProfilePreparation.hdrRatio,
@@ -4864,7 +5030,11 @@ object GalleryManager {
                     rawHdrSidecar = hdrSidecarTexture, rawHdrOriginalGeneration = hdrSidecarGeneration,
                 )
             } else {
-                saveMetadata(context, photoId, updatedMetadata)
+                updateMetadata(context, photoId) { current ->
+                    updatedMetadata.copy(
+                        presentationTimestampUs = updatedMetadata.presentationTimestampUs ?: current.presentationTimestampUs,
+                    )
+                }
             }
             val archive = if (RawAdrcReplayCapture.isEnabled()) {
                 val snapshot = RawAdrcReplayCapture.takePreparedSnapshot()
@@ -4913,7 +5083,7 @@ object GalleryManager {
             }
             val bokehBitmap = renderAndSaveBokehPhoto(context, photoId, updatedMetadata, bitmap)
 
-            val preparedUltraHdrSource = if (updatedMetadata.manualHdrEffectEnabled && willExportPhoto) {
+            val preparedUltraHdrSource = if (updatedMetadata.manualHdrEffectEnabled && willExportPhoto && !isLivePhotoRequested) {
                 photoProcessor.prepareUltraHdrSourceFromRawResult(
                     context = context,
                     photoId = photoId,
@@ -4942,8 +5112,8 @@ object GalleryManager {
                 if (!sidecarSaved && updatedMetadata.manualHdrEffectEnabled && dngFile.isFile) {
                     _detailHdrReadyEvents.tryEmit(photoId)
                 }
+                updateThumbnail(context, photoId, photoProcessor, updatedMetadata, bitmap)
             }
-            updateThumbnail(context, photoId, photoProcessor, updatedMetadata, bitmap)
             // Auto Save
             if (willExportPhoto) {
                 val jpegExported = exportPhoto(
@@ -5052,11 +5222,13 @@ object GalleryManager {
         val rawChromaNoiseReduction = updatedMetadata.chromaNoiseReduction
             ?: ChromaDenoiseDefaults.forRawCapture(chromaNoiseReductionValue)
         val willExportPhoto = shouldAutoSave || metadata.usesSystemCaptureStorage
+        val isLivePhotoRequested = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
+        val needsExportHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto && !isLivePhotoRequested
         val jpegRenderSettings = resolveRawJpegRenderSettings(context, updatedMetadata)
         val rawResult = RawDemosaicProcessor.getInstance().processForHdrSources(
             context,
             dngFile.absolutePath,
-            includeHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto,
+            includeHdrReference = needsExportHdrReference,
             includeHdrSidecar = !metadata.usesSystemCaptureStorage &&
                 updatedMetadata.manualHdrEffectEnabled && supportsRawHdrSidecar(updatedMetadata),
             aspectRatio = aspectRatio,
@@ -5129,11 +5301,15 @@ object GalleryManager {
                     rawHdrSidecar = hdrSidecarTexture, rawHdrOriginalGeneration = hdrSidecarGeneration,
                 )
             } else {
-                saveMetadata(context, photoId, updatedMetadata)
+                updateMetadata(context, photoId) { current ->
+                    updatedMetadata.copy(
+                        presentationTimestampUs = updatedMetadata.presentationTimestampUs ?: current.presentationTimestampUs,
+                    )
+                }
             }
             val bokehBitmap = renderAndSaveBokehPhoto(context, photoId, updatedMetadata, bitmap)
 
-            val preparedUltraHdrSource = if (updatedMetadata.manualHdrEffectEnabled && willExportPhoto) {
+            val preparedUltraHdrSource = if (needsExportHdrReference) {
                 photoProcessor.prepareUltraHdrSourceFromRawResult(
                     context = context,
                     photoId = photoId,
@@ -5157,7 +5333,9 @@ object GalleryManager {
                 result
             }
 
-            updateThumbnail(context, photoId, photoProcessor, updatedMetadata, bitmap)
+            if (!metadata.usesSystemCaptureStorage) {
+                updateThumbnail(context, photoId, photoProcessor, updatedMetadata, bitmap)
+            }
             if (willExportPhoto) {
                 exportPhoto(
                     context,
@@ -5879,18 +6057,48 @@ object GalleryManager {
         }.getOrDefault(false)
     }
 
+    private fun isDocumentUriExisting(context: Context, uri: Uri): Boolean {
+        return try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                cursor.moveToFirst()
+            } ?: false
+        } catch (_: java.io.FileNotFoundException) {
+            false
+        } catch (e: Exception) {
+            PLog.w(TAG, "Unable to verify existence of document URI: $uri", e)
+            true
+        }
+    }
+
     private fun deleteDocumentExportUri(context: Context, uri: Uri): Boolean {
-        return runCatching {
-            DocumentsContract.deleteDocument(context.contentResolver, uri)
-        }.onSuccess { deleted ->
+        return try {
+            val deleted = DocumentsContract.deleteDocument(context.contentResolver, uri)
             if (deleted) {
                 PLog.d(TAG, "Deleted exported document URI: $uri")
+                true
             } else {
-                PLog.w(TAG, "Document provider refused to delete exported URI: $uri")
+                val stillExists = isDocumentUriExisting(context, uri)
+                if (!stillExists) {
+                    PLog.d(TAG, "Exported document URI already absent: $uri")
+                    true
+                } else {
+                    PLog.w(TAG, "Document provider refused to delete exported URI: $uri")
+                    false
+                }
             }
-        }.onFailure { e ->
+        } catch (_: java.io.FileNotFoundException) {
+            PLog.d(TAG, "Exported document URI already deleted: $uri")
+            true
+        } catch (e: Exception) {
             PLog.w(TAG, "Failed to delete exported document URI: $uri", e)
-        }.getOrDefault(false)
+            !isDocumentUriExisting(context, uri)
+        }
     }
 
     private fun collectExportedDeleteUriStrings(metadata: MediaMetadata?): List<String> {
@@ -5900,11 +6108,11 @@ object GalleryManager {
             val shouldDeleteSourceUri = metadata != null &&
                 !metadata.isImported &&
                 !sourceUri.isNullOrBlank() &&
-                metadata.mediaType == MediaType.VIDEO
+                (metadata.mediaType == MediaType.VIDEO || metadata.usesSystemCaptureStorage)
             if (shouldDeleteSourceUri) {
                 add(sourceUri)
             }
-        }
+        }.distinct()
     }
 
     private fun parseDeleteUris(uriStrings: Collection<String>, logContext: String): List<Uri> {
@@ -5922,8 +6130,9 @@ object GalleryManager {
         context: Context,
         uris: Collection<Uri>,
         logContext: String
-    ): Int {
+    ): Pair<Int, Boolean> {
         var deletedCount = 0
+        var allSucceeded = true
         uris.distinctBy { it.toString() }.forEach { uri ->
             if (uri.scheme == "content" &&
                 !isMediaStoreItemUri(uri) &&
@@ -5931,27 +6140,37 @@ object GalleryManager {
             ) {
                 if (deleteDocumentExportUri(context, uri)) {
                     deletedCount++
+                } else {
+                    allSucceeded = false
                 }
             }
         }
         if (deletedCount > 0) {
             PLog.d(TAG, "Deleted $deletedCount exported document URIs for $logContext")
         }
-        return deletedCount
+        return deletedCount to allSucceeded
     }
 
-    private fun createMediaStoreDeleteRequest(
+    private fun createExportedDeletePlan(
         context: Context,
         uris: Collection<Uri>,
         logContext: String
-    ): PendingIntent? {
-        if (uris.isEmpty()) return null
+    ): ExportedDeletePlan {
+        if (uris.isEmpty()) {
+            return ExportedDeletePlan(
+                mediaStoreDeleteIntent = null,
+                hasMediaStoreUris = false,
+                hasDocumentUris = false,
+            )
+        }
 
         val mediaStoreUris = mutableListOf<Uri>()
+        var hasDocumentUris = false
         uris.distinctBy { it.toString() }.forEach { uri ->
             when {
                 isMediaStoreItemUri(uri) -> mediaStoreUris.add(uri)
                 uri.scheme == "content" && DocumentsContract.isDocumentUri(context, uri) -> {
+                    hasDocumentUris = true
                     PLog.d(TAG, "Skipping document URI in MediaStore delete request for $logContext: $uri")
                 }
                 uri.scheme == "content" -> {
@@ -5964,30 +6183,73 @@ object GalleryManager {
         }
 
         if (mediaStoreUris.isEmpty()) {
-            return null
+            return ExportedDeletePlan(
+                mediaStoreDeleteIntent = null,
+                hasMediaStoreUris = false,
+                hasDocumentUris = hasDocumentUris,
+            )
         }
 
-        return try {
-            MediaStore.createDeleteRequest(context.contentResolver, mediaStoreUris)
-        } catch (e: Exception) {
-            PLog.w(TAG, "Failed to create MediaStore delete request for $logContext", e)
+        val pendingIntent = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            PLog.w(TAG, "createDeleteRequest requires Android 11+")
             null
+        } else {
+            try {
+                MediaStore.createDeleteRequest(context.contentResolver, mediaStoreUris)
+            } catch (e: Exception) {
+                PLog.w(TAG, "Failed to create MediaStore delete request for $logContext", e)
+                null
+            }
         }
+        return ExportedDeletePlan(
+            mediaStoreDeleteIntent = pendingIntent,
+            hasMediaStoreUris = true,
+            hasDocumentUris = hasDocumentUris,
+        )
+    }
+
+    fun createDeletePlan(context: Context, uris: Collection<Uri>): ExportedDeletePlan {
+        return createExportedDeletePlan(context, uris, "exported media")
+    }
+
+    fun createDeletePlan(
+        context: Context,
+        photoId: String,
+        metadata: MediaMetadata?,
+    ): ExportedDeletePlan {
+        val exportedUris = collectExportedDeleteUriStrings(metadata)
+        if (exportedUris.isEmpty()) {
+            PLog.d(TAG, "No exported URIs to delete for photo: $photoId")
+            return ExportedDeletePlan(
+                mediaStoreDeleteIntent = null,
+                hasMediaStoreUris = false,
+                hasDocumentUris = false,
+            )
+        }
+        val uriList = parseDeleteUris(exportedUris, "photo: $photoId")
+        return createExportedDeletePlan(context, uriList, "photo: $photoId")
     }
 
     fun createDeleteRequest(context: Context, uris: Collection<Uri>): PendingIntent? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            PLog.w(TAG, "createDeleteRequest requires Android 11+")
-            return null
-        }
-        return createMediaStoreDeleteRequest(context, uris, "exported media")
+        return createDeletePlan(context, uris).mediaStoreDeleteIntent
     }
 
     suspend fun deleteExportedDocumentUris(context: Context, photoId: String): Int {
         return withContext(Dispatchers.IO) {
             val metadata = loadMetadata(context, photoId)
             val uris = parseDeleteUris(collectExportedDeleteUriStrings(metadata), "photo: $photoId")
-            deleteDocumentExportUris(context, uris, "photo: $photoId")
+            deleteDocumentExportUris(context, uris, "photo: $photoId").first
+        }
+    }
+
+    /**
+     * 删除该照片关联的所有 SAF 文档 URI，仅当全部删除成功（或原文件已不存在）时返回 true。
+     */
+    suspend fun deleteExportedDocumentUrisVerified(context: Context, photoId: String): Boolean {
+        return withContext(Dispatchers.IO) {
+            val metadata = loadMetadata(context, photoId)
+            val uris = parseDeleteUris(collectExportedDeleteUriStrings(metadata), "photo: $photoId")
+            deleteDocumentExportUris(context, uris, "photo: $photoId").second
         }
     }
 
@@ -6003,29 +6265,7 @@ object GalleryManager {
         metadata: MediaMetadata?
     ): PendingIntent? {
         return try {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                PLog.w(TAG, "createDeleteRequest requires Android 11+")
-                return null
-            }
-
-            // Photon 列表项已携带完整元数据，直接使用当前快照，避免在删除交互中
-            // 同步等待 Room 查询或 metadataMutex（例如导出正在写入元数据时）。
-            val exportedUris = collectExportedDeleteUriStrings(metadata)
-
-            if (exportedUris.isEmpty()) {
-                PLog.d(TAG, "No exported URIs to delete for photo: $photoId")
-                return null
-            }
-
-            // 将字符串 URI 转换为 Uri 对象列表，并过滤非法 URI
-            val uriList = parseDeleteUris(exportedUris, "photo: $photoId")
-
-            if (uriList.isEmpty()) {
-                return null
-            }
-
-            // 创建删除请求（会弹出系统确认对话框）
-            createMediaStoreDeleteRequest(context, uriList, "photo: $photoId")
+            createDeletePlan(context, photoId, metadata).mediaStoreDeleteIntent
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to create delete request for photo: $photoId", e)
             null

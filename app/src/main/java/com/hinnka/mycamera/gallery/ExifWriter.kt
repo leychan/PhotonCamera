@@ -69,17 +69,22 @@ object ExifWriter {
         }
     }
 
+    // Lazily cached minimal 1x1 JPEG bytes so buildExifBlock avoids allocating/compressing a Bitmap per shot.
+    private val minimalJpegTemplate: ByteArray by lazy {
+        val output = java.io.ByteArrayOutputStream(1024)
+        val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 50, output)
+        } finally {
+            bitmap.recycle()
+        }
+        output.toByteArray()
+    }
+
     fun buildExifBlock(cacheDir: File, captureInfo: CaptureInfo): ByteArray? {
         val tempFile = File(cacheDir, "temp_exif_${System.nanoTime()}.jpg")
         return try {
-            val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-            try {
-                tempFile.outputStream().use { output ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output)
-                }
-            } finally {
-                bitmap.recycle()
-            }
+            tempFile.writeBytes(minimalJpegTemplate)
             writeExif(tempFile, captureInfo)
             extractJpegExifBlock(tempFile.readBytes())
         } catch (e: Exception) {

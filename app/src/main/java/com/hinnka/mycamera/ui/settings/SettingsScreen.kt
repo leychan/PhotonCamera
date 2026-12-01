@@ -1526,8 +1526,14 @@ fun SettingsScreen(
                         )
 
                         DropdownSettingItem(
-                            title = stringResource(R.string.settings_photo_export_directory),
-                            description = stringResource(R.string.settings_photo_export_directory_description),
+                            title = stringResource(
+                                R.string.settings_storage_path_title,
+                                stringResource(R.string.settings_storage_path_photo_title_arg)
+                            ),
+                            description = stringResource(
+                                R.string.settings_storage_path_description,
+                                stringResource(R.string.settings_storage_path_photo_description_arg)
+                            ),
                             value = photoSavePathValue,
                             options = photoSavePathLabels,
                             isLoading = false,

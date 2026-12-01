@@ -492,7 +492,7 @@ class UserPreferences internal constructor(
         if (v) p[K.USE_JPEG_444_EXPORT] = false
     }
     /** 是否使用 JPEG 4:4:4 色度采样导出（与 HEIC 互斥）。 */
-    var useJpeg444Export: Boolean by stored({ p -> (p[K.USE_JPEG_444_EXPORT] ?: false) && !useHeicExport }) { p, v ->
+    var useJpeg444Export: Boolean by stored({ p -> (p[K.USE_JPEG_444_EXPORT] ?: true) && !useHeicExport }) { p, v ->
         p[K.USE_JPEG_444_EXPORT] = v
         if (v) p[K.USE_HEIC_EXPORT] = false
     }

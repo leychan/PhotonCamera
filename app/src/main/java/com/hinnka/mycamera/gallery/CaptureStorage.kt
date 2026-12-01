@@ -1,6 +1,6 @@
 package com.hinnka.mycamera.gallery
 
-/** 新拍照片只保留系统相册中的成片；历史照片继续使用原有素材与编辑流程。 */
+/** 新拍照片直接保存到已配置的目标目录并仅保留成片；历史照片继续使用原有素材与编辑流程。 */
 object CaptureStorage {
     const val MODE_KEY = "captureStorage"
     const val SYSTEM_FINAL = "systemFinal"

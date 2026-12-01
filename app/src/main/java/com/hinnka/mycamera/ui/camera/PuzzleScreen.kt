@@ -1091,20 +1091,9 @@ suspend fun saveCollage(
                 frameRenderer = frameRenderer
             )
             
-            // 3. 导出到系统 MediaStore
+            // 3. 编码临时文件、写入 EXIF 后导出到已配置的照片保存目录
             val date = System.currentTimeMillis()
             val filename = "PhotonCamera_Collage_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(date))}.jpg"
-            val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/PhotonCamera")
-            }
-            
-            val uri = context.contentResolver.insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                contentValues
-            ) ?: return@withContext false
-            
             FileOutputStream(tempExportFile).use { outputStream ->
                 finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, outputStream)
             }
@@ -1129,9 +1118,13 @@ suspend fun saveCollage(
                 )
             )
             
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                tempExportFile.inputStream().use { input -> input.copyTo(output) }
-            }
+            val uri = GalleryManager.exportImageFileToConfiguredPhotoStorage(
+                context = context,
+                displayName = filename,
+                mimeType = "image/jpeg",
+                sourceFile = tempExportFile,
+                dateTaken = date,
+            ) ?: return@withContext false
             
             // 4. 清理内存与通知刷新
             photos.forEach { it.second.recycle() }

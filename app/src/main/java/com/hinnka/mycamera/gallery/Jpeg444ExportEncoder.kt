@@ -25,6 +25,7 @@ object Jpeg444ExportEncoder {
         quality: Int,
         gainmapResult: GainmapResult? = null,
         captureInfo: CaptureInfo? = null,
+        chroma444: Boolean = true,
     ): Boolean {
         if (!isSupported || bitmap.isRecycled) return false
         val outputDirectory = outputFile.absoluteFile.parentFile ?: return false
@@ -42,13 +43,14 @@ object Jpeg444ExportEncoder {
                     quality = quality,
                     gainmapResult = gainmapResult,
                     captureInfo = captureInfo,
+                    chroma444 = chroma444,
                 )
             }
             val success = encoded && outputFile.isNonEmptyFile()
             if (!success) outputFile.delete()
             success
         } catch (error: Exception) {
-            PLog.w(TAG, "JPEG 4:4:4 output failed: ${error.message}")
+            PLog.w(TAG, "JPEG ${if (chroma444) "4:4:4" else "4:2:0"} output failed: ${error.message}")
             outputFile.delete()
             false
         }
@@ -62,6 +64,7 @@ object Jpeg444ExportEncoder {
         quality: Int,
         gainmapResult: GainmapResult? = null,
         captureInfo: CaptureInfo? = null,
+        chroma444: Boolean = true,
     ): Boolean {
         if (!isSupported || bitmap.isRecycled || outputFd < 0) return false
 
@@ -96,7 +99,7 @@ object Jpeg444ExportEncoder {
             val clampedQuality = quality.coerceIn(1, 100)
             val gainmap = gainmapResult?.gainmap
             val bytes = if (gainmap == null) {
-                writeNative(source, outputFd, clampedQuality, iccProfile, exif)
+                writeNative(source, outputFd, clampedQuality, iccProfile, exif, chroma444)
             } else {
                 writeJpegR(
                     baseBitmap = source,
@@ -105,18 +108,19 @@ object Jpeg444ExportEncoder {
                     quality = clampedQuality,
                     iccProfile = iccProfile,
                     exif = exif,
+                    chroma444 = chroma444,
                 )
             }
             val success = bytes > 0
             PLog.d(
                 TAG,
-                "JPEG 4:4:4 export encode result=$success, " +
+                "JPEG ${if (chroma444) "4:4:4" else "4:2:0"} export encode result=$success, " +
                     "size=${source.width}x${source.height}, gainmap=${gainmap != null}, " +
                     "bytes=$bytes"
             )
             success
         } catch (error: Throwable) {
-            PLog.w(TAG, "JPEG 4:4:4 export encode failed: ${error.message}")
+            PLog.w(TAG, "JPEG ${if (chroma444) "4:4:4" else "4:2:0"} export encode failed: ${error.message}")
             false
         } finally {
             encoderBitmap?.recycle()
@@ -136,6 +140,7 @@ object Jpeg444ExportEncoder {
         quality: Int,
         iccProfile: ByteArray?,
         exif: ByteArray?,
+        chroma444: Boolean,
     ): Long {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             return 0
@@ -185,6 +190,7 @@ object Jpeg444ExportEncoder {
                 displayRatioSdr = gainmap.minDisplayRatioForHdrTransition,
                 displayRatioHdr = gainmap.displayRatioForFullHdr,
                 useBaseColorSpace = true,
+                chroma444 = chroma444,
             )
         } finally {
             convertedContents?.recycle()
@@ -208,6 +214,7 @@ object Jpeg444ExportEncoder {
         displayRatioSdr: Float,
         displayRatioHdr: Float,
         useBaseColorSpace: Boolean,
+        chroma444: Boolean,
     ): Long
 
     private external fun isJpegRNative(path: String): Boolean
@@ -218,6 +225,7 @@ object Jpeg444ExportEncoder {
         quality: Int,
         iccProfile: ByteArray?,
         exif: ByteArray?,
+        chroma444: Boolean,
     ): Long
 
     private fun buildIccProfile(colorSpace: ColorSpace): ByteArray? {

@@ -1734,18 +1734,22 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             .getOrNull(currentPhotoIndex)
     }
 
+    private suspend fun getDeletePlan(photo: MediaData): GalleryManager.ExportedDeletePlan {
+        val context = getApplication<Application>()
+        return withContext(Dispatchers.IO) {
+            GalleryManager.awaitDeferredRawDng(photo.id)
+            val metadata = GalleryManager.loadMetadata(context, photo.id) ?: photo.metadata
+            GalleryManager.createDeletePlan(context, photo.id, metadata)
+        }
+    }
+
     /**
      * 获取删除系统相册照片的请求 PendingIntent（用于 Android 11+）
      *
      * @return PendingIntent 如果有导出的照片需要删除，返回 PendingIntent；否则返回 null
      */
     private suspend fun getDeleteRequest(photo: MediaData): android.app.PendingIntent? {
-        val context = getApplication<Application>()
-        return withContext(Dispatchers.IO) {
-            GalleryManager.awaitDeferredRawDng(photo.id)
-            val metadata = GalleryManager.loadMetadata(context, photo.id) ?: photo.metadata
-            GalleryManager.createDeleteRequest(context, photo.id, metadata)
-        }
+        return getDeletePlan(photo).mediaStoreDeleteIntent
     }
 
     /**
@@ -1783,7 +1787,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             // Android 11+: 在 IO 线程筛选 URI 并创建系统删除请求。
-            val pendingIntent = getDeleteRequest(photo)
+            val deletePlan = getDeletePlan(photo)
+            val pendingIntent = deletePlan.mediaStoreDeleteIntent
 
             if (pendingIntent != null) {
                 // 有导出的照片，需要用户确认
@@ -1791,7 +1796,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 deletePendingIntent = pendingIntent
                 PLog.d(TAG, "Set delete pending intent for photo ${photo.id}")
             } else {
-                if (photo.isFinalizedCapture) {
+                if (photo.isFinalizedCapture && deletePlan.hasMediaStoreUris) {
                     PLog.e(TAG, "Cannot delete finalized photo without a system delete request: ${photo.id}")
                     return@launch
                 }
@@ -1812,7 +1817,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val context = getApplication<Application>()
             val success = withContext(Dispatchers.IO) {
                 if (deleteExportedDocuments) {
-                    GalleryManager.deleteExportedDocumentUris(context, photo.id)
+                    if (photo.isFinalizedCapture) {
+                        val documentsDeleted = GalleryManager.deleteExportedDocumentUrisVerified(context, photo.id)
+                        if (!documentsDeleted) {
+                            PLog.e(TAG, "Failed to delete exported SAF document for finalized photo: ${photo.id}")
+                            return@withContext false
+                        }
+                    } else {
+                        GalleryManager.deleteExportedDocumentUris(context, photo.id)
+                    }
                 }
                 GalleryManager.deletePhotoOnly(context, photo.id)
             }
@@ -2006,19 +2019,20 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
             if (allExportedUris.isNotEmpty()) {
                 // MediaStore 导出项需要系统确认；SAF 文档会在最终删除时直接处理
-                val pendingIntent = withContext(Dispatchers.IO) {
-                    GalleryManager.createDeleteRequest(context, allExportedUris)
+                val deletePlan = withContext(Dispatchers.IO) {
+                    GalleryManager.createDeletePlan(context, allExportedUris)
                 }
+                val pendingIntent = deletePlan.mediaStoreDeleteIntent
                 if (pendingIntent != null) {
                     pendingDeletePhotos = toDelete
                     batchDeletePendingIntent = pendingIntent
                     PLog.d(TAG, "Set batch delete pending intent for ${toDelete.size} photos")
                 } else {
-                    if (toDelete.any { it.isFinalizedCapture }) {
+                    if (deletePlan.hasMediaStoreUris && toDelete.any { it.isFinalizedCapture }) {
                         PLog.e(TAG, "Cannot delete finalized photos without a system delete request")
                         return@launch
                     }
-                    // 没有需要系统确认的 MediaStore 项，直接删除应用内照片
+                    // 没有需要系统确认的 MediaStore 项，直接删除 SAF 文档和应用内照片
                     deleteBatchPhotosOnlyInternal(toDelete, deleteExportedDocuments = true)
                 }
             } else {
@@ -2043,7 +2057,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             withContext(Dispatchers.IO) {
                 photos.forEach { photo ->
                     if (deleteExportedDocuments) {
-                        GalleryManager.deleteExportedDocumentUris(context, photo.id)
+                        if (photo.isFinalizedCapture) {
+                            val documentsDeleted = GalleryManager.deleteExportedDocumentUrisVerified(context, photo.id)
+                            if (!documentsDeleted) {
+                                PLog.e(TAG, "Failed to delete exported SAF document for finalized photo: ${photo.id}")
+                                return@forEach
+                            }
+                        } else {
+                            GalleryManager.deleteExportedDocumentUris(context, photo.id)
+                        }
                     }
                     val success = GalleryManager.deletePhotoOnly(context, photo.id)
                     if (success) {

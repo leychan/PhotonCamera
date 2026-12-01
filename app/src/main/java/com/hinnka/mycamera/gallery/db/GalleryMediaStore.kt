@@ -5,6 +5,7 @@ import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.MediaStore
 import androidx.core.net.toUri
@@ -412,25 +413,45 @@ object GalleryMediaStore {
             var finalHeight = height
             var finalMimeType = mimeType ?: "image/jpeg"
             try {
-                context.contentResolver.query(
-                    finalUri,
-                    arrayOf(
-                        MediaStore.MediaColumns.DISPLAY_NAME,
-                        MediaStore.MediaColumns.SIZE,
-                        MediaStore.MediaColumns.WIDTH,
-                        MediaStore.MediaColumns.HEIGHT,
-                        MediaStore.MediaColumns.MIME_TYPE,
-                        MediaStore.MediaColumns.IS_TRASHED
-                    ),
-                    null, null, null
-                )?.use { cursor ->
-                    if (!cursor.moveToFirst()) return null
-                    if (cursor.getInt(5) != 0) return null
-                    finalName = cursor.getString(0) ?: finalName
-                    finalSize = cursor.getLong(1)
-                    finalWidth = cursor.getInt(2).takeIf { it > 0 } ?: finalWidth
-                    finalHeight = cursor.getInt(3).takeIf { it > 0 } ?: finalHeight
-                    finalMimeType = cursor.getString(4) ?: finalMimeType
+                if (finalUri.scheme == "content" && finalUri.authority == MediaStore.AUTHORITY) {
+                    context.contentResolver.query(
+                        finalUri,
+                        arrayOf(
+                            MediaStore.MediaColumns.DISPLAY_NAME,
+                            MediaStore.MediaColumns.SIZE,
+                            MediaStore.MediaColumns.WIDTH,
+                            MediaStore.MediaColumns.HEIGHT,
+                            MediaStore.MediaColumns.MIME_TYPE,
+                            MediaStore.MediaColumns.IS_TRASHED
+                        ),
+                        null, null, null
+                    )?.use { cursor ->
+                        if (!cursor.moveToFirst()) return null
+                        if (!cursor.isNull(5) && cursor.getInt(5) != 0) return null
+                        finalName = cursor.getString(0) ?: finalName
+                        finalSize = cursor.getLong(1)
+                        finalWidth = cursor.getInt(2).takeIf { it > 0 } ?: finalWidth
+                        finalHeight = cursor.getInt(3).takeIf { it > 0 } ?: finalHeight
+                        finalMimeType = cursor.getString(4) ?: finalMimeType
+                    }
+                } else if (DocumentsContract.isDocumentUri(context, finalUri)) {
+                    // SAF 文档 URI 仅支持标准文档列，宽高沿用导出时记录的元数据
+                    context.contentResolver.query(
+                        finalUri,
+                        arrayOf(
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_SIZE,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        ),
+                        null, null, null
+                    )?.use { cursor ->
+                        if (!cursor.moveToFirst()) return null
+                        finalName = cursor.getString(0) ?: finalName
+                        if (!cursor.isNull(1)) {
+                            finalSize = cursor.getLong(1)
+                        }
+                        finalMimeType = cursor.getString(2) ?: finalMimeType
+                    }
                 }
             } catch (_: java.io.FileNotFoundException) {
                 return null
