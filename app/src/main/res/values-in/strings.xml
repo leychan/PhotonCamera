@@ -6,6 +6,9 @@
     <string name="settings">Pengaturan</string>
     <string name="flash">Lampu Kilat</string>
     <string name="timer">Timer</string>
+    <string name="capture_mode_ultra_high_resolution">Ultra HD</string>
+    <string name="camera_ultra_high_resolution_retry">Pemotretan Ultra HD tidak selesai. Tekan tombol rana lagi.</string>
+    <string name="camera_ultra_high_resolution_unavailable">Ultra HD tidak tersedia untuk lensa ini. Kamera telah kembali ke resolusi standar.</string>
     <string name="histogram">Histogram</string>
     <string name="back">Kembali</string>
     
@@ -26,6 +29,12 @@
     <string name="share">Bagikan</string>
     <string name="delete">Hapus</string>
     <string name="export">Ekspor</string>
+    <string name="film_lut_generate">Simpan sebagai filter foto</string>
+    <string name="film_lut_generate_description">Simpan warna dan tonalitas %1$s saat ini sebagai filter foto. Butiran film, halasi, difusi, dan efek spasial lainnya akan dihilangkan.</string>
+    <string name="film_lut_generate_action_description">Tambahkan tampilan film saat ini ke pustaka filter</string>
+    <string name="film_lut_generate_progress">Membuat filter…</string>
+    <string name="film_lut_generate_success">Filter ditambahkan ke pustaka</string>
+    <string name="film_lut_generate_failed">Gagal membuat filter</string>
     <string name="export_video_select_resolution">Pilih resolusi ekspor</string>
     <string name="export_video_resolution_original">Resolusi asli</string>
     <string name="export_video_resolution_8k">8K</string>
@@ -66,6 +75,8 @@
     <string name="none">Tidak ada</string>
     <string name="show_app_branding">Tampilkan Branding Aplikasi</string>
     <string name="import_photo">Impor</string>
+    <string name="import_from_photo_library">Galeri Foto</string>
+    <string name="import_from_files">File</string>
     <string name="watermark_adjustment">Penyesuaian Tanda Air</string>
     <string name="logo">LOGO</string>
     <string name="text_content">Konten Teks</string>
@@ -88,7 +99,10 @@
     <string name="settings_level_description">Tampilkan indikator level horizontal saat memotret</string>
     <string name="settings_grid_lines">Garis Kisi</string>
     <string name="settings_grid_description">Tampilkan garis kisi untuk komposisi</string>
+    <string name="settings_focus_magnifier">Pembesar Fokus Manual</string>
+    <string name="settings_focus_magnifier_description">Tampilkan tampilan tengah yang diperbesar di atas jendela bidik saat memfokuskan secara manual</string>
     <string name="settings_grid_style">Gaya Kisi</string>
+    <string name="grid_style_off">Nonaktif</string>
     <string name="grid_style_thirds">Aturan Sepertiga</string>
     <string name="grid_style_diagonals">Diagonal</string>
     <string name="grid_style_golden_ratio">Rasio Emas</string>
@@ -249,6 +263,8 @@
     <string name="delete_category_title">Hapus Kategori</string>
     <string name="delete_category_message">Apakah Anda yakin ingin menghapus kategori \"%s\"? LUT di bawah kategori ini akan diatur ulang ke tidak berkategori.</string>
     <string name="built_in">Bawaan</string>
+    <string name="lut_category_digital">Digital</string>
+    <string name="lut_category_film">Film</string>
     <string name="custom">Kustom</string>
     <string name="input_curve">Kurva Input</string>
     
@@ -276,6 +292,7 @@
     <string name="refresh_success">Pratinjau disegarkan</string>
     <string name="refresh_failed">Gagal menyegarkan pratinjau</string>
     <string name="settings_dro_mode">Pengoptimal Rentang Dinamis RAW (DRO)</string>
+    <string name="settings_raw_adaptive_exposure_mode">Pengoptimalan rentang dinamis</string>
     <string name="settings_dro_off">Mati</string>
     <string name="settings_dro_dr100">DR100</string>
     <string name="settings_dro_dr200">DR200</string>
@@ -283,8 +300,8 @@
     <string name="settings_use_p010">P010 (10-bit YUV)</string>
     <string name="settings_use_p010_description">Aktifkan output YUV 10-bit untuk presisi data gambar yang lebih baik. Efektif pada perangkat yang didukung saat RAW dinonaktifkan.</string>
     <string name="settings_raw_color_engine_hncs_description">Hasselblad Natural Colour Solution: sistem manajemen warna yang dikembangkan secara independen oleh Hasselblad</string>
-    <string name="settings_raw_max_default_sharpening">Penajaman HDR+ default</string>
-    <string name="settings_raw_max_default_sharpening_description">Penajaman yang diterapkan secara default saat memproses tangkapan HDR+.</string>
+    <string name="settings_raw_max_default_sharpening">Penajaman bawaan</string>
+    <string name="settings_raw_max_default_sharpening_description">Atur tingkat penajaman yang diterapkan saat memproses foto.</string>
     <string name="preset_import">Impor Preset</string>
     <string name="preset_export">Ekspor Preset</string>
     <string name="preset_import_success">%1$d preset berhasil diimpor</string>
@@ -352,15 +369,16 @@
     <string name="settings_raw_color_engine_fotufilm">Fotufilm</string>
     <string name="settings_raw_color_engine_fotufilm_description">Simulasi film berbasis fisika yang lengkap: eksposur spektral, pengembangan, butiran, halasi, dan cetak, dengan kontrol lab dan cetak yang lengkap.</string>
     <string name="settings_raw_canon_color_matrix">Matriks warna</string>
-    <string name="settings_raw_canon_color_matrix_description">Pilih matriks warna perangkat pengambilan gambar atau EOS R5 untuk kalibrasi warna RAW.</string>
+    <string name="settings_raw_canon_color_matrix_description">Pilih matriks warna kamera yang digunakan atau matriks EOS R5 untuk mengoreksi warna.</string>
     <string name="settings_raw_canon_color_matrix_device">Default</string>
     <string name="settings_raw_canon_color_matrix_r5">EOS R5</string>
     <string name="settings_raw_leica_color_matrix">Matriks warna</string>
-    <string name="settings_raw_leica_color_matrix_description">Pilih matriks warna perangkat pengambilan gambar atau M9 untuk kalibrasi warna RAW.</string>
+    <string name="settings_raw_leica_color_matrix_description">Pilih matriks warna kamera yang digunakan atau matriks M9 untuk mengoreksi warna.</string>
     <string name="settings_raw_leica_color_matrix_device">Default</string>
     <string name="settings_raw_leica_color_matrix_m9">M9</string>
     <string name="camera_focus_point_label">Fokus</string>
     <string name="camera_metering_point_label">Pengukuran</string>
+    <string name="spektrafilm_section_film">Eksposur dan pencucian film</string>
     <!-- Fotufilm controls -->
     <string name="fotufilm_section_filmStock">Film</string>
     <string name="fotufilm_section_filmGrain">Butiran</string>
@@ -486,4 +504,12 @@
     <string name="fotufilm_value_minutes">%1$s mnt</string>
     <string name="fotufilm_value_years">%1$s thn</string>
     <!-- /Fotufilm controls -->
+    <string name="save_as_preset">Simpan sebagai preset</string>
+    <string name="frequent_filters">Sering digunakan</string>
+    <string name="camera_looks_more">Lainnya</string>
+    <string name="camera_looks_collapse">Ciutkan</string>
+    <string name="preset_revert">Pulihkan</string>
+    <string name="camera_white_balance_auto">Otomatis</string>
+    <string name="settings_raw_preview_stream">Aliran pratinjau</string>
+    <string name="settings_raw_preview_stream_description">Sumber gambar untuk jendela bidik dalam mode Pro standar. Foto RAW tetap dapat diambil dengan pratinjau YUV.</string>
 </resources>

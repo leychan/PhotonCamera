@@ -9,7 +9,6 @@ import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
-import android.hardware.camera2.TotalCaptureResult
 import android.media.Image
 import android.os.Build
 import android.os.Handler
@@ -83,7 +82,6 @@ class StabilizationImage internal constructor(
 }
 
 private data class CameraCalibration(
-    val cameraId: String,
     val activeArray: Rect,
     val preCorrectionActiveArray: Rect,
     val physicalSizeMm: SizeF,
@@ -102,6 +100,7 @@ private data class FrameMetadata(
     val rollingShutterSkewNs: Long,
     val cropRegion: Rect,
     val focalLengthMm: Float,
+    val opticallyInverted: Boolean,
 )
 
 private data class GyroSample(
@@ -224,7 +223,8 @@ class RealtimeStabilizationCoordinator(context: Context) {
     private var calibration: CameraCalibration? = null
 
     @Volatile
-    private var externalLensStabilizationConfig = ExternalLensStabilizationConfig.Disabled
+    internal var externalLensStabilizationConfig = ExternalLensStabilizationConfig.Disabled
+        private set
 
     @Volatile
     private var gyroSourceReady = false
@@ -247,6 +247,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
     private var resultSequence = 0L
     private var boundaryCount = 0L
     private var nativeFrameAttemptCount = 0L
+    private var currentCaptureRequestGeneration = -1L
     private var captureResultCount = 0L
     private var consecutiveHalStabilizationConflictCount = 0
     private var rawGyroCallbackCount = 0L
@@ -281,7 +282,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
             if (normalized.isEnabled) {
                 "MGC external lens stabilization enabled: " +
                     "camera=${normalized.physicalCameraId}, " +
-                    "magnification=${normalized.magnification}x"
+                    "magnification=${normalized.magnification}x, inverted=${normalized.inverted}"
             } else {
                 "MGC external lens stabilization disabled"
             },
@@ -392,7 +393,6 @@ class RealtimeStabilizationCoordinator(context: Context) {
             nominalLensIntrinsics != null &&
             resultKeyNames.contains(CaptureResult.STATISTICS_LENS_INTRINSICS_SAMPLES.name)
         calibration = CameraCalibration(
-            cameraId = cameraId,
             activeArray = Rect(activeArray),
             preCorrectionActiveArray = Rect(
                 characteristics.get(
@@ -427,22 +427,17 @@ class RealtimeStabilizationCoordinator(context: Context) {
 
     fun submitCaptureResult(
         result: CaptureResult,
+        captureRequestGeneration: Long,
+        cameraId: String,
+        physicalResult: CaptureResult?,
+        externalLens: ExternalLensStabilizationConfig,
         request: CaptureRequest? = null,
-        outputPhysicalCameraId: String? = null,
     ) {
-        val totalResult = result as? TotalCaptureResult
-        val resultPhysicalCameraId = outputPhysicalCameraId
-            ?: totalResult?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-        val physicalResult = resultPhysicalCameraId?.let {
-            totalResult?.physicalCameraResults?.get(it)
-        }
         fun <T> value(key: CaptureResult.Key<T>): T? =
             physicalResult?.get(key) ?: result.get(key)
 
         val currentCalibration = calibration ?: return
-        val stabilizationCameraId = resultPhysicalCameraId ?: currentCalibration.cameraId
-        val externalMagnification = externalLensStabilizationConfig
-            .magnificationFor(stabilizationCameraId)
+        val externalMagnification = externalLens.magnificationFor(cameraId)
         val timestampNs = value(CaptureResult.SENSOR_TIMESTAMP) ?: return
         val reportedFocalLengthMm = value(CaptureResult.LENS_FOCAL_LENGTH)
             ?.coerceAtLeast(0f) ?: 0f
@@ -457,6 +452,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
             cropRegion = value(CaptureResult.SCALER_CROP_REGION)?.let(::Rect)
                 ?: Rect(currentCalibration.activeArray),
             focalLengthMm = reportedFocalLengthMm * externalMagnification,
+            opticallyInverted = externalLens.isInvertedFor(cameraId),
         )
         val oisSamples = value(CaptureResult.STATISTICS_OIS_SAMPLES).orEmpty()
         val dynamicLensIntrinsics = if (
@@ -468,6 +464,11 @@ class RealtimeStabilizationCoordinator(context: Context) {
             emptyList()
         }
         synchronized(lock) {
+            if (currentCaptureRequestGeneration != captureRequestGeneration) {
+                currentCaptureRequestGeneration = captureRequestGeneration
+                captureResultCount = 0L
+                consecutiveHalStabilizationConflictCount = 0
+            }
             captureResultCount += 1L
             val requestedVideoStabilization = request?.get(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
@@ -545,9 +546,10 @@ class RealtimeStabilizationCoordinator(context: Context) {
                 PLog.i(
                     TAG,
                     "MGC CaptureResult #$captureResultCount: ts=$timestampNs, " +
-                        "camera=$stabilizationCameraId, " +
+                        "camera=$cameraId, " +
                         "reportedFocal=$reportedFocalLengthMm, " +
                         "externalMagnification=$externalMagnification, " +
+                        "opticallyInverted=${metadata.opticallyInverted}, " +
                         "effectiveFocal=${metadata.focalLengthMm}, " +
                         "requestedVideoStabilization=" +
                         requestedVideoStabilization +
@@ -624,7 +626,9 @@ class RealtimeStabilizationCoordinator(context: Context) {
                 height = image.height,
                 pendingSessionIds = activeSessions.keys.toMutableSet(),
             )
-            trimBufferedImagesLocked()
+            // ImageReader bounds the number of physical images. Preserve each recording
+            // consumer's FIFO lease; if it falls behind, reader capacity applies backpressure
+            // instead of evicting images whose timestamped results are still needed.
             onFrameBoundaryLocked(timestampNs)
         }
     }
@@ -666,6 +670,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
         if (sameConfig) {
             activeSessions[sessionId] = onFrameAvailable
             activeSessionCount = activeSessions.size
+            PLog.i(TAG, "MGC consumer registered: session=$sessionId, active=$activeSessionCount")
             return resultSequence
         }
 
@@ -727,7 +732,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
         }
         activeSessions[sessionId] = onFrameAvailable
         activeSessionCount = activeSessions.size
-        PLog.i(TAG, "MGC htd feeder started with gyro=${sensor.name}")
+        PLog.i(TAG, "MGC htd feeder started with gyro=${sensor.name}, session=$sessionId, active=$activeSessionCount")
         resultSequence
     }
 
@@ -738,6 +743,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
             bufferedImages.values.forEach { it.pendingSessionIds.remove(sessionId) }
             closeFullyConsumedImagesLocked()
             activeSessionCount = activeSessions.size
+            PLog.i(TAG, "MGC consumer released: session=$sessionId, active=$activeSessionCount, bufferedImages=${bufferedImages.size}")
             if (activeSessionCount > 0) return
             sensorManager.unregisterListener(sensorListener)
             sensorThread?.quitSafely()
@@ -768,6 +774,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
         resultSequence = 0L
         boundaryCount = 0L
         nativeFrameAttemptCount = 0L
+        currentCaptureRequestGeneration = -1L
         captureResultCount = 0L
         consecutiveHalStabilizationConflictCount = 0
         rawGyroCallbackCount = 0L
@@ -895,6 +902,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
                 TAG,
                 "MGC feeder state: boundary#$boundaryCount=$currentBoundaryNs, " +
                     "queuedBoundaries=${frameBoundaries.size}, metadata=${frameMetadata.size}, " +
+                    "bufferedImages=${bufferedImages.size}, " +
                     "pendingGyro=${pendingGyroSamples.size}, " +
                     "gyroLagMs=${timestampLagMs(currentBoundaryNs, lastProcessedGyroTimestampNs)}" +
                     "(dead=$gyroDead), " +
@@ -958,6 +966,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
                     nominalLensIntrinsics = currentCalibration.nominalLensIntrinsics,
                     physicalSensorWidthMm = currentCalibration.physicalSizeMm.width,
                     focalLengthMm = metadata.focalLengthMm,
+                    opticallyInverted = metadata.opticallyInverted,
                 ),
             )
             if (nativeFrameAttemptCount <= 3L || nativeFrameAttemptCount % 30L == 0L) {
@@ -1033,22 +1042,6 @@ class RealtimeStabilizationCoordinator(context: Context) {
         }
     }
 
-    private fun trimBufferedImagesLocked() {
-        while (bufferedImages.size > MAX_BUFFERED_STABILIZATION_IMAGES) {
-            val oldestEntry = bufferedImages.entries.firstOrNull {
-                it.value.acquiredLeaseCount == 0
-            } ?: return
-            val oldestTimestamp = oldestEntry.key
-            val oldest = bufferedImages.remove(oldestTimestamp) ?: continue
-            oldest.image.close()
-            PLog.w(
-                TAG,
-                "MGC YUV queue overflow; dropping source image $oldestTimestamp " +
-                    "before native result, queued=${bufferedImages.size}",
-            )
-        }
-    }
-
     private fun closeFullyConsumedImagesLocked() {
         val iterator = bufferedImages.entries.iterator()
         while (iterator.hasNext()) {
@@ -1111,7 +1104,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
         @Synchronized
         fun dequeueFrame(): StabilizationFrame? = dequeueFrameThrough(Long.MAX_VALUE)
 
-        /** Photo preview presents the freshest pose; recording keeps the sequential API. */
+        /** Preview presents the freshest pose; recording keeps the sequential API. */
         @Synchronized
         fun dequeueLatestFrame(): StabilizationFrame? {
             if (!active) return null
@@ -1221,7 +1214,6 @@ internal fun remapMgcGyroForTest(
     frontFacing: Boolean,
 ): Triple<Double, Double, Double> {
     val calibration = CameraCalibration(
-        cameraId = "test",
         activeArray = Rect(0, 0, 1, 1),
         preCorrectionActiveArray = Rect(0, 0, 1, 1),
         physicalSizeMm = SizeF(1f, 1f),

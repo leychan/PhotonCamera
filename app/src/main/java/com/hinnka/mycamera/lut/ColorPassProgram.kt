@@ -8,7 +8,6 @@ internal data class ColorPassLocations(
     val uMVPMatrixLocation: Int,
     val uSTMatrixLocation: Int,
     val uCameraTextureLocation: Int,
-    val uEnginePreviewLutLocation: Int,
     val uLutTextureLocation: Int,
     val uLutSizeLocation: Int,
     val uLutIntensityLocation: Int,
@@ -30,6 +29,7 @@ internal data class ColorPassLocations(
     val uVibranceLocation: Int,
     val uHighlightsLocation: Int,
     val uShadowsLocation: Int,
+    val uToneBaseOnlyLocation: Int,
     val uSharpeningLocation: Int,
     val uFilmGrainLocation: Int,
     val uFilmGrainSeedLocation: Int,
@@ -57,8 +57,14 @@ internal data class ColorPassLocations(
     val uTexelSizeLocation: Int,
     val uCurveTextureLocation: Int,
     val uCurveEnabledLocation: Int,
+    val uPreviewBlurLocation: Int,
+    val uPreviewClarityLocation: Int,
+    val uPreviewSoftLightLocation: Int,
+    val uPreviewBloomLocation: Int,
+    val uPreviewRedHalationLocation: Int,
     val aPositionLocation: Int,
     val aTexCoordLocation: Int,
+    val previewBlur: Boolean,
 )
 
 internal class PreviewColorProgramCache {
@@ -115,7 +121,6 @@ internal class PreviewColorProgramCache {
             uMVPMatrixLocation = GLES30.glGetUniformLocation(program, "uMVPMatrix"),
             uSTMatrixLocation = GLES30.glGetUniformLocation(program, "uSTMatrix"),
             uCameraTextureLocation = GLES30.glGetUniformLocation(program, "uCameraTexture"),
-            uEnginePreviewLutLocation = GLES30.glGetUniformLocation(program, "uEnginePreviewLut"),
             uLutTextureLocation = GLES30.glGetUniformLocation(program, "uLutTexture"),
             uLutSizeLocation = GLES30.glGetUniformLocation(program, "uLutSize"),
             uLutIntensityLocation = GLES30.glGetUniformLocation(program, "uLutIntensity"),
@@ -137,6 +142,7 @@ internal class PreviewColorProgramCache {
             uVibranceLocation = GLES30.glGetUniformLocation(program, "uVibrance"),
             uHighlightsLocation = GLES30.glGetUniformLocation(program, "uHighlights"),
             uShadowsLocation = GLES30.glGetUniformLocation(program, "uShadows"),
+            uToneBaseOnlyLocation = GLES30.glGetUniformLocation(program, "uToneBaseOnly"),
             uSharpeningLocation = GLES30.glGetUniformLocation(program, "uSharpening"),
             uFilmGrainLocation = GLES30.glGetUniformLocation(program, "uFilmGrain"),
             uFilmGrainSeedLocation = GLES30.glGetUniformLocation(program, "uFilmGrainSeed"),
@@ -167,8 +173,14 @@ internal class PreviewColorProgramCache {
             uTexelSizeLocation = GLES30.glGetUniformLocation(program, "uTexelSize"),
             uCurveTextureLocation = GLES30.glGetUniformLocation(program, "uCurveTexture"),
             uCurveEnabledLocation = GLES30.glGetUniformLocation(program, "uCurveEnabled"),
+            uPreviewBlurLocation = GLES30.glGetUniformLocation(program, "uPreviewBlur"),
+            uPreviewClarityLocation = GLES30.glGetUniformLocation(program, "uPreviewClarity"),
+            uPreviewSoftLightLocation = GLES30.glGetUniformLocation(program, "uPreviewSoftLight"),
+            uPreviewBloomLocation = GLES30.glGetUniformLocation(program, "uPreviewBloom"),
+            uPreviewRedHalationLocation = GLES30.glGetUniformLocation(program, "uPreviewRedHalation"),
             aPositionLocation = GLES30.glGetAttribLocation(program, "aPosition"),
             aTexCoordLocation = GLES30.glGetAttribLocation(program, "aTexCoord"),
+            previewBlur = variant.includePreviewBlur,
         )
     }
 

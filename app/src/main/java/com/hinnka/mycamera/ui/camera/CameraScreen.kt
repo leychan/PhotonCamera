@@ -1,15 +1,39 @@
 package com.hinnka.mycamera.ui.camera
 
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.LaunchedEffect
+import kotlin.math.abs
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.foundation.layout.offset
+import com.hinnka.mycamera.ui.prefs.rememberUserPreferencesRepository
+import com.hinnka.mycamera.data.UserPreferences
+import com.hinnka.mycamera.ui.prefs.rememberPreference
+import com.hinnka.mycamera.ui.prefs.preferenceValue
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraMetadata
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -31,6 +55,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.paint
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -47,10 +72,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Constraints
@@ -66,9 +95,12 @@ import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.ui.theme.accentContentColor
 import com.hinnka.mycamera.MyCameraApplication
 import com.hinnka.mycamera.R
+import com.hinnka.mycamera.lut.PresetThumbnailInput
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.CameraState
 import com.hinnka.mycamera.camera.FocusPointSource
+import com.hinnka.mycamera.camera.LensType
+import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.camera.PhotoCaptureProgress
 import com.hinnka.mycamera.data.CaptureButtonStyle
 import com.hinnka.mycamera.data.DevelopAnimationStyle
@@ -109,8 +141,12 @@ enum class ActivePanel {
 private enum class CameraShootingMode {
     PROFESSIONAL,
     PHOTO,
+    ULTRA_HIGH_RESOLUTION,
     VIDEO
 }
+
+private val CameraState.canChangeUltraHighResolutionMode: Boolean
+    get() = isPreviewActive && !isCapturing && !isCapturingLivePhoto && countdownValue == 0
 
 private const val InitialPreviewTransitionDelayMillis = 150L
 private const val PreviewTransitionRevealDurationMillis = 800
@@ -118,7 +154,6 @@ private const val ZoomStopAnimationCompletionThreshold = 0.001f
 private const val RawCaptureTapDebounceMillis = 1000L
 private const val DefaultShutterSpeedNs = 1_000_000_000f / 60f
 private const val DefaultIso = 100f
-private const val DefaultAwbTemperature = 5000f
 private const val DefaultFocusDistance = 0f
 private val CameraTopBarBaseTopPadding = 32.dp
 private val CameraTopBarBaseHeight = 80.dp
@@ -164,7 +199,6 @@ private fun Bitmap.recycleIfAlive() {
 private fun PanelDismissPreviewOverlay(
     bounds: Rect?,
     parentBounds: Rect?,
-    dimBackground: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -187,13 +221,6 @@ private fun PanelDismissPreviewOverlay(
                 )
             }
             .size(width = width, height = height)
-            .then(
-                if (dimBackground) {
-                    Modifier.background(Color.Black.copy(alpha = 0.4f))
-                } else {
-                    Modifier
-                }
-            )
             .pointerInput(Unit) {
                 detectTapGestures {
                     currentOnDismiss()
@@ -202,13 +229,14 @@ private fun PanelDismissPreviewOverlay(
     )
 }
 
-private fun CameraParameter.defaultResetValue(): Float {
+private fun CameraParameter.defaultResetValue(): Float? {
     return when (this) {
         CameraParameter.EXPOSURE_COMPENSATION -> 0f
         CameraParameter.SHUTTER_SPEED -> DefaultShutterSpeedNs
+        CameraParameter.APERTURE -> null
         CameraParameter.ISO -> DefaultIso
         CameraParameter.FOCUS -> DefaultFocusDistance
-        CameraParameter.WHITE_BALANCE -> DefaultAwbTemperature
+        CameraParameter.WHITE_BALANCE -> null
     }
 }
 
@@ -225,60 +253,71 @@ fun CameraScreen(
     onPresetManagementClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val preferencesRepository = rememberUserPreferencesRepository()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by viewModel.state.collectAsState()
     val isCameraInitialized by viewModel.isInitialized.collectAsState()
     val latestPhoto by galleryViewModel.latestPhoto.collectAsState()
-    val showLevelIndicator by viewModel.showLevelIndicator.collectAsState(initial = false)
-    val focusPeakingEnabled by viewModel.focusPeakingEnabled.collectAsState(initial = true)
-    val eyeFocusEnabled by viewModel.eyeFocusEnabled.collectAsState()
-    val keepScreenOn by viewModel.keepScreenOn.collectAsState(initial = false)
-    val currentLutId by viewModel.currentLutId.collectAsState()
+    var showLevelIndicator by rememberPreference(UserPreferences::showLevelIndicator)
+    val focusPeakingEnabled by preferenceValue { it.focusPeakingEnabled }
+    val focusMagnifierEnabled by preferenceValue { it.focusMagnifierEnabled }
+    val eyeFocusEnabled by preferenceValue { it.eyeFocusEnabled }
+    val keepScreenOn by preferenceValue { it.keepScreenOn }
+    val lookSelection by viewModel.lutLookSelection.collectAsState()
+    val currentLutId = lookSelection.lutId
+    val presetLookSelected = lookSelection.presetRecipe != null
     val lutSwipeState = rememberLutSwipeState()
-    val currentRecipeParams by viewModel.currentRecipeParams.collectAsState()
+    val currentLutLook by viewModel.currentLutLook.collectAsState()
+    val currentRecipeParams = currentLutLook.recipe
+    val canEditCurrentLut = !presetLookSelected && !currentLutLook.fromPreset &&
+        currentLutLook.id == currentLutId
     val lutSelectorMode by viewModel.lutSelectorMode.collectAsState()
-    val activePresetId by viewModel.activePresetId.collectAsState()
+    val activePresetId by preferenceValue { it.activePresetId }
     val activePresetModified by viewModel.isActivePresetModified.collectAsState()
-    val customPresets by viewModel.customPresets.collectAsState()
     val currentBaselineRecipeParams by viewModel.currentBaselineRecipeParams.collectAsState()
-    val categoryOrder by viewModel.categoryOrder.collectAsState(emptyList())
-    val useRaw by viewModel.useRaw.collectAsState()
-    val useJpgMax by viewModel.useJpgMax.collectAsState()
-    val useMultipleExposure by viewModel.useMultipleExposure.collectAsState()
-    val useRawMax by viewModel.useRawMax.collectAsState()
-    val ultraHdrEnabled by viewModel.ultraHdrGainMapEnabled.collectAsState()
-    val useLivePhoto by viewModel.useLivePhoto.collectAsState()
-    val enableDevelopAnimation by viewModel.enableDevelopAnimation.collectAsState()
-    val developAnimationStyle by viewModel.developAnimationStyle.collectAsState()
-    val phantomMode by viewModel.phantomMode.collectAsState()
-    val topSheetAspectRatios by viewModel.topSheetAspectRatios.collectAsState()
-    val videoCodec by viewModel.videoCodec.collectAsState()
+    val categoryOrder by preferenceValue { it.categoryOrder }
+    val useJpgMax by preferenceValue { it.useJpgMax }
+    val multipleExposurePreferred by preferenceValue { it.useMultipleExposure }
+    val useMultipleExposure = multipleExposurePreferred && !state.ultraHighResolutionEnabled
+    val useRawMax by preferenceValue { it.useRawMax }
+    val ultraHdrEnabled by preferenceValue { it.ultraHdrGainMapEnabled }
+    val enableDevelopAnimation by preferenceValue { it.enableDevelopAnimation }
+    var showHistogram by rememberPreference(UserPreferences::showHistogram)
+    var videoTorchEnabled by rememberPreference(UserPreferences::videoTorchEnabled)
+    var videoAudioInputId by rememberPreference(UserPreferences::videoAudioInputId)
+    val developAnimationStyle by preferenceValue { it.developAnimationStyle }
+    val phantomMode by preferenceValue { it.phantomMode }
+    val topSheetAspectRatios by preferenceValue { it.topSheetAspectRatios }
+    val videoCodec by preferenceValue { it.videoCodec }
     val videoAudioInputOptions by viewModel.videoAudioInputOptions.collectAsState()
-    val phantomPipPreview by viewModel.phantomPipPreview.collectAsState()
-    val rawDcpId by viewModel.rawDcpId.collectAsState()
-    val rawDcpIdsByLens by viewModel.rawDcpIdsByLens.collectAsState()
-    val rawHncsFilmCurveMode by viewModel.rawHncsFilmCurveMode.collectAsState()
-    val rawColorEngine by viewModel.rawRenderingEngine.collectAsState()
-    val rawToneMappingParameters by viewModel.rawToneMappingParameters.collectAsState()
-    val rawSpectralFilmStock by viewModel.rawSpectralFilmStock.collectAsState()
+    val phantomPipPreview by preferenceValue { it.phantomPipPreview }
+    val rawDcpId by preferenceValue { it.rawDcpId }
+    val rawDcpIdsByLens by preferenceValue { it.rawDcpIdsByLens }
+    val rawHncsFilmCurveMode by preferenceValue { it.rawHncsFilmCurveMode }
+    val rawColorEngine by preferenceValue { it.rawRenderingEngine }
+    val rawExposureCompensation by preferenceValue { it.rawExposureCompensation }
+    val rawToneMappingParameters by preferenceValue { it.rawToneMappingParameters }
+    val rawSpectralFilmStock by preferenceValue { it.rawSpectralFilmStock }
     val rawSpectralFilmSelection by viewModel.rawSpectralFilmSelection.collectAsState()
-    val rawSpectralFilmPrint by viewModel.rawSpectralFilmPrint.collectAsState()
+    val rawSpectralFilmPrint by preferenceValue { it.rawSpectralFilmPrint }
     val rawFotufilmDocument by viewModel.rawFotufilmDocument.collectAsState()
     val multipleExposureState = viewModel.multipleExposureState
     val canStartShutterAnimation by viewModel.canStartShutterAnimation.collectAsState()
     val currentCaptureModeForEffects by rememberUpdatedState(state.captureMode)
-    var previewRecipeParamsOverride by remember(currentLutId, activePresetId) {
+    var previewRecipeParamsOverride by remember(currentLutId, activePresetId, presetLookSelected) {
         mutableStateOf<ColorRecipeParams?>(null)
     }
+    val previewRecipeParams = previewRecipeParamsOverride
+        ?.takeIf { canEditCurrentLut }
+        ?: currentRecipeParams
     var pendingCaptureAnimationBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var captureAnimationJob by remember { mutableStateOf<Job?>(null) }
     var cameraScreenBounds by remember { mutableStateOf<Rect?>(null) }
+    var lutBackdropBottomLeft by remember { mutableStateOf(Offset.Unspecified) }
     var previewBounds by remember { mutableStateOf<Rect?>(null) }
     var viewfinderAreaBounds by remember { mutableStateOf<Rect?>(null) }
     var zoomBarBounds by remember { mutableStateOf<Rect?>(null) }
-    var filterButtonBounds by remember { mutableStateOf<Rect?>(null) }
-    var captureButtonBounds by remember { mutableStateOf<Rect?>(null) }
     var parameterRulerBounds by remember { mutableStateOf<Rect?>(null) }
     var galleryThumbnailBounds by remember { mutableStateOf<Rect?>(null) }
     var captureAnimationSnapshot by remember { mutableStateOf<CaptureAnimationSnapshot?>(null) }
@@ -297,7 +336,18 @@ fun CameraScreen(
     }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
         lensSwitchTransition.cancel()
+        viewModel.pauseCameraScreen()
         viewModel.setLocationTrackingForeground(false)
+    }
+    LaunchedEffect(viewModel, context) {
+        viewModel.ultraHighResolutionFailureEvent.collect { modeClosed ->
+            android.widget.Toast.makeText(
+                context,
+                if (modeClosed) R.string.camera_ultra_high_resolution_unavailable
+                else R.string.camera_ultra_high_resolution_retry,
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     fun discardTransientLookEdits() {
@@ -313,6 +363,7 @@ fun CameraScreen(
     // Surface may become ready while persisted camera settings are still being restored.
     // Retain the exact instance and open only after initialization has completed.
     var previewSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var previewSurfaceView by remember { mutableStateOf<CameraGLSurfaceView?>(null) }
     var isCameraPrepared by remember { mutableStateOf(false) }
 
     LaunchedEffect(isCameraInitialized) {
@@ -331,8 +382,47 @@ fun CameraScreen(
 
     // UI State
     var activePanel by remember { mutableStateOf(ActivePanel.NONE) }
+    fun closeRecipeEditor() {
+        discardTransientLookEdits()
+        activePanel = ActivePanel.FILTERS
+    }
+    LaunchedEffect(activePanel, canEditCurrentLut) {
+        if (activePanel == ActivePanel.EDIT && !canEditCurrentLut) closeRecipeEditor()
+    }
+    val filterPanelTransition = updateTransition(
+        targetState = activePanel == ActivePanel.FILTERS,
+        label = "cameraFilterPanel"
+    )
+    val filterPanelExpansion = filterPanelTransition.animateFloat(
+        transitionSpec = { tween(220) }, label = "lookPanelPlacement"
+    ) { if (it) 1f else 0f }
+    val capturePlacement = remember(filterPanelExpansion) { CameraCapturePlacement(filterPanelExpansion) }
+    val settingsPanelVisibility = remember { MutableTransitionState(false) }
+    // The look browser changes the space below the viewfinder. Quick settings overlay it from above.
+    val filterPanelVisible = filterPanelTransition.currentState ||
+        filterPanelTransition.targetState || filterPanelTransition.isRunning
+    val filterPanelExpanded = filterPanelTransition.currentState &&
+        filterPanelTransition.targetState && !filterPanelTransition.isRunning
+    val showShootingControls = (activePanel == ActivePanel.NONE || activePanel == ActivePanel.SETTINGS) &&
+        !filterPanelVisible
+    val glassPanelVisible = activePanel != ActivePanel.NONE || filterPanelVisible ||
+        settingsPanelVisibility.currentState || !settingsPanelVisibility.isIdle
+    val panelBackdrop = rememberCameraPanelBackdrop(
+        surfaceView = previewSurfaceView,
+        enabled = state.isPreviewActive && glassPanelVisible,
+    )
+    val meteringModeFeedback = rememberMeteringModeFeedbackState()
+    fun updateMeteringMode(mode: MeteringMode) {
+        viewModel.setMeteringMode(mode)
+        meteringModeFeedback.show(mode)
+    }
+    BackHandler(enabled = activePanel == ActivePanel.FILTERS || activePanel == ActivePanel.SETTINGS) {
+        activePanel = ActivePanel.NONE
+    }
     var selectedParameter by remember { mutableStateOf(CameraParameter.EXPOSURE_COMPENSATION) }
-    var showParameterRuler by remember(state.captureMode, state.useRaw) { mutableStateOf(false) }
+    var showParameterRuler by remember(state.captureMode, state.useRaw, state.ultraHighResolutionEnabled) {
+        mutableStateOf(false)
+    }
     val isXpan = state.aspectRatio == AspectRatio.XPAN
     val burstCapturingCount = viewModel.burstImageCount
 
@@ -355,15 +445,19 @@ fun CameraScreen(
         }
     )
 
-    // 当打开滤镜面板时，生成预览图
     LaunchedEffect(activePanel) {
-        if (activePanel == ActivePanel.FILTERS) {
-            viewModel.generateThumbnail()
+        if (activePanel == ActivePanel.FILTERS) viewModel.clearLookThumbnails()
+    }
+    // Read back the thumbnail source once the options can consume it.
+    LaunchedEffect(filterPanelExpanded, state.currentCameraId, state.previewFirstFrameTimestampNs, state.captureMode, state.isRawCaptureEnabled) {
+        if (filterPanelExpanded) {
+            if (state.previewFirstFrameTimestampNs != null) viewModel.generateThumbnail()
+            else viewModel.clearLookThumbnails()
         }
     }
 
-    LaunchedEffect(state.useRaw, state.captureMode) {
-        if (!state.useRaw || state.captureMode != CaptureMode.PHOTO) {
+    LaunchedEffect(state.isRawCaptureEnabled) {
+        if (!state.isRawCaptureEnabled) {
             rawCaptureTapLocked = false
         }
     }
@@ -456,7 +550,7 @@ fun CameraScreen(
                         processedBitmap = if (animationStyle == DevelopAnimationStyle.INSTANT_PRINT) {
                             viewModel.renderCaptureAnimationFrame(bitmap, metadata)
                         } else {
-                            viewModel.applyLut(bitmap)
+                            viewModel.applyCaptureLook(bitmap, metadata)
                         }
                         processedBitmap.copyForCaptureAnimation()?.let {
                             captureAnimationSnapshot = CaptureAnimationSnapshot(
@@ -623,19 +717,27 @@ fun CameraScreen(
 
     fun setShootingModeWithPreviewTransition(mode: CameraShootingMode) {
         if (mode == CameraShootingMode.PROFESSIONAL && !state.isRawSupported) return
+        val targetUltraHighResolution = mode == CameraShootingMode.ULTRA_HIGH_RESOLUTION
+        if (targetUltraHighResolution && !state.ultraHighResolutionSupported) return
+        if ((targetUltraHighResolution || state.ultraHighResolutionEnabled) && !state.canChangeUltraHighResolutionMode) {
+            return
+        }
 
         val targetCaptureMode = when (mode) {
             CameraShootingMode.PROFESSIONAL,
+            CameraShootingMode.ULTRA_HIGH_RESOLUTION,
             CameraShootingMode.PHOTO -> CaptureMode.PHOTO
             CameraShootingMode.VIDEO -> CaptureMode.VIDEO
         }
         val targetUseRaw = when (mode) {
             CameraShootingMode.PROFESSIONAL -> true
             CameraShootingMode.PHOTO -> false
+            CameraShootingMode.ULTRA_HIGH_RESOLUTION,
             CameraShootingMode.VIDEO -> null
         }
         if (
             targetCaptureMode == state.captureMode &&
+            targetUltraHighResolution == state.ultraHighResolutionEnabled &&
             (targetUseRaw == null || targetUseRaw == state.useRaw)
         ) {
             return
@@ -645,7 +747,7 @@ fun CameraScreen(
             if (targetCaptureMode == CaptureMode.VIDEO && state.aspectRatio == AspectRatio.XPAN) {
                 viewModel.setAspectRatio(AspectRatio.RATIO_4_3)
             }
-            viewModel.setShootingMode(targetCaptureMode, targetUseRaw)
+            viewModel.setShootingMode(targetCaptureMode, targetUseRaw, ultraHighResolution = targetUltraHighResolution)
         }
     }
 
@@ -854,9 +956,20 @@ fun CameraScreen(
             selectedParameter = parameter
             showParameterRuler = !wasSelected || !showParameterRuler
         }
+        val onWhiteBalanceLongClick = {
+            if (selectedParameter == CameraParameter.WHITE_BALANCE) {
+                showParameterRuler = false
+            }
+            viewModel.setAwbMode(CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        }
         LaunchedEffect(showParameterRuler) {
             if (!showParameterRuler) {
                 parameterRulerBounds = null
+            }
+        }
+        LaunchedEffect(state.isApertureAdjustable) {
+            if (selectedParameter == CameraParameter.APERTURE && !state.isApertureAdjustable) {
+                showParameterRuler = false
             }
         }
 
@@ -914,6 +1027,7 @@ fun CameraScreen(
         val viewfinderTopOverlayPadding = (topBarBottom - viewfinderTop).coerceAtLeast(0.dp)
 
         val topBar = @Composable {
+            val targetLensType = if (state.currentLensType == LensType.FRONT) LensType.BACK_MAIN else LensType.FRONT
             CameraTopBar(
                 captureMode = state.captureMode,
                 isRecording = state.videoRecordingState.isRecording,
@@ -924,15 +1038,17 @@ fun CameraScreen(
                 },
                 timerSeconds = state.timerSeconds,
                 onTimerToggle = { viewModel.toggleTimer() },
-                showHistogram = viewModel.showHistogram,
-                onHistogramToggle = {
-                    viewModel.saveShowHistogram(!viewModel.showHistogram)
-                },
-                useLivePhoto = useLivePhoto,
+                cameraSwitchEnabled = !state.videoRecordingState.isRecording &&
+                    !state.videoRecordingState.isProcessing &&
+                    !previewTransitionActive && !lensSwitchTransition.isActive &&
+                    state.availableCameras.any { it.lensType == targetLensType },
+                onSwitchCameraClick = ::switchCameraWithPreviewTransition,
+                useLivePhoto = state.isLivePhotoEnabled,
+                livePhotoToggleEnabled = !state.ultraHighResolutionEnabled,
                 onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
                 videoConfig = state.videoConfig,
                 videoCapabilities = state.videoCapabilities,
-                onVideoTorchToggle = { viewModel.setVideoTorchEnabled(!state.videoConfig.torchEnabled) },
+                onVideoTorchToggle = { videoTorchEnabled = !state.videoConfig.torchEnabled },
                 onVideoStabilizationModeChange = viewModel::setVideoStabilizationMode,
                 onVideoResolutionClick = {
                     cycleVideoResolution(state)?.let(viewModel::setVideoResolution)
@@ -950,7 +1066,14 @@ fun CameraScreen(
         }
 
         val zoomBar = @Composable {
-            if (activePanel == ActivePanel.NONE && !isXpan) {
+            if (!showShootingControls || isXpan) {
+                SideEffect { zoomBarBounds = null }
+            }
+            AnimatedVisibility(
+                visible = showShootingControls && !isXpan,
+                enter = fadeIn(tween(120)),
+                exit = ExitTransition.None
+            ) {
                 ZoomControlBar(
                     viewModel = viewModel,
                     zoomRatio = viewModel.zoomRatioByMain,
@@ -959,107 +1082,111 @@ fun CameraScreen(
                     onZoomChange = { setZoomWithPreviewTransition(it) },
                     onZoomStopClick = { animateZoomStopWithPreviewTransition(it) },
                     onLensSwitch = { lensId -> switchToLensWithPreviewTransition(lensId) },
-                    onFilterClick = {
-                        activePanel = if (activePanel == ActivePanel.FILTERS) ActivePanel.NONE else ActivePanel.FILTERS
-                    },
-                    onFilterButtonBoundsChanged = { bounds ->
-                        filterButtonBounds = bounds
-                    },
+                    onMeteringModeChange = ::updateMeteringMode,
                     modifier = Modifier
                         .fillMaxWidth()
                         .onGloballyPositioned { coordinates ->
                             zoomBarBounds = coordinates.boundsInRoot()
                         }
                 )
-            } else {
-                SideEffect {
-                    zoomBarBounds = null
-                }
             }
         }
 
         val parameterRuler = @Composable { rulerModifier: Modifier ->
-            val whiteBalanceCurrentValue = if (
-                state.awbMode == android.hardware.camera2.CameraMetadata.CONTROL_AWB_MODE_AUTO
-            ) {
-                state.actualAwbTemperature?.toFloat() ?: state.awbTemperature.toFloat()
+            val parameter = selectedParameter
+            val cameraId = state.currentCameraId
+            val whiteBalanceSelected = parameter == CameraParameter.WHITE_BALANCE
+            val isWhiteBalanceAuto = state.awbMode == CameraMetadata.CONTROL_AWB_MODE_AUTO
+            val whiteBalanceCurrentValue = if (isWhiteBalanceAuto) {
+                state.actualAwbTemperature?.toFloat() ?: 0f
             } else {
                 state.awbTemperature.toFloat()
             }
+            val apertureValue = state.requestedPhysicalAperture
+                ?: state.physicalAperture
+                ?: state.availableApertures.firstOrNull() ?: 0f
+            val apertureSelected = parameter == CameraParameter.APERTURE
+            val evRange = state.getExposureCompensationRange()
+            val evStep = state.getExposureCompensationStep()
             ParameterRuler(
-                parameter = selectedParameter,
-                currentValue = when (selectedParameter) {
-                    CameraParameter.EXPOSURE_COMPENSATION -> state.exposureCompensation * state.getExposureCompensationStep()
+                parameter = parameter,
+                currentValue = when (parameter) {
+                    CameraParameter.EXPOSURE_COMPENSATION -> state.exposureCompensation * evStep
                     CameraParameter.SHUTTER_SPEED -> state.shutterSpeed.toFloat()
+                    CameraParameter.APERTURE -> apertureValue
                     CameraParameter.ISO -> state.iso.toFloat()
                     CameraParameter.FOCUS -> state.focusDistance
                     CameraParameter.WHITE_BALANCE -> whiteBalanceCurrentValue
                 },
-                minValue = when (selectedParameter) {
-                    CameraParameter.EXPOSURE_COMPENSATION -> state.getExposureCompensationRange().lower * state.getExposureCompensationStep()
+                minValue = when (parameter) {
+                    CameraParameter.EXPOSURE_COMPENSATION -> evRange.lower * evStep
                     CameraParameter.SHUTTER_SPEED -> state.getManualShutterSpeedRange().lower.toFloat()
+                    CameraParameter.APERTURE -> state.availableApertures.firstOrNull() ?: apertureValue
                     CameraParameter.ISO -> state.getIsoRange().lower.toFloat()
                     CameraParameter.FOCUS -> 0f
                     CameraParameter.WHITE_BALANCE -> state.awbTemperatureMin.toFloat()
                 },
-                maxValue = when (selectedParameter) {
-                    CameraParameter.EXPOSURE_COMPENSATION -> state.getExposureCompensationRange().upper * state.getExposureCompensationStep()
+                maxValue = when (parameter) {
+                    CameraParameter.EXPOSURE_COMPENSATION -> evRange.upper * evStep
                     CameraParameter.SHUTTER_SPEED -> state.getManualShutterSpeedRange().upper.toFloat()
+                    CameraParameter.APERTURE -> state.availableApertures.lastOrNull() ?: apertureValue
                     CameraParameter.ISO -> state.getIsoRange().upper.toFloat()
                     CameraParameter.FOCUS -> state.minimumFocusDistance
                     CameraParameter.WHITE_BALANCE -> state.awbTemperatureMax.toFloat()
                 },
-                isAdjustable = when (selectedParameter) {
-                    CameraParameter.EXPOSURE_COMPENSATION -> state.isAutoExposure
+                isAdjustable = showParameterRuler && when (parameter) {
+                    CameraParameter.EXPOSURE_COMPENSATION -> state.isAutoExposure && evRange.lower < evRange.upper
                     CameraParameter.SHUTTER_SPEED, CameraParameter.ISO -> true
+                    CameraParameter.APERTURE -> state.isApertureAdjustable
                     CameraParameter.FOCUS -> state.minimumFocusDistance > 0f
                     CameraParameter.WHITE_BALANCE -> state.canAdjustWhiteBalance
                 },
-                isAutoMode = when (selectedParameter) {
+                isAutoMode = when (parameter) {
                     CameraParameter.SHUTTER_SPEED -> state.isShutterSpeedAuto
+                    CameraParameter.APERTURE -> state.isApertureAuto
                     CameraParameter.ISO -> state.isIsoAuto
                     CameraParameter.FOCUS -> state.isAutoFocus
-                    CameraParameter.WHITE_BALANCE ->
-                        state.awbMode == android.hardware.camera2.CameraMetadata.CONTROL_AWB_MODE_AUTO
+                    CameraParameter.WHITE_BALANCE -> isWhiteBalanceAuto
                     CameraParameter.EXPOSURE_COMPENSATION -> false
                 },
-                showAutoButton = when (selectedParameter) {
-                    CameraParameter.SHUTTER_SPEED, CameraParameter.ISO, CameraParameter.WHITE_BALANCE, CameraParameter.FOCUS -> true
-                    else -> false
-                },
-                isAutoModeToggleEnabled = when (selectedParameter) {
-                    CameraParameter.WHITE_BALANCE -> state.canAdjustWhiteBalance
+                showAutoButton = parameter != CameraParameter.EXPOSURE_COMPENSATION &&
+                    (!whiteBalanceSelected || state.canAdjustWhiteBalance),
+                showScale = !whiteBalanceSelected || state.canAdjustWhiteBalance,
+                isAutoModeToggleEnabled = when (parameter) {
                     CameraParameter.FOCUS -> state.minimumFocusDistance > 0f
+                    CameraParameter.APERTURE -> state.isApertureAdjustable
                     else -> true
                 },
-                valueStep = state.getExposureCompensationStep(),
-                resetValue = selectedParameter.defaultResetValue(),
-                showHyperfocalButton = selectedParameter == CameraParameter.FOCUS && state.minimumFocusDistance > 0f,
+                valueStep = evStep,
+                discreteValues = state.availableApertures.takeIf { apertureSelected },
+                resetValue = parameter.defaultResetValue(),
+                showHyperfocalButton = parameter == CameraParameter.FOCUS && state.minimumFocusDistance > 0f,
                 hyperfocalEnabled = state.isHyperfocalFocusEnabled,
                 hyperfocalDistanceMeters = state.hyperfocalDistanceMeters,
                 onHyperfocalToggle = { enabled ->
                     viewModel.setHyperfocalFocusEnabled(enabled)
                 },
-                onValueChange = { value ->
-                    when (selectedParameter) {
-                        CameraParameter.EXPOSURE_COMPENSATION -> viewModel.setExposureCompensation((value / state.getExposureCompensationStep()).roundToInt())
+                onValueChange = onValueChange@{ value ->
+                    if (!showParameterRuler || parameter != selectedParameter || cameraId != state.currentCameraId) {
+                        return@onValueChange
+                    }
+                    when (parameter) {
+                        CameraParameter.EXPOSURE_COMPENSATION -> viewModel.setExposureCompensation((value / evStep).roundToInt())
                         CameraParameter.SHUTTER_SPEED -> viewModel.setShutterSpeed(value.toLong())
+                        CameraParameter.APERTURE -> viewModel.setPhysicalAperture(value)
                         CameraParameter.ISO -> viewModel.setIso(value.toInt())
                         CameraParameter.FOCUS -> viewModel.setFocusDistance(value)
                         CameraParameter.WHITE_BALANCE -> viewModel.setAwbTemperature(value.toInt())
                     }
                 },
                 onAutoModeToggle = {
-                    when (selectedParameter) {
+                    when (parameter) {
                         CameraParameter.SHUTTER_SPEED -> viewModel.setShutterSpeedAuto(!state.isShutterSpeedAuto)
+                        CameraParameter.APERTURE -> viewModel.setPhysicalApertureAuto(!state.isApertureAuto)
                         CameraParameter.ISO -> viewModel.setIsoAuto(!state.isIsoAuto)
                         CameraParameter.WHITE_BALANCE -> {
-                            if (state.canAdjustWhiteBalance) {
-                                if (state.awbMode == android.hardware.camera2.CameraMetadata.CONTROL_AWB_MODE_AUTO) {
-                                    viewModel.setAwbMode(android.hardware.camera2.CameraMetadata.CONTROL_AWB_MODE_OFF)
-                                } else {
-                                    viewModel.setAwbMode(android.hardware.camera2.CameraMetadata.CONTROL_AWB_MODE_AUTO)
-                                }
+                            if (showParameterRuler && selectedParameter == parameter && cameraId == state.currentCameraId) {
+                                viewModel.setAwbMode(CameraMetadata.CONTROL_AWB_MODE_AUTO)
                             }
                         }
 
@@ -1077,7 +1204,8 @@ fun CameraScreen(
             CameraParameterBar(
                 state = state,
                 selectedParameter = activeParameter,
-                onParameterClick = onParameterClick
+                onParameterClick = onParameterClick,
+                onWhiteBalanceLongClick = onWhiteBalanceLongClick
             )
         }
 
@@ -1239,9 +1367,14 @@ fun CameraScreen(
                         state.isAutoFocus &&
                         !state.isHyperfocalFocusEnabled &&
                         (state.focusPoint == null || state.focusPointSource == FocusPointSource.EYE)
-                    val portraitMaskActive = state.captureMode == CaptureMode.PHOTO &&
-                        state.useRaw &&
-                        state.isRawSupported
+                    val showFocusMagnifier = focusMagnifierEnabled &&
+                        state.isPreviewActive &&
+                        !state.isAutoFocus &&
+                        !state.isHyperfocalFocusEnabled &&
+                        state.minimumFocusDistance > 0f &&
+                        !glassPanelVisible &&
+                        !previewTransitionActive &&
+                        !lensSwitchTransition.isActive
 
                     // 相机准备完成后再创建 Surface，首次只打开最终选中的镜头。
                     if (isCameraPrepared) {
@@ -1254,11 +1387,12 @@ fun CameraScreen(
                                 ?: 0,
                             lensFacing = if (state.getCurrentCameraInfo()?.lensFacing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT) 0 else 1,
                             calibrationOffset = calibrationOffset,
+                            frameOpticalInversionResolver = viewModel::isFrameOpticallyInverted,
                             baselineLut = viewModel.currentBaselineLutConfig,
-                            currentLut = viewModel.currentLutConfig,
-                            enginePreviewPlan = viewModel.currentEnginePreviewPlan,
+                            currentLut = currentLutLook.config,
+                            enginePreviewSettings = viewModel.currentEnginePreviewSettings,
                             baselineColorRecipeParams = currentBaselineRecipeParams,
-                            colorRecipeParams = previewRecipeParamsOverride ?: currentRecipeParams,
+                            colorRecipeParams = previewRecipeParams,
                             focusPoint = state.focusPoint,
                             meteringPoint = state.meteringPoint,
                             canMoveMeteringPoint = state.supportsPointMetering &&
@@ -1304,13 +1438,14 @@ fun CameraScreen(
                                     hy
                                 )
                             },
-                            onEyeFocusInputAvailable = if (eyeFocusActive || portraitMaskActive) {
+                            onEyeFocusInputAvailable = if (eyeFocusActive) {
                                 viewModel::handleEyeFocusInputUpdate
                             } else {
                                 null
                             },
                             onFirstPreviewFrame = viewModel::onFirstPreviewFrame,
                             onGLSurfaceViewReady = {
+                                previewSurfaceView = it
                                 viewModel.glSurfaceView = it
                             },
                             livePhotoRecorder = viewModel.livePhotoRecorder,
@@ -1318,7 +1453,10 @@ fun CameraScreen(
                             isEyeFocusBusy = viewModel.isEyeFocusBusy,
                             isAutoFocus = state.isAutoFocus,
                             focusPeakingEnabled = focusPeakingEnabled && !state.isHyperfocalFocusEnabled,
+                            focusMagnifierTopInset = viewfinderTopOverlayPadding.takeIf { showFocusMagnifier },
                             stabilizationCoordinator = viewModel.realtimeStabilizationCoordinator,
+                            previewYuvChannel = viewModel.previewYuvChannel,
+                            sharedEisRgbFrames = viewModel.sharedEisRgbFrames,
                             stabilizationInputSize = if (
                                 state.captureMode == CaptureMode.VIDEO &&
                                 state.videoConfig.stabilizationMode ==
@@ -1332,7 +1470,7 @@ fun CameraScreen(
                                 previewSize
                             },
                             photoPreviewStabilizationEnabled =
-                                state.photoPreviewStabilizationEnabled,
+                                state.isPhotoPreviewStabilizationEnabled,
                             videoPreviewStabilizationEnabled =
                                 state.videoConfig.stabilizationMode ==
                                     VideoStabilizationMode.ENHANCED,
@@ -1375,8 +1513,7 @@ fun CameraScreen(
 
                     LensSwitchTransitionOverlay(lensSwitchTransition, Modifier.fillMaxSize())
 
-                    val showLivePhotoIndicator =
-                        state.captureMode == CaptureMode.PHOTO && useLivePhoto
+                    val showLivePhotoIndicator = state.isLivePhotoEnabled
                     val showVirtualApertureIndicator =
                         state.captureMode != CaptureMode.VIDEO &&
                             state.isVirtualApertureEnabled
@@ -1433,7 +1570,7 @@ fun CameraScreen(
                     Box(
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        multipleExposureState.previewBitmap?.let { previewBitmap ->
+                        multipleExposureState.previewBitmap?.takeIf { useMultipleExposure }?.let { previewBitmap ->
                             Image(
                                 bitmap = previewBitmap.asImageBitmap(),
                                 contentDescription = null,
@@ -1446,7 +1583,7 @@ fun CameraScreen(
                         }
 
                         // 实时直方图 (Overlaid on preview if enabled)
-                        if (isPhotoStyleMode && state.histogram != null && viewModel.showHistogram) {
+                        if (isPhotoStyleMode && state.histogram != null && showHistogram) {
                             HistogramView(
                                 histogram = state.histogram,
                                 modifier = Modifier
@@ -1551,17 +1688,11 @@ fun CameraScreen(
                             onZoomChange = { setZoomWithPreviewTransition(it) },
                             onZoomStopClick = { animateZoomStopWithPreviewTransition(it) },
                             onLensSwitch = { lensId -> switchToLensWithPreviewTransition(lensId) },
-                            onFilterClick = {
-                                activePanel =
-                                    if (activePanel == ActivePanel.FILTERS) ActivePanel.NONE else ActivePanel.FILTERS
-                            },
-                            onFilterButtonBoundsChanged = { bounds ->
-                                filterButtonBounds = bounds
-                            },
+                            onMeteringModeChange = ::updateMeteringMode,
                         )
                     }
                     Box(
-                        modifier = Modifier
+                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .width(xpanSideWidth),
                         contentAlignment = Alignment.Center
@@ -1572,12 +1703,102 @@ fun CameraScreen(
                                 showParameterRuler
                             },
                             onParameterClick = onParameterClick,
+                            onWhiteBalanceLongClick = onWhiteBalanceLongClick,
                         )
                     }
                 }
             }
         }
 
+        val filterSelector: @Composable (Boolean) -> Unit = { showOptions ->
+            val allPresets by viewModel.allPresets.collectAsState()
+            val selectablePresets = remember(allPresets, state.isProfessionalMode) {
+                allPresets.filter { it.isAvailableInMode(state.isProfessionalMode) }
+            }
+            val defaultPresetName = stringResource(R.string.preset_new_preset_default)
+            val isVideoLog = isVideoMode && state.videoConfig.logProfile.isEnabled
+            // Retain the previews already displayed by the panel. New captures from a closed
+            // camera screen must not start thumbnail rendering for the retained cards.
+            var displayedThumbnails by remember(state.currentCameraId, state.captureMode, state.isRawCaptureEnabled) {
+                mutableStateOf<Pair<Bitmap?, PresetThumbnailInput?>>(null to null)
+            }
+            val thumbnails = if (filterPanelExpanded) {
+                viewModel.previewThumbnail to viewModel.presetThumbnailInput
+            } else displayedThumbnails
+            if (filterPanelExpanded) SideEffect { displayedThumbnails = thumbnails }
+
+            LutSelector(
+                availableLuts = viewModel.selectableLutList,
+                currentLutId = currentLutId,
+                thumbnail = thumbnails.first,
+                presetThumbnailInput = thumbnails.second,
+                onLutSelected = {
+                    discardTransientLookEdits()
+                    viewModel.setLut(it)
+                },
+                allPresets = selectablePresets,
+                presetModeEnabled = !isVideoLog,
+                activePresetId = activePresetId,
+                activePresetModified = activePresetModified,
+                presetLookActive = presetLookSelected,
+                selectedMode = if (isVideoLog) LutSelectorMode.Style else lutSelectorMode,
+                onModeSelected = { viewModel.setLutSelectorMode(it) },
+                availableFrames = viewModel.availableFrameList,
+                currentFrameId = viewModel.currentFrameId,
+                onFrameSelected = if (isVideoLog) null else viewModel::setFrame,
+                onFrameManagementClick = {
+                    activePanel = ActivePanel.NONE
+                    onFrameManagementClick()
+                },
+                onPresetSelected = { preset ->
+                    discardTransientLookEdits()
+                    if (presetRequiresPreviewTransition(preset)) {
+                        runPreviewTransition { viewModel.applyPreset(preset) }
+                    } else {
+                        viewModel.applyPreset(preset)
+                    }
+                },
+                onCreatePresetClick = {
+                    activePanel = ActivePanel.NONE
+                    viewModel.prepareCurrentSettingsPresetDraft(defaultPresetName)
+                    onPresetEditClick(null)
+                },
+                onEditPreset = { presetId ->
+                    activePanel = ActivePanel.NONE
+                    onPresetEditClick(presetId)
+                },
+                onPresetManagementClick = {
+                    activePanel = ActivePanel.NONE
+                    onPresetManagementClick()
+                },
+                onEditClick = if (canEditCurrentLut) {
+                    { activePanel = ActivePanel.EDIT }
+                } else null,
+                onManageClick = { lutId ->
+                    activePanel = ActivePanel.NONE
+                    onFilterManagementClick(lutId)
+                },
+                categoryOrder = categoryOrder,
+                headerContent = if (isVideoLog) {
+                    {
+                        VideoLogLutModeSelector(
+                            mode = state.videoConfig.logLutMode,
+                            enabled = !state.videoRecordingState.isRecording &&
+                                !state.videoRecordingState.isProcessing,
+                            onModeSelected = viewModel::setVideoLogLutMode
+                        )
+                    }
+                } else null,
+                presentation = LutSelectorPresentation.Expanded,
+                showExpandedOptions = showOptions,
+                scrollCaption = filterPanelVisible,
+                cameraBackdrop = panelBackdrop,
+                cameraBackdropBottomLeft = lutBackdropBottomLeft,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(Unit) { detectTapGestures { } }
+            )
+        }
 
         val controls = @Composable { modifier: Modifier ->
             Controls(
@@ -1590,16 +1811,25 @@ fun CameraScreen(
                 onGalleryThumbnailBoundsChanged = { bounds ->
                     galleryThumbnailBounds = bounds
                 },
-                onCaptureButtonBoundsChanged = { bounds ->
-                    captureButtonBounds = bounds
+                onFilterClick = {
+                    if (activePanel == ActivePanel.FILTERS) {
+                        activePanel = ActivePanel.NONE
+                    } else {
+                        showParameterRuler = false
+                        activePanel = ActivePanel.FILTERS
+                    }
                 },
-                onSwitchCameraClick = ::switchCameraWithPreviewTransition,
+                isFilterPanelOpen = activePanel == ActivePanel.FILTERS,
+                filterPanelTransition = filterPanelTransition,
+                capturePlacement = capturePlacement,
+                filterSelector = filterSelector,
                 onCaptureModeSelected = ::setShootingModeWithPreviewTransition,
                 modeSwitchEnabled = !previewTransitionActive && !lensSwitchTransition.isActive,
                 onCaptureTap = {
-                    val shouldDebounceRawCapture =
-                        state.useRaw && state.captureMode == CaptureMode.PHOTO
-                    if (shouldDebounceRawCapture) {
+                    if (state.ultraHighResolutionEnabled && !state.isPreviewActive) {
+                        return@Controls
+                    }
+                    if (state.isRawCaptureEnabled) {
                         if (rawCaptureTapLocked) {
                             return@Controls
                         }
@@ -1628,7 +1858,7 @@ fun CameraScreen(
                     onGalleryClick()
                 },
                 sideControlInset = if (isXpan) {
-                    (xpanSideWidth - CameraControlsLayoutDefaults.SideButtonSize) / 2
+                    ((xpanSideWidth - CameraControlsLayoutDefaults.SideButtonSize) / 2).coerceAtLeast(0.dp)
                 } else {
                     null
                 },
@@ -1637,9 +1867,14 @@ fun CameraScreen(
         }
 
         Box(
+            Modifier
+                .matchParentSize()
+                .liquidGlassBackdropSource(panelBackdrop)
+                .paint(backgroundPainter, contentScale = ContentScale.Crop)
+        )
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .paint(backgroundPainter, contentScale = ContentScale.Crop)
                 .navigationBarsPadding(),
         ) {
             // The viewfinder is always the bottom layer. Its selected aspect ratio is fitted
@@ -1656,13 +1891,44 @@ fun CameraScreen(
                 contentAlignment = Alignment.Center
             ) {
                 viewfinder()
+                MeteringModeFeedback(
+                    state = meteringModeFeedback,
+                    modifier = if (isXpan) {
+                        Modifier.align(Alignment.Center)
+                    } else {
+                        Modifier.align(Alignment.TopCenter)
+                            .padding(top = viewfinderTopOverlayPadding + 52.dp)
+                    }
+                )
+            }
+
+            // Keep dismissal below shooting controls, including the XPAN side bars for settings.
+            if (activePanel == ActivePanel.FILTERS || activePanel == ActivePanel.SETTINGS ||
+                activePanel == ActivePanel.PRESETS
+            ) {
+                val dismissBounds = if (isXpan && activePanel != ActivePanel.SETTINGS) {
+                    viewfinderAreaBounds ?: previewBounds
+                } else {
+                    previewBounds
+                }
+                PanelDismissPreviewOverlay(
+                    bounds = dismissBounds,
+                    parentBounds = cameraScreenBounds,
+                    onDismiss = { activePanel = ActivePanel.NONE }
+                )
             }
 
             topBar()
 
             CameraBottomControlsLayout(
                 viewfinderBottom = viewfinderTop + cardHeight,
-                modifier = Modifier.fillMaxSize(),
+                capturePlacement = capturePlacement,
+                modifier = Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
+                    val bottomPadding = with(density) { CameraControlsLayoutDefaults.BottomPadding.roundToPx() }
+                    // The expanded panel ends at the bottom of the controls, above their padding.
+                    lutBackdropBottomLeft = coordinates.positionInRoot() +
+                        Offset(0f, (coordinates.size.height - bottomPadding).toFloat())
+                },
                 zoomBar = {
                     // Panel visibility changes the zoom content, not the space used to
                     // position the parameter row beneath it. XPAN has no horizontal bar.
@@ -1686,17 +1952,23 @@ fun CameraScreen(
                             shrinkTowards = Alignment.Bottom
                         ) + fadeOut(tween(120))
                     ) {
-                        parameterRuler(
-                            Modifier
-                                .then(if (isXpan) Modifier.width(viewfinderContentWidth) else Modifier)
-                                .onGloballyPositioned { coordinates ->
-                                    parameterRulerBounds = coordinates.boundsInRoot()
-                                }
-                        )
+                        key(state.currentCameraId) {
+                            parameterRuler(
+                                Modifier
+                                    .then(if (isXpan) Modifier.width(viewfinderContentWidth) else Modifier)
+                                    .onGloballyPositioned { coordinates ->
+                                        parameterRulerBounds = coordinates.boundsInRoot()
+                                    }
+                            )
+                        }
                     }
                 },
                 parameterBar = {
-                    if (!isXpan) {
+                    AnimatedVisibility(
+                        visible = showShootingControls && !isXpan,
+                        enter = fadeIn(tween(120)),
+                        exit = ExitTransition.None
+                    ) {
                         parameterBar(selectedParameter.takeIf { showParameterRuler }, onParameterClick)
                     }
                 },
@@ -1705,24 +1977,11 @@ fun CameraScreen(
                 }
             )
         }
-        val panelDismissBounds = if (isXpan) {
-            viewfinderAreaBounds ?: previewBounds
-        } else {
-            previewBounds
-        }
-
-        if (activePanel != ActivePanel.NONE) {
-            PanelDismissPreviewOverlay(
-                bounds = panelDismissBounds,
-                parentBounds = cameraScreenBounds,
-                dimBackground = activePanel == ActivePanel.SETTINGS,
-                onDismiss = { activePanel = ActivePanel.NONE }
-            )
-        }
-
         // TopSheet for settings
         CameraTopSheet(
             visible = activePanel == ActivePanel.SETTINGS,
+            backdrop = panelBackdrop,
+            visibilityState = settingsPanelVisibility,
             captureMode = state.captureMode,
             aspectRatio = state.aspectRatio,
             topSheetAspectRatios = topSheetAspectRatios,
@@ -1735,27 +1994,28 @@ fun CameraScreen(
             videoBitrate = state.videoConfig.bitrate,
             onVideoBitrateChange = { viewModel.setVideoBitrate(it) },
             videoCodec = videoCodec,
-            onVideoCodecChange = { viewModel.setVideoCodec(it) },
+            onVideoCodecChange = { preferencesRepository.updateAsync { this.videoCodec = it } },
             videoAudioInputId = state.videoConfig.audioInputId,
             videoAudioInputOptions = videoAudioInputOptions,
-            onVideoAudioInputChange = { viewModel.setVideoAudioInputId(it) },
-            useRaw = useRaw && state.isRawSupported,
-            isRawSupported = state.isRawSupported,
+            onVideoAudioInputChange = { videoAudioInputId = it },
+            useRaw = state.isRawCaptureEnabled,
+            isRawSupported = state.isRawSupported || state.ultraHighResolutionEnabled,
             rawDcpId = rawDcpId,
             rawDcpIdsByLens = rawDcpIdsByLens,
             rawDcpLensOptions = rawDcpLensOptions(state.availableCameras),
             availableDcps = viewModel.availableDcps,
             rawHncsFilmCurveMode = rawHncsFilmCurveMode,
             rawRenderingEngine = rawColorEngine,
+            rawExposureCompensation = rawExposureCompensation,
             rawToneMappingParameters = rawToneMappingParameters,
             rawSpectralFilmSelection = rawSpectralFilmSelection ?: SpectralFilmSelection(rawSpectralFilmStock ?: "kodak_portra_400"),
             rawSpectralFilmPrint = rawSpectralFilmPrint ?: "kodak_portra_endura",
             ultraHdrEnabled = ultraHdrEnabled,
-            onUltraHdrToggle = viewModel::setUltraHdrGainMapEnabled,
+            onUltraHdrToggle = { preferencesRepository.updateAsync { this.ultraHdrGainMapEnabled = it } },
             photoPreviewStabilizationEnabled =
-                state.photoPreviewStabilizationEnabled,
+                state.isPhotoPreviewStabilizationEnabled,
             photoPreviewStabilizationAvailable =
-                viewModel.realtimeStabilizationCoordinator.isCurrentCameraSupported,
+                !state.ultraHighResolutionEnabled && viewModel.realtimeStabilizationCoordinator.isCurrentCameraSupported,
             onPhotoPreviewStabilizationChange =
                 viewModel::setPhotoPreviewStabilizationEnabled,
             onRawDcpChange = { viewModel.setRawDcpId(it) },
@@ -1772,13 +2032,11 @@ fun CameraScreen(
                 }
             },
             onRawColorEngineChange = { viewModel.setRawColorEngine(it) },
-            onRawToneMappingParametersChange = { viewModel.setRawToneMappingParameters(it) },
+            onRawToneMappingParametersChange = { preferencesRepository.updateAsync { this.rawToneMappingParameters = it } },
             onRawSpectralFilmSelectionChange = { viewModel.setRawSpectralFilmSelection(it) },
             onRawSpectralFilmPrintChange = { viewModel.setRawSpectralFilmPrint(it) },
             rawFotufilmDocument = rawFotufilmDocument,
             onRawFotufilmDocumentChange = { viewModel.setRawFotufilmDocument(it) },
-            meteringMode = state.meteringMode,
-            onMeteringModeChange = { viewModel.setMeteringMode(it) },
             onFilterManageClick = {
                 activePanel = ActivePanel.NONE
                 onFilterManagementClick(null)
@@ -1795,11 +2053,24 @@ fun CameraScreen(
                 activePanel = ActivePanel.NONE
                 onToolboxClick()
             },
+            showHistogram = showHistogram,
+            onHistogramChange = { showHistogram = it },
+            showGrid = state.showGrid,
+            gridStyle = state.gridStyle,
+            onGridStyleChange = { style ->
+                preferencesRepository.updateAsync {
+                    if (style != null) gridStyle = style
+                    showGrid = style != null
+                }
+            },
+            showLevelIndicator = showLevelIndicator,
+            onLevelIndicatorChange = { showLevelIndicator = it },
             onMoreSettingsClick = {
                 activePanel = ActivePanel.NONE
                 onSettingsClick()
             },
             useJpgMax = useJpgMax,
+            ultraHighResolutionEnabled = state.ultraHighResolutionEnabled,
             onJpgMaxToggle = {
                 viewModel.setUseJpgMax(it)
             },
@@ -1808,122 +2079,17 @@ fun CameraScreen(
             contentTopPadding = CameraTopBarBaseTopPadding + topSafePadding
         )
 
-        // During navigation measurement or window resizing, the viewport can be
-        // shorter than the toolbar. The panel then has no available vertical space.
-        val filterPanelTop = minOf(
-            if (!isXpan && !isVideoMode) topBarHeight else 0.dp,
-            maxHeight
-        )
-        val fallbackFilterPanelBottom = when {
-            isXpan -> maxHeight - 48.dp
-            isVideoMode -> maxHeight - 170.dp
-            else -> topBarHeight + cardHeight - 48.dp
-        }
-        val filterPanelAnchorY = if (isXpan) {
-            captureButtonBounds?.top
-        } else {
-            filterButtonBounds?.bottom
-        }
-        val requestedFilterPanelBottom = filterPanelAnchorY?.let { anchorY ->
-            val parentTop = cameraScreenBounds?.top ?: 0f
-            with(density) { (anchorY - parentTop).toDp() - 8.dp }
-        } ?: fallbackFilterPanelBottom
-        val filterPanelBottom = requestedFilterPanelBottom.coerceIn(filterPanelTop, maxHeight)
-
-        AnimatedVisibility(
-            activePanel == ActivePanel.FILTERS,
-            enter = if (isXpan) {slideInVertically(initialOffsetY = { it })} else fadeIn(),
-            exit = if (isXpan) {slideOutVertically(targetOffsetY = { it })} else fadeOut()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(filterPanelBottom)
-                    .padding(top = filterPanelTop),
-                contentAlignment = Alignment.BottomCenter
-            ) {
-                val allPresets by viewModel.allPresets.collectAsState()
-                val defaultPresetName = stringResource(R.string.preset_new_preset_default)
-                val isVideoLog = isVideoMode && state.videoConfig.logProfile.isEnabled
-
-                // LUT 选择器 (内嵌 Presets 列表与统一控制，无多余背景遮挡)
-                LutSelector(
-                    availableLuts = viewModel.selectableLutList,
-                    currentLutId = currentLutId,
-                    thumbnail = viewModel.previewThumbnail,
-                    onLutSelected = { viewModel.setLut(it) },
-                    allPresets = allPresets,
-                    presetModeEnabled = !isVideoLog,
-                    activePresetId = activePresetId,
-                    activePresetModified = activePresetModified,
-                    selectedMode = if (isVideoLog) LutSelectorMode.Style else lutSelectorMode,
-                    onModeSelected = { viewModel.setLutSelectorMode(it) },
-                    availableFrames = viewModel.availableFrameList,
-                    currentFrameId = viewModel.currentFrameId,
-                    onFrameSelected = if (isVideoLog) null else viewModel::setFrame,
-                    onFrameManagementClick = {
-                        activePanel = ActivePanel.NONE
-                        onFrameManagementClick()
-                    },
-                    onPresetSelected = { preset ->
-                        discardTransientLookEdits()
-                        if (presetRequiresPreviewTransition(preset)) {
-                            runPreviewTransition { viewModel.applyPreset(preset) }
-                        } else {
-                            viewModel.applyPreset(preset)
-                        }
-                    },
-                    onCreatePresetClick = {
-                        viewModel.prepareCurrentSettingsPresetDraft(defaultPresetName)
-                        onPresetEditClick(null)
-                    },
-                    onResetPresetClick = {
-                        discardTransientLookEdits()
-                        val preset = allPresets.firstOrNull { it.id == activePresetId }
-                        if (presetRequiresPreviewTransition(preset)) {
-                            runPreviewTransition { viewModel.resetActivePreset() }
-                        } else {
-                            viewModel.resetActivePreset()
-                        }
-                    },
-                    onSavePresetClick = viewModel::saveCurrentSettingsToActivePreset,
-                    onPresetManagementClick = onPresetManagementClick,
-                    onEditClick = {
-                        activePanel = ActivePanel.EDIT
-                    },
-                    onManageClick = { lutId ->
-                        activePanel = ActivePanel.NONE
-                        onFilterManagementClick(lutId)
-                    },
-                    categoryOrder = categoryOrder,
-                    headerContent = if (isVideoLog) {
-                        {
-                            VideoLogLutModeSelector(
-                                mode = state.videoConfig.logLutMode,
-                                enabled = !state.videoRecordingState.isRecording &&
-                                    !state.videoRecordingState.isProcessing,
-                                onModeSelected = viewModel::setVideoLogLutMode
-                            )
-                        }
-                    } else null,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 6.dp, top = 10.dp, end = 6.dp)
+        if (activePanel == ActivePanel.EDIT && canEditCurrentLut) {
+            key(currentLutId) {
+                LutEditBottomSheet(
+                    lutId = currentLutId,
+                    initialParams = previewRecipeParams,
+                    onParamsPreviewChange = { previewRecipeParamsOverride = it },
+                    showEffects = true,
+                    backdrop = panelBackdrop,
+                    onDismiss = ::closeRecipeEditor,
                 )
             }
-        }
-
-        if (activePanel == ActivePanel.EDIT) {
-            LutEditBottomSheet(
-                lutId = currentLutId,
-                initialParams = previewRecipeParamsOverride ?: currentRecipeParams,
-                onParamsPreviewChange = { previewRecipeParamsOverride = it },
-                showEffects = true,
-                onDismiss = {
-                    previewRecipeParamsOverride = null
-                    activePanel = ActivePanel.FILTERS
-                }
-            )
         }
 
         captureAnimationSnapshot?.let { snapshot ->
@@ -2042,8 +2208,11 @@ private fun Controls(
     useMultipleExposure: Boolean,
     multipleExposureState: com.hinnka.mycamera.viewmodel.MultipleExposureSessionState,
     onGalleryThumbnailBoundsChanged: (Rect) -> Unit,
-    onCaptureButtonBoundsChanged: (Rect) -> Unit,
-    onSwitchCameraClick: () -> Unit,
+    onFilterClick: () -> Unit,
+    isFilterPanelOpen: Boolean,
+    filterPanelTransition: Transition<Boolean>,
+    capturePlacement: CameraCapturePlacement,
+    filterSelector: @Composable (Boolean) -> Unit,
     onCaptureModeSelected: (CameraShootingMode) -> Unit,
     modeSwitchEnabled: Boolean,
     onCaptureTap: () -> Unit,
@@ -2051,26 +2220,52 @@ private fun Controls(
     sideControlInset: Dp?,
     modifier: Modifier = Modifier.fillMaxSize()
 ) {
-    val captureButtonStyle by viewModel.captureButtonStyle.collectAsState()
-    val captureButtonColor by viewModel.captureButtonColor.collectAsState()
-    val captureButtonImagePath by viewModel.captureButtonImagePath.collectAsState()
+    val captureButtonStyle by preferenceValue { it.captureButtonStyle }
+    val captureButtonColor by preferenceValue { it.captureButtonColor }
+    val captureButtonImagePath by preferenceValue { it.captureButtonImagePath }
     val captureProcessingState by viewModel.captureProcessingState.collectAsState()
     val capturedThumbnail by viewModel.capturedThumbnail.collectAsState()
+    val mountPanel = filterPanelTransition.targetState
+    val showOptions = filterPanelTransition.currentState
+    var panelMounted by remember { mutableStateOf(false) }
+    var optionsLoaded by remember { mutableStateOf(false) }
+    if ((mountPanel && !panelMounted) || (showOptions && !optionsLoaded)) {
+        SideEffect {
+            if (mountPanel) panelMounted = true
+            if (showOptions) optionsLoaded = true
+        }
+    }
+    val focusManager = LocalFocusManager.current
+    var modeHasFocus by remember { mutableStateOf(false) }
+    var panelHasFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(mountPanel, showOptions) {
+        if (if (mountPanel) modeHasFocus else panelHasFocus) focusManager.clearFocus(force = true)
+    }
 
     Box(
         modifier = modifier,
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = CameraControlsLayoutDefaults.BottomPadding),
-            horizontalAlignment = Alignment.CenterHorizontally
+        CameraCaptureControlsLayout(
+            transition = filterPanelTransition,
+            placement = capturePlacement,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
+                val isRecording = state.videoRecordingState.isRecording
+                val isProcessing = state.videoRecordingState.isProcessing
+                val recordingActionSize = 32.dp
+                val recordingActionSpacing = 8.dp
+                val centerControlsHalfWidth = CameraControlsLayoutDefaults.CaptureButtonSize / 2 +
+                    if (isRecording) recordingActionSize + recordingActionSpacing else 0.dp
+                val availableFilterWidth = (maxWidth / 2 - centerControlsHalfWidth - 16.dp)
+                    .coerceAtLeast(0.dp)
+                val filterWidth = minOf(CameraControlsLayoutDefaults.SideButtonSize, availableFilterWidth)
+                val filterEndInset = minOf(sideControlInset ?: 40.dp, availableFilterWidth - filterWidth)
+
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
@@ -2104,7 +2299,7 @@ private fun Controls(
 
                 CaptureButton(
                     captureMode = state.captureMode,
-                    isProfessionalMode = state.useRaw && state.isRawSupported,
+                    isProfessionalMode = state.isRawCaptureEnabled,
                     isCapturing = state.isCapturing,
                     photoCaptureProgress = state.photoCaptureProgress,
                     isBurstCapturing = state.burstCapturing,
@@ -2112,7 +2307,7 @@ private fun Controls(
                     isVideoProcessing = state.videoRecordingState.isProcessing,
                     isPaused = state.videoRecordingState.isPaused,
                     allowLongPress = state.captureMode == CaptureMode.PHOTO &&
-                        !useMultipleExposure,
+                        !useMultipleExposure && !state.ultraHighResolutionEnabled,
                     multipleExposureEnabled = useMultipleExposure && state.captureMode == CaptureMode.PHOTO,
                     multipleExposureProgress = multipleExposureState.capturedCount.toFloat() /
                             multipleExposureState.targetCount.coerceAtLeast(1).toFloat(),
@@ -2122,89 +2317,111 @@ private fun Controls(
                     onTap = onCaptureTap,
                     onLongPressStart = { viewModel.startContinuousCapture() },
                     onLongPressEnd = { viewModel.stopContinuousCapture() },
-                    modifier = Modifier.onGloballyPositioned { coordinates ->
-                        onCaptureButtonBoundsChanged(coordinates.boundsInRoot())
-                    },
                 )
 
-                if (state.videoRecordingState.isRecording) {
-                    IconButton(
-                        onClick = { viewModel.captureVideoFrame() },
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = sideControlInset ?: 40.dp)
-                            .size(CameraControlsLayoutDefaults.SideButtonSize)
-                            .autoRotate()
+                if (isRecording) {
+                    // Both recording actions share the shutter's center and spacing.
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalArrangement = Arrangement.spacedBy(recordingActionSpacing),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = AppIcons.CameraAlt,
-                            contentDescription = stringResource(R.string.take_photo),
-                            tint = Color.White,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    }
+                        IconButton(
+                            onClick = {
+                                if (state.videoRecordingState.isPaused) {
+                                    viewModel.resumeVideoRecording()
+                                } else {
+                                    viewModel.pauseVideoRecording()
+                                }
+                            },
+                            modifier = Modifier
+                                .size(recordingActionSize)
+                                .autoRotate()
+                        ) {
+                            Icon(
+                                imageVector = if (state.videoRecordingState.isPaused) Icons.Default.PlayArrow else AppIcons.Pause,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
 
-                    IconButton(
-                        onClick = {
-                            if (state.videoRecordingState.isPaused) {
-                                viewModel.resumeVideoRecording()
-                            } else {
-                                viewModel.pauseVideoRecording()
-                            }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .padding(start = 100.dp)
-                            .size(48.dp)
-                            .autoRotate()
-                    ) {
-                        Icon(
-                            imageVector = if (state.videoRecordingState.isPaused) Icons.Default.PlayArrow else AppIcons.Pause,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(32.dp)
-                        )
+                        Spacer(modifier = Modifier.width(CameraControlsLayoutDefaults.CaptureButtonSize))
+
+                        IconButton(
+                            onClick = { viewModel.captureVideoFrame() },
+                            modifier = Modifier
+                                .size(recordingActionSize)
+                                .autoRotate()
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.CameraAlt,
+                                contentDescription = stringResource(R.string.take_photo),
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
-                } else {
-                    PhysicalButton(
-                        onClick = {
-                            if (!state.videoRecordingState.isProcessing) {
-                                onSwitchCameraClick()
-                            }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = sideControlInset ?: 40.dp)
-                            .size(CameraControlsLayoutDefaults.SideButtonSize)
-                            .autoRotate(),
-                        shape = CircleShape
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Cameraswitch,
-                            contentDescription = stringResource(R.string.switch_camera),
-                            tint = Color.White.copy(
-                                alpha = if (state.videoRecordingState.isProcessing) 0.35f else 1f
-                            ),
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
+                }
+
+                PhysicalButton(
+                    onClick = onFilterClick,
+                    enabled = !isProcessing,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = filterEndInset)
+                        .size(width = filterWidth, height = CameraControlsLayoutDefaults.SideButtonSize)
+                        .autoRotate()
+                        .semantics { selected = isFilterPanelOpen },
+                    shape = CircleShape
+                ) {
+                    Icon(
+                        imageVector = AppIcons.ColorFilters,
+                        contentDescription = stringResource(R.string.filters_panel),
+                        tint = (if (isFilterPanelOpen) AccentColor else Color.White).copy(
+                            alpha = if (isProcessing) 0.35f else 1f
+                        ),
+                        modifier = Modifier.size(28.dp)
+                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(CameraControlsLayoutDefaults.ModeSwitcherSpacing))
+            Column(
+                modifier = Modifier.fillMaxWidth()
+                    .onFocusChanged { modeHasFocus = it.hasFocus }.focusGroup(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Spacer(Modifier.height(CameraControlsLayoutDefaults.ModeSwitcherSpacing))
+                val showUltraHighResolution = state.ultraHighResolutionSupported || state.ultraHighResolutionEnabled
+                key(showUltraHighResolution) {
+                    CaptureModeSwitcher(
+                        shootingMode = when {
+                            state.captureMode == CaptureMode.VIDEO -> CameraShootingMode.VIDEO
+                            state.ultraHighResolutionEnabled -> CameraShootingMode.ULTRA_HIGH_RESOLUTION
+                            state.isProfessionalMode -> CameraShootingMode.PROFESSIONAL
+                            else -> CameraShootingMode.PHOTO
+                        },
+                        professionalModeEnabled = state.isRawSupported,
+                        showUltraHighResolution = showUltraHighResolution,
+                        ultraHighResolutionModeEnabled = state.ultraHighResolutionSupported &&
+                            state.canChangeUltraHighResolutionMode,
+                        enabled = modeSwitchEnabled &&
+                            !state.videoRecordingState.isRecording &&
+                            !state.videoRecordingState.isProcessing &&
+                            (!state.ultraHighResolutionEnabled || state.canChangeUltraHighResolutionMode),
+                        onModeSelected = onCaptureModeSelected
+                    )
+                }
+            }
 
-            CaptureModeSwitcher(
-                shootingMode = when {
-                    state.captureMode == CaptureMode.VIDEO -> CameraShootingMode.VIDEO
-                    state.useRaw && state.isRawSupported -> CameraShootingMode.PROFESSIONAL
-                    else -> CameraShootingMode.PHOTO
-                },
-                professionalModeEnabled = state.isRawSupported,
-                enabled = modeSwitchEnabled &&
-                    !state.videoRecordingState.isRecording &&
-                    !state.videoRecordingState.isProcessing,
-                onModeSelected = onCaptureModeSelected
-            )
+            Box(Modifier.fillMaxWidth().onFocusChanged { panelHasFocus = it.hasFocus }.focusGroup()) {
+                if (panelMounted || mountPanel) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Spacer(Modifier.height(6.dp))
+                        filterSelector(optionsLoaded || showOptions)
+                    }
+                }
+            }
         }
     }
 }
@@ -2289,7 +2506,6 @@ private fun GalleryProcessingOverlay(
     }
 }
 
-
 /**
  * 拍照按钮
  */
@@ -2348,7 +2564,7 @@ fun CaptureButton(
     val rotation by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1500)),
+        animationSpec = infiniteRepeatable(tween(1500, easing = LinearEasing)),
         label = "captureProgressRotation"
     )
 
@@ -2493,11 +2709,19 @@ fun CaptureButton(
             )
         }
         if (showActivityProgress) {
-            val isIndeterminate = isBurstCapturing || showVideoProcessingProgress
+            // The estimated capture duration can elapse before the capture actually finishes.
+            val isWaitingForCapture = showCaptureProgress && !isBurstCapturing &&
+                captureProgress.value >= 0.95f
+            val isIndeterminate = isBurstCapturing || showVideoProcessingProgress ||
+                isWaitingForCapture
             CaptureProgressRing(
                 color = progressColor,
                 startAngle = if (isIndeterminate) rotation - 90f else -90f,
-                sweepAngle = if (isIndeterminate) 90f else 360f * captureProgress.value,
+                sweepAngle = when {
+                    isWaitingForCapture -> 360f * 0.95f
+                    isIndeterminate -> 90f
+                    else -> 360f * captureProgress.value
+                },
                 inset = CaptureProgressRingDefaults.OuterInset +
                     if (showMultipleExposureProgress) CaptureProgressRingDefaults.RingSpacing else 0.dp,
                 modifier = if (isIndeterminate) Modifier.progressSemantics()
@@ -2523,83 +2747,140 @@ private fun rememberPhotoCaptureProgress(progress: PhotoCaptureProgress?): State
     return fraction
 }
 
+/**
+ * Full-width scrolling mode switcher: every mode is shown, and the selected one, drawn as a pill
+ * in the accent color, is always scrolled to the horizontal centre. Tap a mode or drag the row;
+ * a drag settles on the nearest selectable mode.
+ */
 @Composable
 private fun CaptureModeSwitcher(
     shootingMode: CameraShootingMode,
     professionalModeEnabled: Boolean,
+    showUltraHighResolution: Boolean,
+    ultraHighResolutionModeEnabled: Boolean,
     enabled: Boolean,
     onModeSelected: (CameraShootingMode) -> Unit
 ) {
+    val modes = remember(showUltraHighResolution) {
+        CameraShootingMode.entries.filter { showUltraHighResolution || it != CameraShootingMode.ULTRA_HIGH_RESOLUTION }
+    }
+    val selectedIndex = modes.indexOf(shootingMode)
+    val currentSelectedIndex by rememberUpdatedState(selectedIndex)
+    val currentOnModeSelected by rememberUpdatedState(onModeSelected)
+    val scope = rememberCoroutineScope()
+    // Item centres in row coordinates, filled in by onPlaced.
+    val itemCenters = remember { mutableStateListOf(*Array(modes.size) { Float.NaN }) }
+    // Horizontal offset of the row inside the switcher, in px.
+    val rowOffset = remember { Animatable(0f) }
+    var positioned by remember { mutableStateOf(false) }
+
+    fun isSelectable(mode: CameraShootingMode): Boolean = enabled && when (mode) {
+        CameraShootingMode.PROFESSIONAL -> professionalModeEnabled
+        CameraShootingMode.ULTRA_HIGH_RESOLUTION -> ultraHighResolutionModeEnabled
+        else -> true
+    }
+
     BoxWithConstraints(
         modifier = Modifier
-            .width(228.dp)
-            .height(CameraControlsLayoutDefaults.ModeSwitcherHeight)
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color.Black.copy(alpha = 0.28f))
-            .border(
-                width = 0.5.dp,
-                color = Color.White.copy(alpha = 0.18f),
-                shape = RoundedCornerShape(18.dp)
-            )
-            .padding(3.dp)
+            .fillMaxWidth()
+            .height(CameraControlsLayoutDefaults.ModeSwitcherHeight),
+        contentAlignment = Alignment.CenterStart
     ) {
-        val knobWidth = maxWidth / 3
-        val selectedIndex = when (shootingMode) {
-            CameraShootingMode.PROFESSIONAL -> 0
-            CameraShootingMode.PHOTO -> 1
-            CameraShootingMode.VIDEO -> 2
-        }
-        val knobOffset by animateDpAsState(
-            targetValue = knobWidth * selectedIndex,
-            animationSpec = tween(durationMillis = 220),
-            label = "modeSwitcher"
-        )
-        val selectedBackground by animateColorAsState(
-            targetValue = if (shootingMode == CameraShootingMode.PROFESSIONAL) {
-                AccentColor
+        val centerPx = constraints.maxWidth / 2f
+        fun offsetFor(index: Int): Float = centerPx - itemCenters[index]
+        val measured = itemCenters.none { it.isNaN() }
+
+        LaunchedEffect(selectedIndex, measured, centerPx) {
+            if (!measured) return@LaunchedEffect
+            val target = offsetFor(selectedIndex)
+            if (positioned) {
+                rowOffset.animateTo(target, tween(durationMillis = 220))
             } else {
-                Color.White
-            },
-            animationSpec = tween(durationMillis = 220),
-            label = "modeSwitcherColor"
-        )
-        Box(
-            modifier = Modifier
-                .offset(x = knobOffset)
-                .width(knobWidth)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(15.dp))
-                .background(selectedBackground)
-        )
+                rowOffset.snapTo(target)
+                positioned = true
+            }
+        }
+
+        fun settleDrag() {
+            if (!measured) return
+            val targetIndex = modes.indices.filter { isSelectable(modes[it]) }
+                .minByOrNull { abs(offsetFor(it) - rowOffset.value) }
+            scope.launch {
+                if (targetIndex == null || targetIndex == currentSelectedIndex) {
+                    rowOffset.animateTo(offsetFor(currentSelectedIndex), tween(durationMillis = 220))
+                    return@launch
+                }
+                currentOnModeSelected(modes[targetIndex])
+                rowOffset.animateTo(offsetFor(targetIndex), tween(durationMillis = 220))
+                // The selection can be refused (recording, unsupported RAW); fall back to the
+                // mode actually in effect once the switch had time to apply.
+                delay(ModeSwitcherSettleTimeoutMillis)
+                if (currentSelectedIndex != targetIndex) {
+                    rowOffset.animateTo(offsetFor(currentSelectedIndex), tween(durationMillis = 220))
+                }
+            }
+        }
+
         Row(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(enabled, professionalModeEnabled, ultraHighResolutionModeEnabled, measured) {
+                    if (!enabled || !measured) return@pointerInput
+                    detectHorizontalDragGestures(
+                        onDragEnd = { settleDrag() },
+                        onDragCancel = { settleDrag() },
+                    ) { change, dragAmount ->
+                        change.consume()
+                        val min = offsetFor(modes.lastIndex)
+                        val max = offsetFor(0)
+                        scope.launch { rowOffset.snapTo((rowOffset.value + dragAmount).coerceIn(min, max)) }
+                    }
+                }
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0f to Color.Transparent,
+                            0.1f to Color.Black,
+                            0.9f to Color.Black,
+                            1f to Color.Transparent,
+                        ),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+                .wrapContentWidth(align = Alignment.Start, unbounded = true)
+                .offset { IntOffset(rowOffset.value.roundToInt(), 0) }
+                .graphicsLayer { alpha = if (positioned) 1f else 0f },
+            horizontalArrangement = Arrangement.spacedBy(ModeSwitcherItemSpacing),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ModeSwitcherItem(
-                label = stringResource(R.string.capture_mode_professional),
-                selectedContentColor = accentContentColor(selectedBackground),
-                selected = shootingMode == CameraShootingMode.PROFESSIONAL,
-                enabled = enabled && professionalModeEnabled,
-                onClick = { onModeSelected(CameraShootingMode.PROFESSIONAL) },
-                modifier = Modifier.weight(1f)
-            )
-            ModeSwitcherItem(
-                label = stringResource(R.string.capture_mode_photo),
-                selected = shootingMode == CameraShootingMode.PHOTO,
-                enabled = enabled,
-                onClick = { onModeSelected(CameraShootingMode.PHOTO) },
-                modifier = Modifier.weight(1f)
-            )
-            ModeSwitcherItem(
-                label = stringResource(R.string.capture_mode_video),
-                selected = shootingMode == CameraShootingMode.VIDEO,
-                enabled = enabled,
-                onClick = { onModeSelected(CameraShootingMode.VIDEO) },
-                modifier = Modifier.weight(1f)
-            )
+            modes.forEachIndexed { index, mode ->
+                ModeSwitcherItem(
+                    label = stringResource(mode.labelRes),
+                    selected = mode == shootingMode,
+                    enabled = isSelectable(mode),
+                    onClick = { currentOnModeSelected(mode) },
+                    modifier = Modifier.onPlaced { coordinates ->
+                        itemCenters[index] =
+                            coordinates.positionInParent().x + coordinates.size.width / 2f
+                    }
+                )
+            }
         }
     }
 }
+
+private val ModeSwitcherItemSpacing = 8.dp
+private const val ModeSwitcherSettleTimeoutMillis = 1500L
+
+private val CameraShootingMode.labelRes: Int
+    get() = when (this) {
+        CameraShootingMode.PROFESSIONAL -> R.string.capture_mode_professional
+        CameraShootingMode.PHOTO -> R.string.capture_mode_photo
+        CameraShootingMode.ULTRA_HIGH_RESOLUTION -> R.string.capture_mode_ultra_high_resolution
+        CameraShootingMode.VIDEO -> R.string.capture_mode_video
+    }
 
 @Composable
 private fun ModeSwitcherItem(
@@ -2608,22 +2889,41 @@ private fun ModeSwitcherItem(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    selectedContentColor: Color = Color.Black
 ) {
+    // The selected mode carries the capsule that used to frame the whole switcher.
+    val capsuleBackground by animateColorAsState(
+        targetValue = if (selected) Color.Black.copy(alpha = 0.28f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 220),
+        label = "modeSwitcherCapsule"
+    )
+    val capsuleBorder by animateColorAsState(
+        targetValue = if (selected) Color.White.copy(alpha = 0.18f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 220),
+        label = "modeSwitcherCapsuleBorder"
+    )
+    val textColor by animateColorAsState(
+        targetValue = when {
+            selected -> AccentColor
+            enabled -> Color.White.copy(alpha = 0.82f)
+            else -> Color.White.copy(alpha = 0.3f)
+        },
+        animationSpec = tween(durationMillis = 220),
+        label = "modeSwitcherText"
+    )
     Box(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(enabled = enabled, onClick = onClick),
+            .clip(RoundedCornerShape(18.dp))
+            .background(capsuleBackground)
+            .border(width = 0.5.dp, color = capsuleBorder, shape = RoundedCornerShape(18.dp))
+            .semantics { this.selected = selected }
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = when {
-                selected -> selectedContentColor.copy(alpha = 0.88f)
-                enabled -> Color.White.copy(alpha = 0.82f)
-                else -> Color.White.copy(alpha = 0.3f)
-            },
+            color = textColor,
             fontSize = 12.sp,
             lineHeight = 14.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
@@ -2657,7 +2957,6 @@ private fun <T> nextOption(current: T, options: List<T>): T? {
         options[(currentIndex + 1) % options.size]
     }
 }
-
 
 fun Modifier.autoRotate(
     dx: Dp = 0.dp,
@@ -2762,7 +3061,6 @@ private fun CornerOverlay(
         drawPath(frame, color)
     }
 }
-
 
 private fun Context.findActivity(): Activity? {
     var context = this

@@ -18,7 +18,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -51,10 +50,8 @@ import com.hinnka.mycamera.raw.RawWhiteLevelCorrection
 import com.hinnka.mycamera.raw.RawNoiseProfileInfo
 import com.hinnka.mycamera.raw.SpectralFilmSelection
 import com.hinnka.mycamera.raw.SpectralFilmUiInfo
-import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.raw.fotufilm.FotufilmDocument
 import kotlin.math.roundToInt
-import com.hinnka.mycamera.ui.settings.DropdownSettingItem
 import com.hinnka.mycamera.ui.icons.AppIcons
 
 enum class RawEditPanelContentMode {
@@ -146,12 +143,13 @@ fun RawEditPanel(
     onRawExposureCompensationReset: ((Float) -> Unit)? = null,
     onOpenBaselineLutSheet: (() -> Unit)? = null,
     showAdaptiveExposureControl: Boolean = false,
-    rawAdaptiveExposureMode: RawAdaptiveExposureMode = RawAdaptiveExposureMode.PHOTON_HDR,
+    rawAdaptiveExposureMode: RawAdaptiveExposureMode = RawAdaptiveExposureMode.DEFAULT,
     onRawAdaptiveExposureModeChange: (RawAdaptiveExposureMode) -> Unit = {},
     showDngMetadataControls: Boolean = false,
     contentMode: RawEditPanelContentMode = RawEditPanelContentMode.FULL,
     hncsFilmCurveMode: HncsFilmCurveMode = HncsFilmCurveMode.Standard,
     onHncsFilmCurveModeChange: (HncsFilmCurveMode) -> Unit = {},
+    compactLayout: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -161,17 +159,22 @@ fun RawEditPanel(
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         if (showAdaptiveExposureControl) {
-            RawSwitchSettingItem(
-                title = stringResource(R.string.settings_raw_photon_hdr),
-                description = stringResource(R.string.settings_raw_photon_hdr_edit_description),
-                checked = rawAdaptiveExposureMode.usesPhotonHdr,
-                onCheckedChange = { enabled ->
+            val modeOptions = listOf(
+                RawAdaptiveExposureMode.PHOTON_HDR.persistedValue to
+                    stringResource(R.string.settings_raw_adaptive_exposure_mode_photon_hdr),
+                RawAdaptiveExposureMode.QUALCOMM_ADRC.persistedValue to
+                    stringResource(R.string.settings_raw_adaptive_exposure_mode_qualcomm_adrc),
+                RawAdaptiveExposureMode.OFF.persistedValue to
+                    stringResource(R.string.video_option_off),
+            )
+            RawChoiceSetting(
+                title = stringResource(R.string.settings_raw_adaptive_exposure_mode),
+                description = stringResource(R.string.settings_raw_adaptive_exposure_mode_description),
+                levels = modeOptions,
+                currentLevel = rawAdaptiveExposureMode.persistedValue,
+                onLevelSelected = { selected ->
                     onRawAdaptiveExposureModeChange(
-                        if (enabled) {
-                            RawAdaptiveExposureMode.PHOTON_HDR
-                        } else {
-                            RawAdaptiveExposureMode.OFF
-                        }
+                        RawAdaptiveExposureMode.fromPersistedValue(selected)
                     )
                 },
             )
@@ -184,6 +187,7 @@ fun RawEditPanel(
             dcpLensOptions = dcpLensOptions,
             availableDcps = availableDcps,
             rawRenderingEngine = rawRenderingEngine,
+            rawExposureCompensation = rawExposureCompensation,
             rawToneMappingParameters = rawToneMappingParameters,
             spectralFilmSelection = spectralFilmSelection,
             spectralFilmPrint = spectralFilmPrint,
@@ -209,62 +213,44 @@ fun RawEditPanel(
         )
 
         if (contentMode == RawEditPanelContentMode.FULL) {
-            SliderSettingItem(
-                title = stringResource(R.string.settings_raw_exposure_compensation),
-                value = rawExposureCompensation,
-                valueRange = MeteringSystem.RAW_EXPOSURE_MIN_EV..MeteringSystem.RAW_EXPOSURE_MAX_EV,
-                resetValue = 0f,
-                onResetValue = onRawExposureCompensationReset,
-                onValueChange = {
-                    onAdjustmentStart()
-                    onRawExposureCompensationChange(it)
-                },
-                onValueChangeFinished = onAdjustmentEnd
-            )
-            SliderSettingItem(
-                title = stringResource(R.string.settings_raw_highlights_adjustment),
-                value = rawHighlightsAdjustment,
-                valueRange = -1f..1f,
-                resetValue = 0f,
-                onValueChange = {
-                    onAdjustmentStart()
-                    onRawHighlightsAdjustmentChange(it)
-                },
-                onValueChangeFinished = onAdjustmentEnd
-            )
-            SliderSettingItem(
-                title = stringResource(R.string.settings_raw_shadows_adjustment),
-                value = rawShadowsAdjustment,
-                valueRange = -1f..1f,
-                resetValue = 0f,
-                onValueChange = {
-                    onAdjustmentStart()
-                    onRawShadowsAdjustmentChange(it)
-                },
-                onValueChangeFinished = onAdjustmentEnd
-            )
-            SliderSettingItem(
-                title = stringResource(R.string.settings_raw_blacks_adjustment),
-                value = rawBlackPointCorrection,
-                valueRange = -1f..1f,
-                resetValue = 0f,
-                onValueChange = {
-                    onAdjustmentStart()
-                    onRawBlackPointCorrectionChange(it)
-                },
-                onValueChangeFinished = onAdjustmentEnd
-            )
-            SliderSettingItem(
-                title = stringResource(R.string.settings_raw_whites_adjustment),
-                value = rawWhitePointCorrection,
-                valueRange = -1f..1f,
-                resetValue = 0f,
-                onValueChange = {
-                    onAdjustmentStart()
-                    onRawWhitePointCorrectionChange(it)
-                },
-                onValueChangeFinished = onAdjustmentEnd
-            )
+            var lightAdjustmentsExpanded by remember { mutableStateOf(false) }
+            if (compactLayout) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable(role = Role.Button) {
+                            lightAdjustmentsExpanded = !lightAdjustmentsExpanded
+                        }
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(stringResource(R.string.recipe_tab_light), color = Color.White, fontSize = 16.sp)
+                    Icon(
+                        imageVector = if (lightAdjustmentsExpanded) AppIcons.ExpandLess else AppIcons.ExpandMore,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.6f),
+                    )
+                }
+            }
+            if (!compactLayout || lightAdjustmentsExpanded) {
+                RawLightAdjustmentSliders(
+                    rawExposureCompensation = rawExposureCompensation,
+                    rawHighlightsAdjustment = rawHighlightsAdjustment,
+                    rawShadowsAdjustment = rawShadowsAdjustment,
+                    rawBlackPointCorrection = rawBlackPointCorrection,
+                    rawWhitePointCorrection = rawWhitePointCorrection,
+                    onRawExposureCompensationChange = onRawExposureCompensationChange,
+                    onRawHighlightsAdjustmentChange = onRawHighlightsAdjustmentChange,
+                    onRawShadowsAdjustmentChange = onRawShadowsAdjustmentChange,
+                    onRawBlackPointCorrectionChange = onRawBlackPointCorrectionChange,
+                    onRawWhitePointCorrectionChange = onRawWhitePointCorrectionChange,
+                    onAdjustmentStart = onAdjustmentStart,
+                    onAdjustmentEnd = onAdjustmentEnd,
+                    onRawExposureCompensationReset = onRawExposureCompensationReset,
+                )
+            }
             if (showDngMetadataControls) {
                 RawDngMetadataCorrectionSettings(
                     rawBlackLevelMode = rawBlackLevelMode,
@@ -276,7 +262,8 @@ fun RawEditPanel(
                     onRawCustomBlackLevelChange = onRawCustomBlackLevelChange,
                     onRawWhiteLevelModeChange = onRawWhiteLevelModeChange,
                     onRawCustomWhiteLevelChange = onRawCustomWhiteLevelChange,
-                    onRawCfaCorrectionModeChange = onRawCfaCorrectionModeChange
+                    onRawCfaCorrectionModeChange = onRawCfaCorrectionModeChange,
+                    useDropdowns = compactLayout,
                 )
             }
         }
@@ -294,12 +281,87 @@ fun RawEditPanel(
 }
 
 @Composable
+internal fun RawLightAdjustmentSliders(
+    rawExposureCompensation: Float,
+    rawHighlightsAdjustment: Float,
+    rawShadowsAdjustment: Float,
+    rawBlackPointCorrection: Float,
+    rawWhitePointCorrection: Float,
+    onRawExposureCompensationChange: (Float) -> Unit,
+    onRawHighlightsAdjustmentChange: (Float) -> Unit,
+    onRawShadowsAdjustmentChange: (Float) -> Unit,
+    onRawBlackPointCorrectionChange: (Float) -> Unit,
+    onRawWhitePointCorrectionChange: (Float) -> Unit,
+    onAdjustmentStart: () -> Unit,
+    onAdjustmentEnd: () -> Unit,
+    onRawExposureCompensationReset: ((Float) -> Unit)? = null,
+) {
+    SliderSettingItem(
+        title = stringResource(R.string.settings_raw_exposure_compensation),
+        value = rawExposureCompensation,
+        valueRange = MeteringSystem.RAW_EXPOSURE_MIN_EV..MeteringSystem.RAW_EXPOSURE_MAX_EV,
+        resetValue = 0f,
+        onResetValue = onRawExposureCompensationReset,
+        onValueChange = {
+            onAdjustmentStart()
+            onRawExposureCompensationChange(it)
+        },
+        onValueChangeFinished = onAdjustmentEnd,
+    )
+    SliderSettingItem(
+        title = stringResource(R.string.settings_raw_highlights_adjustment),
+        value = rawHighlightsAdjustment,
+        valueRange = -1f..1f,
+        resetValue = 0f,
+        onValueChange = {
+            onAdjustmentStart()
+            onRawHighlightsAdjustmentChange(it)
+        },
+        onValueChangeFinished = onAdjustmentEnd,
+    )
+    SliderSettingItem(
+        title = stringResource(R.string.settings_raw_shadows_adjustment),
+        value = rawShadowsAdjustment,
+        valueRange = -1f..1f,
+        resetValue = 0f,
+        onValueChange = {
+            onAdjustmentStart()
+            onRawShadowsAdjustmentChange(it)
+        },
+        onValueChangeFinished = onAdjustmentEnd,
+    )
+    SliderSettingItem(
+        title = stringResource(R.string.settings_raw_blacks_adjustment),
+        value = rawBlackPointCorrection,
+        valueRange = -1f..1f,
+        resetValue = 0f,
+        onValueChange = {
+            onAdjustmentStart()
+            onRawBlackPointCorrectionChange(it)
+        },
+        onValueChangeFinished = onAdjustmentEnd,
+    )
+    SliderSettingItem(
+        title = stringResource(R.string.settings_raw_whites_adjustment),
+        value = rawWhitePointCorrection,
+        valueRange = -1f..1f,
+        resetValue = 0f,
+        onValueChange = {
+            onAdjustmentStart()
+            onRawWhitePointCorrectionChange(it)
+        },
+        onValueChangeFinished = onAdjustmentEnd,
+    )
+}
+
+@Composable
 fun RawRenderingEngineSettingsPanel(
     selectedDcpId: String?,
     rawDcpIdsByLens: Map<String, String?> = emptyMap(),
     dcpLensOptions: List<RawDcpLensOption> = emptyList(),
     availableDcps: List<DcpInfo>,
     rawRenderingEngine: RawRenderingEngine,
+    rawExposureCompensation: Float,
     rawToneMappingParameters: RawToneMappingParameters,
     spectralFilmSelection: SpectralFilmSelection?,
     spectralFilmPrint: String?,
@@ -324,6 +386,14 @@ fun RawRenderingEngineSettingsPanel(
     showToneMappingControls: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val filmLutSettings = filmLutGenerationSettings(
+        engine = rawRenderingEngine,
+        exposureEv = rawExposureCompensation,
+        tone = rawToneMappingParameters,
+        spectralFilmSelection = spectralFilmSelection,
+        spectralFilmPrint = spectralFilmPrint,
+        fotufilmDocument = fotufilmDocument,
+    )
     Column(modifier = modifier.fillMaxWidth()) {
         RawRenderingEngineSelector(
             selectedEngine = rawRenderingEngine,
@@ -481,10 +551,29 @@ fun RawRenderingEngineSettingsPanel(
                 },
             )
             Spacer(modifier = Modifier.height(16.dp))
-            if (!isPositiveFilm) {
+            if (!isPositiveFilm && spectralFilmSelection != null) {
+                SwitchSettingItem(
+                    title = stringResource(R.string.spektrafilm_scan_film),
+                    description = stringResource(R.string.spektrafilm_scan_film_description),
+                    checked = spectralFilmSelection.tuning.scanFilm,
+                    onCheckedChange = { scanFilm ->
+                        onSpectralFilmSelectionChange(
+                            spectralFilmSelection.copy(tuning = spectralFilmSelection.tuning.copy(scanFilm = scanFilm))
+                        )
+                    },
+                )
+            }
+            if (!isPositiveFilm && spectralFilmSelection?.tuning?.scanFilm != true) {
                 RawSpectralPrintSelector(
                     selectedPrint = spectralFilmPrint,
                     onSelectPrint = onSpectralFilmPrintChange,
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+            if (showToneMappingControls && spectralFilmSelection != null) {
+                SpektrafilmControls(
+                    selection = spectralFilmSelection,
+                    onSelectionChange = onSpectralFilmSelectionChange,
                 )
                 Spacer(modifier = Modifier.height(16.dp))
             }
@@ -504,12 +593,15 @@ fun RawRenderingEngineSettingsPanel(
             RawToneMappingControls(
                 rawRenderingEngine = rawRenderingEngine,
                 params = rawToneMappingParameters.normalized(),
-                spectralFilmSelection = spectralFilmSelection,
                 onParamsChange = onRawToneMappingParametersChange,
-                onSpectralFilmSelectionChange = onSpectralFilmSelectionChange,
                 onAdjustmentStart = onAdjustmentStart,
                 onAdjustmentEnd = onAdjustmentEnd,
             )
+        }
+
+        if (filmLutSettings != null) {
+            FilmLutSaveAction(filmLutSettings, rawRenderingEngineName(rawRenderingEngine))
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
@@ -527,6 +619,7 @@ fun RawDngMetadataCorrectionSettings(
     onRawWhiteLevelModeChange: (String) -> Unit,
     onRawCustomWhiteLevelChange: (Float) -> Unit,
     onRawCfaCorrectionModeChange: (String) -> Unit,
+    useDropdowns: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
@@ -543,7 +636,8 @@ fun RawDngMetadataCorrectionSettings(
                 "Custom" to stringResource(R.string.settings_black_level_custom)
             ),
             currentLevel = rawBlackLevelMode,
-            onLevelSelected = onRawBlackLevelModeChange
+            onLevelSelected = onRawBlackLevelModeChange,
+            useDropdown = useDropdowns,
         )
         if (rawBlackLevelMode == "Custom") {
             RawNumberInputSetting(
@@ -564,7 +658,8 @@ fun RawDngMetadataCorrectionSettings(
                 RawWhiteLevelCorrection.MODE_CUSTOM to stringResource(R.string.settings_white_level_custom)
             ),
             currentLevel = rawWhiteLevelMode,
-            onLevelSelected = onRawWhiteLevelModeChange
+            onLevelSelected = onRawWhiteLevelModeChange,
+            useDropdown = useDropdowns,
         )
         if (rawWhiteLevelMode == RawWhiteLevelCorrection.MODE_CUSTOM) {
             RawNumberInputSetting(
@@ -592,7 +687,8 @@ fun RawDngMetadataCorrectionSettings(
                 RawCfaCorrection.MODE_8X8_BGGR to stringResource(R.string.settings_cfa_correction_8x8_bggr)
             ),
             currentLevel = rawCfaCorrectionMode,
-            onLevelSelected = onRawCfaCorrectionModeChange
+            onLevelSelected = onRawCfaCorrectionModeChange,
+            useDropdown = useDropdowns,
         )
     }
 }
@@ -795,8 +891,13 @@ private fun RawChoiceSetting(
     levels: List<Pair<String, String>>,
     currentLevel: String,
     onLevelSelected: (String) -> Unit,
+    useDropdown: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    if (useDropdown) {
+        RawChoiceDropdown(title, description, levels, currentLevel, onLevelSelected, modifier)
+        return
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -838,6 +939,55 @@ private fun RawChoiceSetting(
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RawChoiceDropdown(
+    title: String,
+    description: String,
+    levels: List<Pair<String, String>>,
+    currentLevel: String,
+    onLevelSelected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button) { expanded = true }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, color = Color.White, fontSize = 16.sp)
+            Text(description, color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp, lineHeight = 18.sp)
+            Text(
+                text = levels.firstOrNull { (level, _) -> level == currentLevel }?.second ?: currentLevel,
+                color = AccentColor,
+                fontSize = 14.sp,
+            )
+        }
+        Spacer(Modifier.width(16.dp))
+        Box {
+            Icon(AppIcons.ExpandMore, contentDescription = null, tint = Color.White.copy(alpha = 0.6f))
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier.heightIn(max = 320.dp),
+                containerColor = Color(0xFF2C2C2E),
+            ) {
+                levels.forEach { (level, label) ->
+                    DropdownMenuItem(
+                        text = { Text(label, color = if (level == currentLevel) AccentColor else Color.White) },
+                        onClick = {
+                            expanded = false
+                            onLevelSelected(level)
+                        },
                     )
                 }
             }
@@ -1073,39 +1223,11 @@ fun RawEngineToneCurveControls(
 private fun RawToneMappingControls(
     rawRenderingEngine: RawRenderingEngine,
     params: RawToneMappingParameters,
-    spectralFilmSelection: SpectralFilmSelection?,
     onParamsChange: (RawToneMappingParameters) -> Unit,
-    onSpectralFilmSelectionChange: (SpectralFilmSelection?) -> Unit,
     onAdjustmentStart: () -> Unit,
     onAdjustmentEnd: () -> Unit
 ) {
-    var localSpectralFilmTuning by remember(spectralFilmSelection?.id) {
-        mutableStateOf(spectralFilmSelection?.tuning ?: SpectralFilmTuning.DEFAULT)
-    }
-    var spectralFilmTuningExpanded by remember(spectralFilmSelection?.id) { mutableStateOf(false) }
-
-    LaunchedEffect(spectralFilmSelection) {
-        localSpectralFilmTuning = spectralFilmSelection?.tuning ?: SpectralFilmTuning.DEFAULT
-    }
-
-    fun updateSpectralFilmTuning(value: SpectralFilmTuning) {
-        onAdjustmentStart()
-        localSpectralFilmTuning = value
-    }
-
-    fun commitSpectralFilmDensityGains() {
-        val selection = spectralFilmSelection ?: return
-        onSpectralFilmSelectionChange(selection.copy(tuning = localSpectralFilmTuning.normalized()))
-        onAdjustmentEnd()
-    }
-
     when (rawRenderingEngine) {
-        RawRenderingEngine.AdobeCurve,
-        RawRenderingEngine.Hncs,
-        RawRenderingEngine.Lumix,
-        RawRenderingEngine.Canon,
-        RawRenderingEngine.Leica -> Unit
-
         RawRenderingEngine.AgX,
         RawRenderingEngine.DarktableFilmic -> {
             RawEngineToneCurveControls(
@@ -1117,91 +1239,7 @@ private fun RawToneMappingControls(
             )
         }
 
-        RawRenderingEngine.Spektrafilm -> {
-            if (!SpectralFilmUiInfo.isPositiveFilm(spectralFilmSelection?.id)) {
-                RawSpectralFilmTuningHeader(
-                    expanded = spectralFilmTuningExpanded,
-                    onClick = { spectralFilmTuningExpanded = !spectralFilmTuningExpanded }
-                )
-                if (spectralFilmTuningExpanded) {
-                    SliderSettingItem(
-                        title = stringResource(R.string.settings_spectral_film_c_density_gain),
-                        value = localSpectralFilmTuning.cDensityGain,
-                        valueRange = SpectralFilmTuning.MIN_DENSITY_GAIN..SpectralFilmTuning.MAX_DENSITY_GAIN,
-                        resetValue = 1f,
-                        valueTextFormatter = { "${(it * 100f).roundToInt()}%" },
-                        onValueChange = {
-                            updateSpectralFilmTuning(localSpectralFilmTuning.copy(cDensityGain = it))
-                        },
-                        onValueChangeFinished = ::commitSpectralFilmDensityGains
-                    )
-                    SliderSettingItem(
-                        title = stringResource(R.string.settings_spectral_film_m_density_gain),
-                        value = localSpectralFilmTuning.mDensityGain,
-                        valueRange = SpectralFilmTuning.MIN_DENSITY_GAIN..SpectralFilmTuning.MAX_DENSITY_GAIN,
-                        resetValue = 1f,
-                        valueTextFormatter = { "${(it * 100f).roundToInt()}%" },
-                        onValueChange = {
-                            updateSpectralFilmTuning(localSpectralFilmTuning.copy(mDensityGain = it))
-                        },
-                        onValueChangeFinished = ::commitSpectralFilmDensityGains
-                    )
-                    SliderSettingItem(
-                        title = stringResource(R.string.settings_spectral_film_y_density_gain),
-                        value = localSpectralFilmTuning.yDensityGain,
-                        valueRange = SpectralFilmTuning.MIN_DENSITY_GAIN..SpectralFilmTuning.MAX_DENSITY_GAIN,
-                        resetValue = 1f,
-                        valueTextFormatter = { "${(it * 100f).roundToInt()}%" },
-                        onValueChange = {
-                            updateSpectralFilmTuning(localSpectralFilmTuning.copy(yDensityGain = it))
-                        },
-                        onValueChangeFinished = ::commitSpectralFilmDensityGains
-                    )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-        }
-
         else -> Unit
-    }
-}
-
-@Composable
-private fun RawSpectralFilmTuningHeader(
-    expanded: Boolean,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = stringResource(R.string.settings_spectral_film_tuning),
-                color = Color.White,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Normal
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = stringResource(R.string.settings_spectral_film_tuning_description),
-                color = Color.White.copy(alpha = 0.55f),
-                fontSize = 13.sp,
-                lineHeight = 18.sp
-            )
-        }
-        Icon(
-            imageVector = AppIcons.ChevronRight,
-            contentDescription = null,
-            tint = Color.White.copy(alpha = 0.75f),
-            modifier = Modifier
-                .size(22.dp)
-                .rotate(if (expanded) 90f else 0f)
-        )
     }
 }
 
@@ -2206,13 +2244,11 @@ fun RawBaselineColorCorrectionBottomSheet(
     availableLuts: List<LutInfo>,
     thumbnail: Bitmap?,
     title: String = stringResource(R.string.settings_baseline_raw_title),
-    containerColor: Color? = null,
     onSelectLut: (String?) -> Unit,
     onEditRecipe: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     AppModalBottomSheet(
-        containerColor = containerColor,
         style = AppSheetStyle.Translucent,
         onDismissRequest = onDismiss,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Color.White.copy(alpha = 0.2f)) }
@@ -2366,8 +2402,8 @@ fun RawSpectralFilmSelector(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (isSelected) AccentColor.copy(alpha = 0.15f) else Color.Transparent)
                                 .clickable {
-                                    onSelectFilm(film)
                                     showSheet = false
+                                    if (!isSelected) onSelectFilm(film)
                                 }
                                 .padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -2475,8 +2511,8 @@ fun RawSpectralPrintSelector(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (isSelected) AccentColor.copy(alpha = 0.15f) else Color.Transparent)
                                 .clickable {
-                                    onSelectPrint(print)
                                     showSheet = false
+                                    if (!isSelected) onSelectPrint(print)
                                 }
                                 .padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically,

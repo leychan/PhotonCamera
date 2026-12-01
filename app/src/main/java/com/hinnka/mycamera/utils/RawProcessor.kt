@@ -16,14 +16,15 @@ import com.hinnka.mycamera.raw.DngBaselineExposure
 import com.hinnka.mycamera.raw.DngSdkColorSpec
 import com.hinnka.mycamera.raw.DngProfileToneCurve
 import com.hinnka.mycamera.raw.RawCfaCorrection
+import com.hinnka.mycamera.raw.RawColorCalibrationPolicy
 import com.hinnka.mycamera.raw.RawDefaultCropOverride
 import com.hinnka.mycamera.raw.RawDngProfilePreparation
 import com.hinnka.mycamera.raw.RawDngProfilePreparationOptions
 import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.raw.RawPhysicalCrop
+import com.hinnka.mycamera.raw.DngNoiseProfile
 import com.hinnka.mycamera.raw.RawNoiseProfileLayout
 import com.hinnka.mycamera.raw.RawRenderingEngine
-import com.hinnka.mycamera.raw.RawSceneExposureDeviceLimits
 import com.hinnka.mycamera.raw.RawWhiteLevelCorrection
 import com.hinnka.mycamera.raw.toAdobeDefaultMeteringPlan
 import java.io.File
@@ -116,8 +117,10 @@ object RawProcessor {
         defaultCrop: Rect,
         rotation: Int,
         profilePreparation: RawDngProfilePreparation,
+        /** [DngNoiseProfile] of merged pixels; null for the single-frame Camera2 model. */
+        noiseProfile: FloatArray? = null,
     ): RawMetadata {
-        val dngChannelNoise = resolveDngWriterNoiseProfile(captureResult)
+        val dngChannelNoise = resolveDngWriterNoiseProfile(captureResult, characteristics, noiseProfile)
         val metadata = buildAdobeDngColorMetadata(
             width = width,
             height = height,
@@ -204,7 +207,7 @@ object RawProcessor {
             postRawSensitivityBoost = 1f,
             baselineExposure = DngBaselineExposure.sanitize(profilePreparation.baselineExposureEv),
             shadowScale = 1f,
-            channelNoiseProfile = resolveDngWriterNoiseProfile(captureResult),
+            channelNoiseProfile = resolveDngWriterNoiseProfile(captureResult, characteristics),
             noiseProfileLayout = RawNoiseProfileLayout.DNG_RGB,
             afRegions = null,
             activeArray = Rect(0, 0, width, height),
@@ -226,7 +229,8 @@ object RawProcessor {
         userExposureBias: Float? = null,
         captureExposureCompensationEv: Float = 0f,
     ): RawMetadata {
-        val dngWhiteBalance = resolveDngWriterWhiteBalance(captureResult)
+        val calibration = RawColorCalibrationPolicy.fromCapture(characteristics, captureResult)
+        val dngWhiteBalance = resolveDngWriterWhiteBalance(captureResult, calibration.asShotNeutral)
         val metadata = RawMetadata.create(
             width = width,
             height = height,
@@ -244,7 +248,7 @@ object RawProcessor {
         // may differ from SensorNeutralColorPoint; none of their derived color state
         // may survive into either the capture-profile pass or the first HNCS render.
         val sourceProfile = SuperResolutionDngWriter.buildEmbeddedProfile(
-            characteristics = characteristics,
+            calibration = calibration,
             imageLayout = SuperResolutionDngWriter.ImageLayout.CFA,
         )
         return requireNotNull(
@@ -254,8 +258,11 @@ object RawProcessor {
         ) { "Unable to resolve the serialized DNG source color calibration" }
     }
 
-    private fun resolveDngWriterWhiteBalance(captureResult: CaptureResult): FloatArray {
-        val neutral = SuperResolutionDngWriter.resolveAsShotNeutral(captureResult)
+    private fun resolveDngWriterWhiteBalance(
+        captureResult: CaptureResult,
+        synthesizedNeutral: FloatArray?,
+    ): FloatArray {
+        val neutral = SuperResolutionDngWriter.resolveAsShotNeutral(captureResult, synthesizedNeutral)
         val green = neutral[1]
         return floatArrayOf(
             (green / neutral[0]).toFloat(),
@@ -265,38 +272,19 @@ object RawProcessor {
         )
     }
 
-    private fun resolveDngWriterNoiseProfile(captureResult: CaptureResult): FloatArray {
-        val source = captureResult.get(CaptureResult.SENSOR_NOISE_PROFILE)
-            ?.takeIf { it.size >= 3 }
+    /**
+     * The NoiseProfile serialized into Photon DNGs ([DngNoiseProfile] R, G, B order) in the
+     * DNG_RGB metadata layout. [override] replaces the single-frame Camera2 model when the
+     * pixels are not single-frame (a merge's output noise model).
+     */
+    private fun resolveDngWriterNoiseProfile(
+        captureResult: CaptureResult,
+        characteristics: CameraCharacteristics,
+        override: FloatArray? = null,
+    ): FloatArray {
+        val rgb = override ?: DngNoiseProfile.fromCamera2(captureResult, characteristics)
             ?: return floatArrayOf(0f, 0f)
-
-        fun safePair(index: Int): Pair<Float, Float>? {
-            val pair = source.getOrNull(index) ?: return null
-            val slope = pair.first.takeIf { it.isFinite() && it >= 0.0 }?.toFloat() ?: return null
-            val offset = pair.second.takeIf { it.isFinite() && it >= 0.0 }?.toFloat() ?: return null
-            return slope to offset
-        }
-
-        val red = safePair(0) ?: return floatArrayOf(0f, 0f)
-        val green = if (source.size >= 4) {
-            val even = safePair(1) ?: return floatArrayOf(0f, 0f)
-            val odd = safePair(2) ?: return floatArrayOf(0f, 0f)
-            (even.first + odd.first) * 0.5f to (even.second + odd.second) * 0.5f
-        } else {
-            safePair(1) ?: return floatArrayOf(0f, 0f)
-        }
-        val blue = safePair(if (source.size >= 4) 3 else 2)
-            ?: return floatArrayOf(0f, 0f)
-        return floatArrayOf(
-            red.first,
-            red.second,
-            green.first,
-            green.second,
-            blue.first,
-            blue.second,
-            0f,
-            0f,
-        )
+        return rgb.copyOf(8)
     }
 
     /**
@@ -475,6 +463,7 @@ object RawProcessor {
         height: Int,
         characteristics: CameraCharacteristics,
         captureResult: CaptureResult,
+        cfaPeriod: Int = 2,
     ): RawPhysicalCrop {
         val preCorrection = characteristics.get(
             CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
@@ -503,6 +492,7 @@ object RawProcessor {
                 height = height,
                 phaseOriginX = activeSourceBounds.left,
                 phaseOriginY = activeSourceBounds.top,
+                phasePeriod = cfaPeriod,
             ),
         ) { "RAW active array cannot contain a complete Bayer cell: $activeSourceBounds" }
         val sourceCrop = RawDefaultCropOverride.alignToBayerPhase(
@@ -511,6 +501,7 @@ object RawProcessor {
             height = height,
             phaseOriginX = activeSourceBounds.left,
             phaseOriginY = activeSourceBounds.top,
+            phasePeriod = cfaPeriod,
         ) ?: phaseAlignedActiveBounds
         return RawPhysicalCrop(
             sourceBounds = sourceCrop,
@@ -572,7 +563,8 @@ object RawProcessor {
                 width = image.width,
                 height = image.height,
                 characteristics = characteristics,
-                captureResult = captureResult
+                captureResult = captureResult,
+                sourceFormat = image.sourceFormat,
             )
             PLog.i(TAG, "Writing RAW_SENSOR DNG with custom writer")
             saveRawBufferToDng(
@@ -653,7 +645,6 @@ object RawProcessor {
     suspend fun prepareRawDngProfile(
         rawBuffer: ByteBuffer?,
         gpuLinearRgbSource: GpuLinearRgbSource? = null,
-        fastMomentsRawStats: com.hinnka.mycamera.raw.RawSceneAERawStats? = null,
         width: Int,
         height: Int,
         characteristics: CameraCharacteristics,
@@ -677,6 +668,8 @@ object RawProcessor {
         options: RawDngProfilePreparationOptions,
         defaultCrop: Rect,
         physicalRawCrop: RawPhysicalCrop? = null,
+        /** [DngNoiseProfile] of merged pixels; null for the single-frame Camera2 model. */
+        noiseProfile: FloatArray? = null,
     ): RawDngProfilePreparation? {
         if (!captureExposureCompensationEv.isFinite()) {
             PLog.e(
@@ -693,11 +686,9 @@ object RawProcessor {
             customWhiteLevel,
         ).toInt()
         val sourceBaselineExposureEv = DngBaselineExposure.sanitize(
-            baselineExposureEv ?: captureResult
-                .get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
-                ?.takeIf { it > 0 }
-                ?.let { kotlin.math.log2(it / 100.0).toFloat() }
-                ?: 0f
+            baselineExposureEv ?: DngBaselineExposure.fromPostRawSensitivityBoost(
+                captureResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST),
+            ),
         )
         val inputSamplesPerPixel = inputColStepSamples ?: imageLayout.samplesPerPixel
         val inputRowStrideBytes = (inputRowStepSamples
@@ -729,7 +720,7 @@ object RawProcessor {
             // The reusable single-frame demosaic must be bit-for-bit equivalent to the
             // demosaic that the immediate in-memory DNG render would have produced. That
             // render consumes the serialized DNG RGB noise profile, not Camera2's CFA layout.
-            channelNoiseProfile = resolveDngWriterNoiseProfile(captureResult),
+            channelNoiseProfile = resolveDngWriterNoiseProfile(captureResult, characteristics, noiseProfile),
             noiseProfileLayout = RawNoiseProfileLayout.DNG_RGB,
             postRawSensitivityBoost = 1f,
             baselineExposure = sourceBaselineExposureEv,
@@ -756,6 +747,7 @@ object RawProcessor {
         }
         val embeddedDngColorPlan = SuperResolutionDngWriter.resolveEmbeddedRenderPlan(
             characteristics = characteristics,
+            captureResult = captureResult,
             metadata = statsMetadata,
             imageLayout = imageLayout,
             profileGainTableMap = null,
@@ -772,17 +764,6 @@ object RawProcessor {
             colorCorrectionMatrix = meteringRenderPlan.colorCorrectionMatrix.copyOf(),
             cameraWhite = meteringRenderPlan.cameraWhite.copyOf(),
         )
-        val meteringFastMomentsRawStats = fastMomentsRawStats?.let { stats ->
-            val baseFrameMetering = stats.baseFrameMetering ?: return@let stats
-            stats.copy(
-                baseFrameMetering = baseFrameMetering.copy(
-                    lensShadingMap = cameraStatsMetadata.lensShadingMap?.copyOf(),
-                    lensShadingMapWidth = cameraStatsMetadata.lensShadingMapWidth,
-                    lensShadingMapHeight = cameraStatsMetadata.lensShadingMapHeight,
-                    lensShadingMapGrid = cameraStatsMetadata.lensShadingMapGrid?.copyOf(),
-                ),
-            )
-        }
         val captureProfile = options.captureProfilePreparer?.prepare(
             com.hinnka.mycamera.raw.RawDngCaptureProfileInput(
                 rawData = rawBuffer?.duplicate()?.order(ByteOrder.nativeOrder()),
@@ -793,21 +774,9 @@ object RawProcessor {
                 metadata = captureProfileMetadata.copy(profileGainTableMap = null),
                 meteringRenderPlan = meteringRenderPlan,
                 gpuLinearRgbSource = gpuLinearRgbSource,
-                fastMomentsRawStats = meteringFastMomentsRawStats,
-                sceneExposureDeviceLimits = RawSceneExposureDeviceLimits
-                    .fromCameraCharacteristics(characteristics),
             )
         )
-        val viewfinderExposureOffsetEv = captureProfile?.exposureOffsetEv
-            ?.takeIf { it.isFinite() }
-            ?.coerceIn(
-                com.hinnka.mycamera.raw.MeteringSystem.RAW_EXPOSURE_MIN_EV,
-                com.hinnka.mycamera.raw.MeteringSystem.RAW_EXPOSURE_MAX_EV,
-            )
-        val finalBaselineExposureEv = DngBaselineExposure.resolveCaptureBaseline(
-            sourceBaselineEv = sourceBaselineExposureEv,
-            legacyExposureOffsetEv = viewfinderExposureOffsetEv,
-        )
+        val finalBaselineExposureEv = DngBaselineExposure.sanitize(sourceBaselineExposureEv)
         val profileRequired = options.generatePhotonPgtm
         if (profileRequired && captureProfile?.profileGainTableMap == null) {
             PLog.e(
@@ -828,8 +797,6 @@ object RawProcessor {
             baselineExposureEv = finalBaselineExposureEv,
             hdrRatio = captureProfile?.hdrRatio,
             finalShortGain = captureProfile?.finalShortGain,
-            hdrNetPostExposureEv = captureProfile?.hdrNetPostExposureEv,
-            hdrNetInputExposureEv = captureProfile?.hdrNetInputExposureEv,
             rawSceneExposureSummaryText = captureProfile?.rawSceneExposureSummaryText,
             profileGainTableMap = preparedProfileGainTableMap,
             gpuDemosaicedRawSource = captureProfile?.gpuDemosaicedRawSource,
@@ -838,16 +805,8 @@ object RawProcessor {
                 TAG,
                 "RAW_SCENE_EXPOSURE stage=SHARED_PROFILE_READY " +
                     "enabled=${options.captureProfilePreparer != null} " +
-                    "viewfinderBrightnessMatch=${viewfinderExposureOffsetEv != null} " +
                     "sourceBaselineEv=$sourceBaselineExposureEv " +
                     "sourceBaselineGain=${DngBaselineExposure.exactGain(sourceBaselineExposureEv)} " +
-                    "viewfinderExposureOffsetEv=$viewfinderExposureOffsetEv " +
-                    "baselineExposureSource=" +
-                    "${if (viewfinderExposureOffsetEv != null) {
-                        "SOURCE_PLUS_VIEWFINDER_MATCH"
-                    } else {
-                        "SOURCE_METADATA"
-                    }} " +
                     "finalBaselineEv=${finalProfile.baselineExposureEv} " +
                     "finalBaselineGain=${DngBaselineExposure.exactGain(finalProfile.baselineExposureEv)} " +
                     "pgtm=${finalProfile.profileGainTableMap != null} " +
@@ -892,6 +851,8 @@ object RawProcessor {
         defaultCrop: Rect,
         preparedDngProfile: RawDngProfilePreparation? = null,
         physicalRawCrop: RawPhysicalCrop? = null,
+        /** [DngNoiseProfile] of merged pixels; null for the single-frame Camera2 model. */
+        noiseProfile: FloatArray? = null,
     ): Boolean {
         val resolvedCfaPattern = resolveCfaPatternForMode(cfaPattern, cfaCorrectionMode)
         val resolvedBlackLevel = resolveBlackLevelForMode(blackLevel, blackLevelMode, customBlackLevel)
@@ -989,6 +950,7 @@ object RawProcessor {
             profileName = writtenProfileName,
             profileToneCurve = writtenProfileToneCurve,
             rawSceneExposureSummaryText = preparedProfile?.rawSceneExposureSummaryText,
+            noiseProfile = noiseProfile,
             imageLayout = imageLayout,
             compression = compression,
             inputRowStepSamples = inputRowStepSamples,

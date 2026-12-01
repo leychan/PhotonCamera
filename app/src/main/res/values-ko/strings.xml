@@ -6,6 +6,9 @@
     <string name="settings">설정</string>
     <string name="flash">플래시</string>
     <string name="timer">타이머</string>
+    <string name="capture_mode_ultra_high_resolution">초고화질</string>
+    <string name="camera_ultra_high_resolution_retry">초고화질 촬영이 완료되지 않았습니다. 셔터를 다시 눌러 주세요.</string>
+    <string name="camera_ultra_high_resolution_unavailable">이 렌즈에서는 초고화질을 사용할 수 없어 표준 해상도로 전환했습니다.</string>
     <string name="histogram">히스토그램</string>
     <string name="back">뒤로</string>
     
@@ -26,6 +29,12 @@
     <string name="share">공유</string>
     <string name="delete">삭제</string>
     <string name="export">내보내기</string>
+    <string name="film_lut_generate">사진 필터로 저장</string>
+    <string name="film_lut_generate_description">현재 %1$s의 색상과 톤을 사진 필터로 저장합니다. 입자, 할레이션, 확산 등 공간 효과는 제외됩니다.</string>
+    <string name="film_lut_generate_action_description">현재 필름 색감을 필터 라이브러리에 추가</string>
+    <string name="film_lut_generate_progress">필터 생성 중…</string>
+    <string name="film_lut_generate_success">필터가 라이브러리에 추가되었습니다</string>
+    <string name="film_lut_generate_failed">필터를 생성하지 못했습니다</string>
     <string name="export_video_select_resolution">내보내기 해상도 선택</string>
     <string name="export_video_resolution_original">원본 해상도</string>
     <string name="export_video_resolution_8k">8K</string>
@@ -67,6 +76,8 @@
     <string name="none">없음</string>
     <string name="show_app_branding">앱 브랜딩 표시</string>
     <string name="import_photo">가져오기</string>
+    <string name="import_from_photo_library">사진 보관함</string>
+    <string name="import_from_files">파일</string>
     <string name="watermark_adjustment">워터마크 조정</string>
     <string name="logo">로고</string>
     <string name="text_content">텍스트 내용</string>
@@ -89,7 +100,10 @@
     <string name="settings_level_description">촬영 중 수평계 표시</string>
     <string name="settings_grid_lines">격자선</string>
     <string name="settings_grid_description">구도를 위한 격자선 표시</string>
+    <string name="settings_focus_magnifier">수동 초점 확대</string>
+    <string name="settings_focus_magnifier_description">수동 초점 조절 시 뷰파인더 중앙의 확대 화면을 뷰파인더 위에 표시합니다</string>
     <string name="settings_grid_style">격자 스타일</string>
+    <string name="grid_style_off">꺼짐</string>
     <string name="grid_style_thirds">삼분할</string>
     <string name="grid_style_diagonals">대각선</string>
     <string name="grid_style_golden_ratio">황금비</string>
@@ -250,6 +264,8 @@
     <string name="delete_category_title">카테고리 삭제</string>
     <string name="delete_category_message">카테고리 \"%s\"을(를) 삭제하시겠습니까? 이 카테고리의 LUT는 분류되지 않음으로 초기화됩니다.</string>
     <string name="built_in">내장</string>
+    <string name="lut_category_digital">디지털</string>
+    <string name="lut_category_film">필름</string>
     <string name="custom">사용자 정의</string>
     <string name="input_curve">입력 곡선</string>
     
@@ -279,13 +295,14 @@
     <string name="refresh_success">미리보기 새로고침됨</string>
     <string name="refresh_failed">미리보기 새로고침 실패</string>
     <string name="settings_dro_mode">RAW 동적 범위 최적화 도구 (DRO)</string>
+    <string name="settings_raw_adaptive_exposure_mode">동적 범위 최적화</string>
     <string name="settings_dro_off">꺼짐</string>
     <string name="settings_dro_dr100">DR100</string>
     <string name="settings_dro_dr200">DR200</string>
     <string name="settings_dro_dr400">DR400</string>
     <string name="settings_raw_color_engine_hncs_description">Hasselblad Natural Colour Solution: 핫셀블라드가 독자적으로 개발한 컬러 매니지먼트 시스템</string>
-    <string name="settings_raw_max_default_sharpening">HDR+ 기본 선명도</string>
-    <string name="settings_raw_max_default_sharpening_description">HDR+ 촬영 결과를 현상할 때 기본으로 적용할 선명도입니다.</string>
+    <string name="settings_raw_max_default_sharpening">기본 선명도</string>
+    <string name="settings_raw_max_default_sharpening_description">사진을 현상할 때 적용하는 선명도 보정 강도를 조절합니다.</string>
     <string name="preset_import">프리셋 가져오기</string>
     <string name="preset_export">프리셋 내보내기</string>
     <string name="preset_import_success">프리셋 %1$d개를 가져왔습니다</string>
@@ -353,15 +370,16 @@
     <string name="settings_raw_color_engine_fotufilm">Fotufilm</string>
     <string name="settings_raw_color_engine_fotufilm_description">물리 기반의 완전한 필름 시뮬레이션. 분광 노출, 현상, 입자, 헐레이션, 인화를 재현하며 현상과 인화를 세밀하게 조정할 수 있습니다.</string>
     <string name="settings_raw_canon_color_matrix">색상 행렬</string>
-    <string name="settings_raw_canon_color_matrix_description">RAW 색상 보정에 촬영 기기 또는 EOS R5의 색상 행렬을 사용합니다.</string>
+    <string name="settings_raw_canon_color_matrix_description">색상 보정에 사용할 색상 행렬을 촬영 기기와 EOS R5 중에서 선택합니다.</string>
     <string name="settings_raw_canon_color_matrix_device">기본값</string>
     <string name="settings_raw_canon_color_matrix_r5">EOS R5</string>
     <string name="settings_raw_leica_color_matrix">색상 행렬</string>
-    <string name="settings_raw_leica_color_matrix_description">RAW 색상 보정에 촬영 기기 또는 M9의 색상 행렬을 사용합니다.</string>
+    <string name="settings_raw_leica_color_matrix_description">색상 보정에 사용할 색상 행렬을 촬영 기기와 M9 중에서 선택합니다.</string>
     <string name="settings_raw_leica_color_matrix_device">기본값</string>
     <string name="settings_raw_leica_color_matrix_m9">M9</string>
     <string name="camera_focus_point_label">초점</string>
     <string name="camera_metering_point_label">측광점</string>
+    <string name="spektrafilm_section_film">필름 노출 및 현상</string>
     <!-- Fotufilm controls -->
     <string name="fotufilm_section_filmStock">필름</string>
     <string name="fotufilm_section_filmGrain">입자</string>
@@ -487,4 +505,12 @@
     <string name="fotufilm_value_minutes">%1$s분</string>
     <string name="fotufilm_value_years">%1$s년</string>
     <!-- /Fotufilm controls -->
+    <string name="save_as_preset">프리셋으로 저장</string>
+    <string name="frequent_filters">자주 사용</string>
+    <string name="camera_looks_more">더 보기</string>
+    <string name="camera_looks_collapse">접기</string>
+    <string name="preset_revert">되돌리기</string>
+    <string name="camera_white_balance_auto">자동</string>
+    <string name="settings_raw_preview_stream">미리보기 스트림</string>
+    <string name="settings_raw_preview_stream_description">일반 프로 모드에서 미리보기 화면의 소스를 선택합니다. YUV 미리보기에서도 RAW 사진을 촬영할 수 있습니다.</string>
 </resources>

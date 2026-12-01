@@ -14,11 +14,14 @@ import androidx.core.graphics.createBitmap
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.processor.GlesComputeWorkGroup
 import com.hinnka.mycamera.processor.DenoiseStrength
-import com.hinnka.mycamera.raw.denoise.PhotonDenoiseDump
-import com.hinnka.mycamera.raw.denoise.PhotonMultiScaleDenoiser
-import com.hinnka.mycamera.raw.denoise.PhotonNoiseModel
+import com.hinnka.mycamera.raw.RawEnginePreviewPlan
+import com.hinnka.mycamera.raw.RawEnginePreviewSettings
+import com.hinnka.mycamera.raw.RawForwardPreviewEngineGl
+import com.hinnka.mycamera.raw.MgcGlesSurfaces
 import com.hinnka.mycamera.utils.LargeDirectBuffer
 import com.hinnka.mycamera.utils.PLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -72,6 +75,13 @@ class LutImageProcessor(context: Context? = null) {
     private var lutTextureId = 0
     private val basicToneTextures = BasicToneGlTextures()
     private val logInput = LogInputGl()
+    private val previewEngine = RawEnginePreviewGl()
+    private val rawThumbnailEngineDelegate = lazy {
+        RawForwardPreviewEngineGl(checkNotNull(appContext)) {}
+    }
+    private val rawThumbnailEngine by rawThumbnailEngineDelegate
+    private var thumbnailEngineProgram = 0
+    private var rawThumbnailOutputProgram = 0
     private var framebufferId = 0
     private var outputTextureId = 0
     private var outputFramebufferWidth = 0
@@ -84,23 +94,16 @@ class LutImageProcessor(context: Context? = null) {
     private var texCoordBuffer: FloatBuffer? = null
     private var indexBuffer: ShortBuffer? = null
 
-    private var bitmapDenoisePassthroughProgram = 0
-    private var computeCapabilitiesChecked = false
-    private var computeCapabilitiesSupported = false
-    private val bitmapPhotonDenoiser = PhotonMultiScaleDenoiser()
+    private val bitmapMgcDenoiser = BitmapMgcDenoiser()
     private var lutSharpenProgram = 0
     private var lutLuminanceGainProgram = 0
-
-    private val bitmapDenoiseTexId = IntArray(2)
-    private val bitmapDenoiseFboId = IntArray(2)
-    private var bitmapDenoiseWidth = 0
-    private var bitmapDenoiseHeight = 0
     private var lutSharpenTextureId = 0
     private var lutSharpenFboId = 0
     private var lutSharpenWidth = 0
     private var lutSharpenHeight = 0
     private val filmGrainGl = FilmGrainGl(TAG)
     private val highlightDiffusionGl = HighlightDiffusionGl(TAG)
+    private val toneBase = ToneBaseGl(TAG)
 
     // HDF (Highlight Diffusion) 光晕效果资源
     private var hdfExtractBlurHProgram = 0
@@ -178,6 +181,44 @@ class LutImageProcessor(context: Context? = null) {
         ready
     }
 
+    internal suspend fun detailTileTextureLimit(): Int {
+        if (isReleased) return 0
+        return withContext(glDispatcher) {
+            if (isReleased || !initialize() ||
+                !EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            ) return@withContext 0
+
+            clearGlErrors()
+            val limits = IntArray(5)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, limits, 0)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_VIEWPORT_DIMS, limits, 1)
+            val version = IntArray(2)
+            GLES30.glGetIntegerv(GLES30.GL_MAJOR_VERSION, version, 0)
+            GLES30.glGetIntegerv(GLES30.GL_MINOR_VERSION, version, 1)
+            if (version[0] > 3 || version[0] == 3 && version[1] >= 1) {
+                GLES30.glGetIntegerv(GLES31.GL_MAX_FRAMEBUFFER_WIDTH, limits, 3)
+                GLES30.glGetIntegerv(GLES31.GL_MAX_FRAMEBUFFER_HEIGHT, limits, 4)
+            } else {
+                limits[3] = limits[0]
+                limits[4] = limits[0]
+            }
+            checkGlError("query detail tile dimensions", forDetailTiles = true)
+            limits.min()
+        }
+    }
+
+    internal suspend fun releaseDetailTileRenderBuffers() {
+        if (isReleased) return
+        withContext(NonCancellable + glDispatcher) {
+            releaseReadbackBuffer()
+            if (!isReleased && isInitialized &&
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            ) {
+                releaseImageRenderTargets()
+            }
+        }
+    }
+
     /**
      * 初始化 EGL 环境
      */
@@ -205,6 +246,7 @@ class LutImageProcessor(context: Context? = null) {
             val version = IntArray(2)
             if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
                 PLog.e(TAG, "Unable to initialize EGL")
+                eglDisplay = EGL14.EGL_NO_DISPLAY
                 return false
             }
             val eglExtensions = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS).orEmpty()
@@ -294,6 +336,8 @@ class LutImageProcessor(context: Context? = null) {
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to initialize", e)
             return false
+        } finally {
+            if (!isInitialized) releaseEgl()
         }
     }
 
@@ -303,8 +347,6 @@ class LutImageProcessor(context: Context? = null) {
      * @param argbData RGBA 16-bit 格式的像素数据 (ShortBuffer) [width, height, r1, g1, b1, a1, ...]
      * @param lutConfig LUT 配置
      * @param colorRecipeParams 色彩配方参数
-     * @param noiseReductionValue 降噪强度
-     * @param chromaNoiseReductionValue 减少杂色强度
      */
     suspend fun applyLut(
         argbData: ShortBuffer,
@@ -313,8 +355,6 @@ class LutImageProcessor(context: Context? = null) {
         colorSpace: ColorSpace,
         lutConfig: LutConfig?,
         colorRecipeParams: ColorRecipeParams?,
-        noiseReductionValue: Float = 0f,
-        chromaNoiseReductionValue: Float = 0f,
         lutMaskType: Int = 0,
     ): Bitmap = withContext(glDispatcher) {
         currentCoroutineContext().ensureActive()
@@ -331,8 +371,6 @@ class LutImageProcessor(context: Context? = null) {
 
         // 锐度属于色彩配方，在完成 sRGB 调色后统一处理；不读取 RAW/元数据锐化值。
         val sharpening: Float = colorRecipeParams?.sharpness?.coerceIn(-1f, 1f) ?: 0f
-        val noiseReduction: Float = noiseReductionValue
-        val chromaNoiseReduction: Float = chromaNoiseReductionValue
 
         // 激活上下文
         EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
@@ -345,15 +383,13 @@ class LutImageProcessor(context: Context? = null) {
         uploadImageTextureFromArgb(argbData, width, height)
         currentCoroutineContext().ensureActive()
 
-        val denoised = renderBitmapPhotonDenoise(imageTextureId, width, height, noiseReduction, chromaNoiseReduction)
-        currentCoroutineContext().ensureActive()
 
         // 上传 LUT 纹理
         if (lutConfig != null) {
             uploadLutTexture(lutConfig)
         }
 
-        val inputTexId = if (denoised) bitmapDenoiseTexId[1] else imageTextureId
+        val inputTexId = imageTextureId
 
         // HDF 光晕效果预处理（在主 shader 之前，需要模糊的光晕纹理）
         if (halation > 0f) {
@@ -379,6 +415,174 @@ class LutImageProcessor(context: Context? = null) {
         outputBitmap
     }
 
+    /** Apply the live-preview engine atlas to the sRGB-encoded original snapshot. */
+    suspend fun applyPreviewEngine(
+        bitmap: Bitmap,
+        plan: RawEnginePreviewPlan,
+        sceneLinearSource: Boolean = false,
+    ): Bitmap = withContext(glDispatcher) {
+        currentCoroutineContext().ensureActive()
+        check(!isReleased && initialize()) { "Cannot initialize preset thumbnail renderer" }
+        check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext))
+        if (thumbnailEngineProgram == 0) {
+            thumbnailEngineProgram = createFragmentProgram(
+                IMAGE_VERTEX_SHADER,
+                """
+                    #version 300 es
+                    precision highp float;
+                    precision highp int;
+                    in vec2 vTexCoord;
+                    out vec4 fragColor;
+                    uniform highp sampler2D uImageTexture;
+                    uniform bool uSceneLinearSource;
+                    ${PreviewColorShaderModules.COLOR_TRANSFER_CORE}
+                    ${RawEnginePreviewGl.SAMPLING_GLSL}
+                    ${RawEnginePreviewGl.SCENE_LINEAR_SAMPLING_GLSL}
+                    void main() {
+                        vec4 source = texture(uImageTexture, vTexCoord);
+                        vec3 developed = uSceneLinearSource
+                            ? sampleSceneLinearEnginePreview(srgbToLinear(source.rgb))
+                            : sampleEnginePreview(source.rgb);
+                        fragColor = vec4(developed, source.a);
+                    }
+                """.trimIndent().trimStart(),
+                "presetThumbnailEngine"
+            )
+            check(thumbnailEngineProgram != 0) { "Cannot compile preset thumbnail engine program" }
+        }
+        check(previewEngine.prepare(plan, sceneLinearInput = sceneLinearSource)) {
+            "Cannot prepare ${plan.engine} thumbnail mapping"
+        }
+        currentCoroutineContext().ensureActive()
+        setupFramebuffer(bitmap.width, bitmap.height)
+        uploadImageTexture(bitmap)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebufferId)
+        check(framebufferId != 0 && GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            "Incomplete preset thumbnail framebuffer"
+        }
+        GLES30.glViewport(0, 0, bitmap.width, bitmap.height)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GLES30.glUseProgram(thumbnailEngineProgram)
+        previewEngine.bind(GLES30.glGetUniformLocation(thumbnailEngineProgram, "uEnginePreviewLut"))
+        GLES30.glUniform1i(
+            GLES30.glGetUniformLocation(thumbnailEngineProgram, "uSceneLinearSource"),
+            if (sceneLinearSource) 1 else 0,
+        )
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, imageTextureId)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(thumbnailEngineProgram, "uImageTexture"), 0)
+        val identity = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(thumbnailEngineProgram, "uMVPMatrix"), 1, false, identity, 0)
+        try {
+            drawQuad(thumbnailEngineProgram)
+            val drawError = GLES30.glGetError()
+            check(drawError == GLES30.GL_NO_ERROR) { "Preset thumbnail engine draw failed: ${plan.engine}, GL=$drawError" }
+            val pixels = obtainReadbackBuffer(bitmap.width * bitmap.height * 4)
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
+            GLES30.glReadPixels(0, 0, bitmap.width, bitmap.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
+            val readError = GLES30.glGetError()
+            check(readError == GLES30.GL_NO_ERROR) { "Preset thumbnail readback failed: GL=$readError" }
+            pixels.position(0)
+            createBitmap(bitmap.width, bitmap.height).also { it.copyPixelsFromBuffer(pixels) }
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+    }
+
+    internal suspend fun applyRawPreviewEngine(
+        snapshot: RawThumbnailSnapshot,
+        settings: RawEnginePreviewSettings,
+    ): Bitmap {
+        val color = rawThumbnailEngine.resolve(settings, snapshot.metadata)
+        return withContext(glDispatcher) {
+            currentCoroutineContext().ensureActive()
+            check(!isReleased && initialize()) { "Cannot initialize RAW preset thumbnail renderer" }
+            check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext))
+            val width = snapshot.width
+            val height = snapshot.height
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            val source = MgcGlesSurfaces.texture(GLES30.GL_RGBA16F, width, height, "RAW preset source", GLES30.GL_LINEAR)
+            try {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, source)
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_UNPACK_BUFFER, 0)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_PIXELS, 0)
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_ROWS, 0)
+                GLES30.glTexSubImage2D(
+                    GLES30.GL_TEXTURE_2D, 0, 0, 0, width, height,
+                    GLES30.GL_RGBA, GLES30.GL_FLOAT, snapshot.pixels.duplicate(),
+                )
+                check(GLES30.glGetError() == GLES30.GL_NO_ERROR) { "RAW preset thumbnail upload failed" }
+                val prepared = checkNotNull(rawThumbnailEngine.prepare(source, width, height, color))
+                val developed = rawThumbnailEngine.render(prepared)
+                check(developed != 0) { "RAW preset engine ${settings.engine} failed" }
+                readRawThumbnail(developed, width, height)
+            } finally {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                MgcGlesSurfaces.deleteTextures(source)
+            }
+        }
+    }
+
+    private fun readRawThumbnail(texture: Int, width: Int, height: Int): Bitmap {
+        if (rawThumbnailOutputProgram == 0) {
+            rawThumbnailOutputProgram = createFragmentProgram(
+                IMAGE_VERTEX_SHADER,
+                """
+                    #version 300 es
+                    precision highp float;
+                    in vec2 vTexCoord;
+                    out vec4 fragColor;
+                    uniform highp sampler2D uImageTexture;
+                    ${PreviewColorShaderModules.COLOR_TRANSFER_CORE}
+                    void main() {
+                        vec3 linear = texture(uImageTexture, vTexCoord).rgb;
+                        fragColor = vec4(linearToSrgb(clamp(linear, 0.0, 1.0)), 1.0);
+                    }
+                """.trimIndent(),
+                "rawPresetThumbnailOutput",
+            )
+        }
+        val program = rawThumbnailOutputProgram
+        check(program != 0) { "Cannot compile RAW preset thumbnail output" }
+        setupFramebuffer(width, height)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebufferId)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GLES30.glUseProgram(program)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uImageTexture"), 0)
+        val identity = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uMVPMatrix"), 1, false, identity, 0)
+        drawQuad(program)
+        val pixels = obtainReadbackBuffer(width * height * 4)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
+        GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
+        check(GLES30.glGetError() == GLES30.GL_NO_ERROR) { "RAW preset thumbnail readback failed" }
+        pixels.position(0)
+        return createBitmap(width, height).also { it.copyPixelsFromBuffer(pixels) }
+    }
+
+    internal suspend fun bakePreviewEngineCube(plan: RawEnginePreviewPlan): FloatArray = withContext(glDispatcher) {
+        currentCoroutineContext().ensureActive()
+        check(!isReleased && initialize()) { "Cannot initialize film LUT renderer" }
+        check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext))
+        check(previewEngine.prepare(plan)) { "Cannot prepare ${plan.engine} LUT mapping" }
+        currentCoroutineContext().ensureActive()
+        previewEngine.readSrgbCube(obtainReadbackBuffer(RawEnginePreviewGl.ATLAS_READBACK_BYTES))
+    }
+
     suspend fun applyLutStack(
         argbData: ShortBuffer,
         width: Int,
@@ -386,8 +590,6 @@ class LutImageProcessor(context: Context? = null) {
         colorSpace: ColorSpace,
         baselineLayer: LutRenderLayer?,
         creativeLayer: LutRenderLayer?,
-        noiseReductionValue: Float = 0f,
-        chromaNoiseReductionValue: Float = 0f,
     ): Bitmap {
         val hasBaseline = baselineLayer?.lutConfig != null || baselineLayer?.colorRecipeParams != null
         val hasCreative = creativeLayer?.lutConfig != null || creativeLayer?.colorRecipeParams != null
@@ -399,16 +601,12 @@ class LutImageProcessor(context: Context? = null) {
                     height = height,
                     colorSpace = colorSpace,
                     lutConfig = baselineLayer.lutConfig,
-                    colorRecipeParams = baselineLayer.colorRecipeParams,
-                    noiseReductionValue = 0f,
-                    chromaNoiseReductionValue = 0f,
+                    colorRecipeParams = baselineLayer.colorRecipeParams
                 )
                 applyLut(
                     bitmap = baseBitmap,
                     lutConfig = creativeLayer.lutConfig,
-                    colorRecipeParams = creativeLayer.colorRecipeParams,
-                    noiseReductionValue = noiseReductionValue,
-                    chromaNoiseReductionValue = chromaNoiseReductionValue
+                    colorRecipeParams = creativeLayer.colorRecipeParams
                 )
             }
             hasBaseline -> applyLut(
@@ -417,9 +615,7 @@ class LutImageProcessor(context: Context? = null) {
                 height = height,
                 colorSpace = colorSpace,
                 lutConfig = baselineLayer.lutConfig,
-                colorRecipeParams = baselineLayer.colorRecipeParams,
-                noiseReductionValue = noiseReductionValue,
-                chromaNoiseReductionValue = chromaNoiseReductionValue
+                colorRecipeParams = baselineLayer.colorRecipeParams
             )
             else -> applyLut(
                 argbData = argbData,
@@ -427,9 +623,7 @@ class LutImageProcessor(context: Context? = null) {
                 height = height,
                 colorSpace = colorSpace,
                 lutConfig = creativeLayer?.lutConfig,
-                colorRecipeParams = creativeLayer?.colorRecipeParams,
-                noiseReductionValue = noiseReductionValue,
-                chromaNoiseReductionValue = chromaNoiseReductionValue
+                colorRecipeParams = creativeLayer?.colorRecipeParams
             )
         }
     }
@@ -440,22 +634,37 @@ class LutImageProcessor(context: Context? = null) {
      * @param bitmap 输入图片
      * @param lutConfig LUT 配置
      * @param colorRecipeParams 色彩配方参数
-     * @param noiseReductionValue 降噪强度
-     * @param chromaNoiseReductionValue 减少杂色强度
      */
     suspend fun applyLut(
         bitmap: Bitmap,
         lutConfig: LutConfig?,
         colorRecipeParams: ColorRecipeParams?,
-        noiseReductionValue: Float = 0f,
-        chromaNoiseReductionValue: Float = 0f,
         lutMaskType: Int = 0,
-    ): Bitmap = withContext(glDispatcher) {
-        currentCoroutineContext().ensureActive()
-        if (!isInitialized) {
-            if (!initialize()) {
-                return@withContext bitmap
+        forDetailTiles: Boolean = false,
+    ): Bitmap {
+        var rendered: Bitmap? = null
+        try {
+            return withContext(glDispatcher) {
+                renderBitmapLut(bitmap, lutConfig, colorRecipeParams, lutMaskType, forDetailTiles)
+                    .also { rendered = it }
             }
+        } catch (cancellation: CancellationException) {
+            if (forDetailTiles) rendered?.takeUnless { it === bitmap }?.recycle()
+            throw cancellation
+        }
+    }
+
+    private suspend fun renderBitmapLut(
+        bitmap: Bitmap,
+        lutConfig: LutConfig?,
+        colorRecipeParams: ColorRecipeParams?,
+        lutMaskType: Int,
+        forDetailTiles: Boolean,
+    ): Bitmap {
+        currentCoroutineContext().ensureActive()
+        if (!isInitialized && !initialize()) {
+            check(!forDetailTiles) { "Unable to initialize detail tile LUT renderer" }
+            return bitmap
         }
 
         // 提取色彩配方参数
@@ -464,32 +673,42 @@ class LutImageProcessor(context: Context? = null) {
 
         // 锐度属于色彩配方，在完成 sRGB 调色后统一处理；不读取 RAW/元数据锐化值。
         val sharpening: Float = colorRecipeParams?.sharpness?.coerceIn(-1f, 1f) ?: 0f
-        val noiseReduction: Float = noiseReductionValue
-        val chromaNoiseReduction: Float = chromaNoiseReductionValue
 
         // 确保上下文激活
-        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        val madeCurrent = EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        if (forDetailTiles) {
+            check(madeCurrent) { "Unable to activate detail tile EGL context: ${EGL14.eglGetError()}" }
+            clearGlErrors()
+            val linked = IntArray(1)
+            GLES30.glGetProgramiv(shaderProgram, GLES30.GL_LINK_STATUS, linked, 0)
+            check(linked[0] == GLES30.GL_TRUE && vertexBuffer != null &&
+                texCoordBuffer != null && indexBuffer != null
+            ) { "Detail tile LUT rendering program is unavailable" }
+            check(bitmap.width.toLong() * bitmap.height * 4L <= Int.MAX_VALUE) {
+                "Detail tile LUT readback exceeds the maximum buffer size"
+            }
+        }
 
         val width = bitmap.width
         val height = bitmap.height
 
         // 创建/更新帧缓冲
-        setupFramebuffer(width, height)
+        setupFramebuffer(width, height, forDetailTiles)
         currentCoroutineContext().ensureActive()
 
         // 上传图片纹理
         uploadImageTexture(bitmap)
+        if (forDetailTiles) checkGlError("upload detail tile bitmap", forDetailTiles = true)
         currentCoroutineContext().ensureActive()
 
-        val denoised = renderBitmapPhotonDenoise(imageTextureId, width, height, noiseReduction, chromaNoiseReduction)
-        currentCoroutineContext().ensureActive()
 
         // 上传 LUT 纹理
         if (lutConfig != null) {
             uploadLutTexture(lutConfig)
+            if (forDetailTiles) checkGlError("upload detail tile LUT", forDetailTiles = true)
         }
 
-        val inputTexId = if (denoised) bitmapDenoiseTexId[1] else imageTextureId
+        val inputTexId = imageTextureId
         val renderColorSpace = bitmap.colorSpace ?: ColorSpace.get(ColorSpace.Named.SRGB)
 
         // HDF 光晕效果预处理
@@ -498,12 +717,12 @@ class LutImageProcessor(context: Context? = null) {
             currentCoroutineContext().ensureActive()
         }
         if (softLight > 0f) {
-            renderSoftLightBlur(inputTexId, width, height)
+            renderSoftLightBlur(inputTexId, width, height, forDetailTiles)
             currentCoroutineContext().ensureActive()
         }
 
         // 执行渲染
-        val outputBitmap = performRender(
+        return performRender(
             width, height,
             inputTexId,
             renderColorSpace,
@@ -511,17 +730,15 @@ class LutImageProcessor(context: Context? = null) {
             colorRecipeParams,
             sharpening,
             lutMaskType,
+            forDetailTiles = forDetailTiles,
         )
-
-        outputBitmap
     }
 
     suspend fun applyLutStack(
         bitmap: Bitmap,
         baselineLayer: LutRenderLayer?,
         creativeLayer: LutRenderLayer?,
-        noiseReductionValue: Float = 0f,
-        chromaNoiseReductionValue: Float = 0f,
+        forDetailTiles: Boolean = false,
     ): Bitmap {
         val hasBaseline = baselineLayer?.lutConfig != null || baselineLayer?.colorRecipeParams != null
         val hasCreative = creativeLayer?.lutConfig != null || creativeLayer?.colorRecipeParams != null
@@ -531,30 +748,31 @@ class LutImageProcessor(context: Context? = null) {
                     bitmap = bitmap,
                     lutConfig = baselineLayer.lutConfig,
                     colorRecipeParams = baselineLayer.colorRecipeParams,
-                    noiseReductionValue = 0f,
-                    chromaNoiseReductionValue = 0f,
+                    forDetailTiles = forDetailTiles,
                 )
-                applyLut(
-                    bitmap = baseBitmap,
-                    lutConfig = creativeLayer.lutConfig,
-                    colorRecipeParams = creativeLayer.colorRecipeParams,
-                    noiseReductionValue = noiseReductionValue,
-                    chromaNoiseReductionValue = chromaNoiseReductionValue
-                )
+                var result: Bitmap? = null
+                try {
+                    applyLut(
+                        bitmap = baseBitmap,
+                        lutConfig = creativeLayer.lutConfig,
+                        colorRecipeParams = creativeLayer.colorRecipeParams,
+                        forDetailTiles = forDetailTiles,
+                    ).also { result = it }
+                } finally {
+                    if (forDetailTiles && baseBitmap !== bitmap && baseBitmap !== result) baseBitmap.recycle()
+                }
             }
             hasBaseline -> applyLut(
                 bitmap = bitmap,
                 lutConfig = baselineLayer.lutConfig,
                 colorRecipeParams = baselineLayer.colorRecipeParams,
-                noiseReductionValue = noiseReductionValue,
-                chromaNoiseReductionValue = chromaNoiseReductionValue
+                forDetailTiles = forDetailTiles,
             )
             else -> applyLut(
                 bitmap = bitmap,
                 lutConfig = creativeLayer?.lutConfig,
                 colorRecipeParams = creativeLayer?.colorRecipeParams,
-                noiseReductionValue = noiseReductionValue,
-                chromaNoiseReductionValue = chromaNoiseReductionValue
+                forDetailTiles = forDetailTiles,
             )
         }
     }
@@ -568,36 +786,57 @@ class LutImageProcessor(context: Context? = null) {
         bitmap: Bitmap,
         baselineLayer: LutRenderLayer?,
         creativeLayer: LutRenderLayer?,
-        noiseReductionValue: Float = 0f,
-        chromaNoiseReductionValue: Float = 0f,
         luminanceGainDownsample: Int = 1,
+        forDetailTiles: Boolean = false,
     ): LutStackRenderResult {
-        val rendered = applyLutStack(
-            bitmap = bitmap,
-            baselineLayer = baselineLayer,
-            creativeLayer = creativeLayer,
-            noiseReductionValue = noiseReductionValue,
-            chromaNoiseReductionValue = chromaNoiseReductionValue,
-        )
-        val luminanceGainMap = if (!bitmap.colorSpace.isEncodedSrgbFamily() ||
-            !rendered.colorSpace.isEncodedSrgbFamily()
-        ) {
-            PLog.e(
-                TAG,
-                "LUT luminance sidecar requires encoded sRGB input/output: " +
-                    "before=${bitmap.colorSpace}, after=${rendered.colorSpace}"
-            )
-            null
-        } else withContext(glDispatcher) {
-            currentCoroutineContext().ensureActive()
-            if (!isInitialized || lutLuminanceGainProgram == 0) {
-                PLog.e(TAG, "Cannot create LUT luminance sidecar: GL program unavailable")
-                null
-            } else {
-                createLutLuminanceGainMap(bitmap, rendered, luminanceGainDownsample)
+        var ownedRender: Bitmap? = null
+        var ownedGainMap: Bitmap? = null
+        try {
+            return withContext(glDispatcher) {
+                val startNs = System.nanoTime()
+                val rendered = applyLutStack(bitmap, baselineLayer, creativeLayer, forDetailTiles)
+                if (rendered !== bitmap) ownedRender = rendered
+                val stackMs = (System.nanoTime() - startNs) / 1_000_000L
+                val luminanceGainMap = if (!bitmap.colorSpace.isEncodedSrgbFamily() ||
+                    !rendered.colorSpace.isEncodedSrgbFamily()
+                ) {
+                    PLog.e(
+                        TAG,
+                        "LUT luminance sidecar requires encoded sRGB input/output: " +
+                            "before=${bitmap.colorSpace}, after=${rendered.colorSpace}"
+                    )
+                    null
+                } else {
+                    currentCoroutineContext().ensureActive()
+                    if (!isInitialized || lutLuminanceGainProgram == 0) {
+                        check(!forDetailTiles) { "LUT luminance sidecar program is unavailable" }
+                        PLog.e(TAG, "Cannot create LUT luminance sidecar: GL program unavailable")
+                        null
+                    } else {
+                        // A second layer replaces imageTextureId with the first layer's output.
+                        val hasBaseline = baselineLayer?.lutConfig != null || baselineLayer?.colorRecipeParams != null
+                        val hasCreative = creativeLayer?.lutConfig != null || creativeLayer?.colorRecipeParams != null
+                        val preLutTexture = if (rendered !== bitmap && !(hasBaseline && hasCreative)) {
+                            imageTextureId
+                        } else {
+                            0
+                        }
+                        createLutLuminanceGainMap(bitmap, rendered, luminanceGainDownsample, preLutTexture, forDetailTiles)
+                            .also { check(!forDetailTiles || it != null) { "Unable to create detail tile luminance sidecar" } }
+                    }
+                }
+                ownedGainMap = luminanceGainMap
+                PLog.d(TAG, "LUT stack with luminance gain size=${bitmap.width}x${bitmap.height} " +
+                    "stackMs=$stackMs totalMs=${(System.nanoTime() - startNs) / 1_000_000L}")
+                LutStackRenderResult(rendered, luminanceGainMap)
             }
+        } catch (failure: Throwable) {
+            if (forDetailTiles) {
+                ownedRender?.recycle()
+                ownedGainMap?.recycle()
+            }
+            throw failure
         }
-        return LutStackRenderResult(rendered, luminanceGainMap)
     }
 
     private fun ColorSpace?.isEncodedSrgbFamily(): Boolean {
@@ -610,6 +849,8 @@ class LutImageProcessor(context: Context? = null) {
         beforeLut: Bitmap,
         afterLut: Bitmap,
         downsample: Int,
+        preLutTexture: Int,
+        forDetailTiles: Boolean,
     ): Bitmap? {
         if (beforeLut.width != afterLut.width || beforeLut.height != afterLut.height ||
             beforeLut.width <= 0 || beforeLut.height <= 0
@@ -622,20 +863,31 @@ class LutImageProcessor(context: Context? = null) {
             )
             return null
         }
-        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        val madeCurrent = EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        if (forDetailTiles) {
+            check(madeCurrent) { "Unable to activate tile luminance EGL context: ${EGL14.eglGetError()}" }
+        }
         val safeDownsample = downsample.coerceAtLeast(1)
         val outputWidth = ((beforeLut.width + safeDownsample - 1) / safeDownsample).coerceAtLeast(1)
         val outputHeight = ((beforeLut.height + safeDownsample - 1) / safeDownsample).coerceAtLeast(1)
 
-        val textures = IntArray(3)
+        val textures = IntArray(if (preLutTexture == 0) 3 else 2)
         val framebuffers = IntArray(1)
-        GLES30.glGenTextures(3, textures, 0)
+        GLES30.glGenTextures(textures.size, textures, 0)
         GLES30.glGenFramebuffers(1, framebuffers, 0)
         try {
-            uploadLuminanceSidecarInput(textures[0], beforeLut)
-            uploadLuminanceSidecarInput(textures[1], afterLut)
+            val uploadsStartNs = System.nanoTime()
+            val beforeTexture = if (preLutTexture != 0) {
+                preLutTexture
+            } else {
+                textures[2].also { uploadBitmapTexture(it, beforeLut) }
+            }
+            val afterTexture = textures[0]
+            uploadBitmapTexture(afterTexture, afterLut)
+            val uploadsMs = (System.nanoTime() - uploadsStartNs) / 1_000_000L
 
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[2])
+            val luminanceTexture = textures[1]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, luminanceTexture)
             GLES30.glTexImage2D(
                 GLES30.GL_TEXTURE_2D,
                 0,
@@ -657,10 +909,16 @@ class LutImageProcessor(context: Context? = null) {
                 GLES30.GL_FRAMEBUFFER,
                 GLES30.GL_COLOR_ATTACHMENT0,
                 GLES30.GL_TEXTURE_2D,
-                textures[2],
+                luminanceTexture,
                 0,
             )
             val framebufferStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            if (forDetailTiles) {
+                checkGlError("allocate detail tile luminance sidecar", forDetailTiles = true)
+                check(framebuffers[0] != 0 && textures.none { it == 0 }) {
+                    "Unable to allocate detail tile luminance sidecar targets"
+                }
+            }
             if (framebufferStatus != GLES30.GL_FRAMEBUFFER_COMPLETE) {
                 PLog.e(TAG, "LUT luminance sidecar framebuffer incomplete: $framebufferStatus")
                 return null
@@ -669,13 +927,13 @@ class LutImageProcessor(context: Context? = null) {
             GLES30.glViewport(0, 0, outputWidth, outputHeight)
             GLES30.glUseProgram(lutLuminanceGainProgram)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[0])
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, beforeTexture)
             GLES30.glUniform1i(
                 GLES30.glGetUniformLocation(lutLuminanceGainProgram, "uBeforeLutTexture"),
                 0,
             )
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[1])
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, afterTexture)
             GLES30.glUniform1i(
                 GLES30.glGetUniformLocation(lutLuminanceGainProgram, "uAfterLutTexture"),
                 1,
@@ -685,12 +943,13 @@ class LutImageProcessor(context: Context? = null) {
                 LUT_LUMINANCE_OFFSET,
             )
             drawQuad(lutLuminanceGainProgram)
-            checkGlError("renderLutLuminanceGainMap")
+            checkGlError("renderLutLuminanceGainMap", forDetailTiles)
 
             val byteCount = outputWidth.toLong() * outputHeight.toLong() * 8L
             val readback = LargeDirectBuffer.allocate(byteCount, "LUT luminance gain RGBA16F")
                 ?: return null
             try {
+                val readStartNs = System.nanoTime()
                 GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
                 GLES30.glReadPixels(
                     0,
@@ -701,7 +960,8 @@ class LutImageProcessor(context: Context? = null) {
                     GLES30.GL_HALF_FLOAT,
                     readback,
                 )
-                checkGlError("readLutLuminanceGainMap")
+                checkGlError("readLutLuminanceGainMap", forDetailTiles)
+                val readSyncMs = (System.nanoTime() - readStartNs) / 1_000_000L
                 readback.position(0)
                 return Bitmap.createBitmap(
                     outputWidth,
@@ -709,30 +969,53 @@ class LutImageProcessor(context: Context? = null) {
                     Bitmap.Config.RGBA_F16,
                     true,
                     ColorSpace.get(ColorSpace.Named.LINEAR_EXTENDED_SRGB),
-                ).also { it.copyPixelsFromBuffer(readback) }
+                ).also {
+                    it.copyPixelsFromBuffer(readback)
+                    PLog.d(TAG, "LUT luminance gain timing size=${outputWidth}x$outputHeight " +
+                        "reusedInput=${preLutTexture != 0} uploadsMs=$uploadsMs readSyncMs=$readSyncMs " +
+                        "readAndBitmapMs=${(System.nanoTime() - readStartNs) / 1_000_000L}")
+                }
             } finally {
                 LargeDirectBuffer.free(readback)
             }
         } finally {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glDeleteFramebuffers(1, framebuffers, 0)
-            GLES30.glDeleteTextures(3, textures, 0)
+            GLES30.glDeleteTextures(textures.size, textures, 0)
         }
     }
 
-    private fun uploadLuminanceSidecarInput(textureId: Int, bitmap: Bitmap) {
+    private fun uploadBitmapTexture(textureId: Int, bitmap: Bitmap) {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         val uploadBitmap = bitmap.asGlUploadCompatibleBitmap()
-        android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBitmap, 0)
-        if (uploadBitmap !== bitmap) uploadBitmap.recycle()
+        try {
+            android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBitmap, 0)
+        } finally {
+            if (uploadBitmap !== bitmap) uploadBitmap.recycle()
+        }
     }
 
-    suspend fun applyChromaDenoise(bitmap: Bitmap, strength: Float = 0.1f): Bitmap = withContext(glDispatcher) {
+    suspend fun applyChromaDenoise(bitmap: Bitmap, strength: Float, sensorIso: Int?): Bitmap =
+        applyBitmapDenoise(bitmap, 0f, strength, sensorIso)
+
+    /**
+     * Bitmap 降噪（不含 LUT/配方）：MGC 亮度/色度降噪，两个强度都为 0 时原样返回。
+     * [sensorIso] 为拍摄 ISO（元数据/EXIF），选择对应的噪声模型；未知时为 null。
+     */
+    suspend fun applyBitmapDenoise(
+        bitmap: Bitmap,
+        lumaStrength: Float,
+        chromaStrength: Float,
+        sensorIso: Int?,
+    ): Bitmap = withContext(glDispatcher) {
         currentCoroutineContext().ensureActive()
+        val luma = DenoiseStrength.clamp(lumaStrength)
+        val chroma = DenoiseStrength.clamp(chromaStrength)
+        if (luma <= 0f && chroma <= 0f) return@withContext bitmap
         if (!isInitialized) {
             if (!initialize()) {
                 return@withContext bitmap
@@ -746,11 +1029,11 @@ class LutImageProcessor(context: Context? = null) {
         setupFramebuffer(width, height)
         uploadImageTexture(bitmap)
 
-        val denoised = renderBitmapPhotonDenoise(imageTextureId, width, height, 0f, strength)
+        val denoisedTexId = renderBitmapDenoise(width, height, luma, chroma, sensorIso)
         performRender(
             width = width,
             height = height,
-            inputTextureId = if (denoised) bitmapDenoiseTexId[1] else imageTextureId,
+            inputTextureId = denoisedTexId,
             inputColorSpace = bitmap.colorSpace ?: ColorSpace.get(ColorSpace.Named.SRGB),
             lutConfig = null,
             colorRecipeParams = null,
@@ -771,6 +1054,8 @@ class LutImageProcessor(context: Context? = null) {
         colorRecipeParams: ColorRecipeParams?,
         sharpening: Float,
         lutMaskType: Int,
+        toneBaseOnly: Boolean = false,
+        forDetailTiles: Boolean = false,
     ): Bitmap {
         val colorRecipeEnabled = colorRecipeParams != null && !colorRecipeParams.isDefault()
         val exposure = colorRecipeParams?.exposure ?: 0f
@@ -798,12 +1083,59 @@ class LutImageProcessor(context: Context? = null) {
         val lchAdjustments = ColorRecipeGl.lchAdjustments(colorRecipeParams)
         val primaryCalibrationMatrix = CameraRawCalibrationMatrix.build(colorRecipeParams)
         val program = shaderProgram
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebufferId)
-        GLES30.glViewport(0, 0, width, height)
-
-        // 绘制
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        val shadowsHighlightsActive = ShadowsHighlightsShader.isActive(highlights, shadows)
+        val needsToneBase = !toneBaseOnly && shadowsHighlightsActive
+        val toneBaseReady = needsToneBase && toneBase.prepare(width, height) && toneBase.bindLevel0()
+        if (forDetailTiles && needsToneBase) {
+            checkGlError("allocate detail tile tone base", forDetailTiles = true)
+            check(toneBaseReady) { "Detail tile tone base targets are unavailable" }
+        }
+        if (toneBaseReady) {
+            performRender(
+                width = width,
+                height = height,
+                inputTextureId = inputTextureId,
+                inputColorSpace = inputColorSpace,
+                lutConfig = lutConfig,
+                colorRecipeParams = colorRecipeParams,
+                sharpening = sharpening,
+                lutMaskType = lutMaskType,
+                toneBaseOnly = true,
+                forDetailTiles = forDetailTiles,
+            ).recycle()
+            if (forDetailTiles) {
+                var draws = 0
+                toneBase.buildLevels { levelProgram ->
+                    drawQuad(levelProgram)
+                    checkGlError("draw detail tile tone base", forDetailTiles = true)
+                    draws++
+                }
+                // The base has one draw per reduction plus one for the luminance statistics.
+                check(draws == ShadowsHighlightsShader.TONE_BASE_TEXTURE_UNITS.size) {
+                    "Detail tile tone base did not produce its reductions and statistics"
+                }
+            } else {
+                toneBase.buildLevels(::drawQuad)
+            }
+        }
+        if (!toneBaseOnly) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebufferId)
+            GLES30.glViewport(0, 0, width, height)
+            // 绘制
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        }
         GLES30.glUseProgram(program)
+        GLES30.glUniform1i(
+            GLES30.glGetUniformLocation(program, "uToneBaseOnly"),
+            if (toneBaseOnly) 1 else 0,
+        )
+        if (shadowsHighlightsActive) {
+            if (toneBaseOnly) {
+                toneBase.bindPlaceholders(program)
+            } else {
+                toneBase.bind(program)
+            }
+        }
         logInput.bind(GLES30.glGetUniformLocation(program, "uInverseAcr3Texture"), textureUnit = 7)
 
         // 设置纹理 uniform
@@ -964,20 +1296,32 @@ class LutImageProcessor(context: Context? = null) {
 
         if (positionHandle >= 0) GLES30.glDisableVertexAttribArray(positionHandle)
         if (texCoordHandle >= 0) GLES30.glDisableVertexAttribArray(texCoordHandle)
+        if (forDetailTiles) checkGlError("draw detail tile color pass", forDetailTiles = true)
 
-        val clarityApplied = kotlin.math.abs(clarity) > 0.001f &&
-            renderClarity(outputTextureId, width, height, clarity)
+        if (toneBaseOnly) {
+            // Recursive call from the tone-base prepass: the base pyramid already holds the
+            // pre-adjustment log luminance, so post-processing and readback are not run.
+            return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        }
+
+        val needsClarity = kotlin.math.abs(clarity) > 0.001f
+        val clarityApplied = needsClarity && renderClarity(outputTextureId, width, height, clarity)
+        check(!forDetailTiles || !needsClarity || clarityApplied) { "Unable to render detail tile clarity" }
         val postClarityTextureId = if (clarityApplied) clarityOutputTextureId else outputTextureId
         val postClarityFramebufferId = if (clarityApplied) clarityOutputFboId else framebufferId
 
-        val sharpened = kotlin.math.abs(sharpening) > 0.0001f &&
-            renderLutSharpenPass(postClarityTextureId, width, height, sharpening)
+        val needsSharpening = kotlin.math.abs(sharpening) > 0.0001f
+        val sharpened = needsSharpening && renderLutSharpenPass(postClarityTextureId, width, height, sharpening)
+        check(!forDetailTiles || !needsSharpening || sharpened) { "Unable to sharpen detail tile output" }
         val postSharpenTextureId = if (sharpened) lutSharpenTextureId else postClarityTextureId
         val postSharpenFramebufferId = if (sharpened) lutSharpenFboId else postClarityFramebufferId
 
         val diffusionOutput = highlightDiffusionGl.renderToTexture(
             postSharpenTextureId, width, height, bloom, redHalation, ::drawQuad,
         )
+        check(!forDetailTiles || (bloom <= 0.001f && redHalation <= 0.001f) || diffusionOutput != null) {
+            "Unable to render detail tile highlight diffusion"
+        }
         val postDiffusionTextureId = diffusionOutput?.textureId ?: postSharpenTextureId
         val postDiffusionFramebufferId = diffusionOutput?.framebufferId ?: postSharpenFramebufferId
         val filmGrainOutput = if (filmGrain > 0.001f) {
@@ -991,6 +1335,9 @@ class LutImageProcessor(context: Context? = null) {
             )
         } else {
             null
+        }
+        check(!forDetailTiles || filmGrain <= 0.001f || filmGrainOutput != null) {
+            "Unable to render detail tile film grain"
         }
         val readFramebufferId = filmGrainOutput?.framebufferId ?: postDiffusionFramebufferId
 
@@ -1008,6 +1355,7 @@ class LutImageProcessor(context: Context? = null) {
             GLES30.GL_UNSIGNED_BYTE,
             pixelBuffer
         )
+        if (forDetailTiles) checkGlError("read detail tile bitmap", forDetailTiles = true)
         pixelBuffer.position(0)
 
         // 创建临时 Bitmap
@@ -1026,7 +1374,7 @@ class LutImageProcessor(context: Context? = null) {
         return tempBitmap
     }
 
-    private fun setupFramebuffer(width: Int, height: Int) {
+    private fun setupFramebuffer(width: Int, height: Int, forDetailTiles: Boolean = false) {
         if (framebufferId != 0 &&
             outputTextureId != 0 &&
             outputFramebufferWidth == width &&
@@ -1064,6 +1412,12 @@ class LutImageProcessor(context: Context? = null) {
         )
 
         val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        if (forDetailTiles) {
+            checkGlError("allocate detail tile framebuffer", forDetailTiles = true)
+            check(status == GLES30.GL_FRAMEBUFFER_COMPLETE && framebufferId != 0 && outputTextureId != 0) {
+                "Detail tile framebuffer is incomplete: $status"
+            }
+        }
         if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
             PLog.e(TAG, "Framebuffer not complete: $status")
         }
@@ -1119,6 +1473,31 @@ class LutImageProcessor(context: Context? = null) {
         readbackBufferSize = 0
     }
 
+    private fun releaseImageRenderTargets() {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (imageTextureId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(imageTextureId), 0)
+            imageTextureId = 0
+        }
+        releaseOutputFramebuffer()
+        releaseClarityFramebuffers()
+        filmGrainGl.release()
+        highlightDiffusionGl.release()
+        toneBase.release()
+        GLES30.glDeleteFramebuffers(hdfFboId.size, hdfFboId, 0)
+        GLES30.glDeleteFramebuffers(softLightFboId.size, softLightFboId, 0)
+        GLES30.glDeleteTextures(hdfTexId.size, hdfTexId, 0)
+        GLES30.glDeleteTextures(softLightTexId.size, softLightTexId, 0)
+        hdfFboId.fill(0)
+        softLightFboId.fill(0)
+        hdfTexId.fill(0)
+        softLightTexId.fill(0)
+        hdfWidth = 0
+        hdfHeight = 0
+        softLightWidth = 0
+        softLightHeight = 0
+    }
+
     private fun uploadImageTexture(bitmap: Bitmap) {
         if (imageTextureId == 0) {
             val textures = IntArray(1)
@@ -1126,17 +1505,7 @@ class LutImageProcessor(context: Context? = null) {
             imageTextureId = textures[0]
         }
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, imageTextureId)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-
-        val uploadBitmap = bitmap.asGlUploadCompatibleBitmap()
-        android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBitmap, 0)
-        if (uploadBitmap !== bitmap) {
-            uploadBitmap.recycle()
-        }
+        uploadBitmapTexture(imageTextureId, bitmap)
     }
 
     private fun Bitmap.asGlUploadCompatibleBitmap(): Bitmap {
@@ -1271,26 +1640,32 @@ class LutImageProcessor(context: Context? = null) {
         )
     }
 
-    /** The Photon denoiser and the copy passes around it (docs/photon-multiscale-denoise.md §9). */
-    private fun ensureBitmapPhotonDenoisePrograms(): Boolean {
-        if (!computeCapabilitiesChecked) {
-            computeCapabilitiesSupported = logAndValidateComputeCapabilities()
-            computeCapabilitiesChecked = true
+    /**
+     * MGC luma/chroma denoise of the uploaded image ([imageTextureId]); returns the texture the
+     * render consumes: the denoiser's output, or [imageTextureId] when both strengths are zero.
+     */
+    private fun renderBitmapDenoise(
+        width: Int,
+        height: Int,
+        lumaStrength: Float,
+        chromaStrength: Float,
+        sensorIso: Int?,
+    ): Int {
+        if (DenoiseStrength.clamp(lumaStrength) <= 0f && DenoiseStrength.clamp(chromaStrength) <= 0f) {
+            return imageTextureId
         }
-        if (!computeCapabilitiesSupported) return false
-        ensureBitmapDenoisePassthroughProgram()
-        return bitmapDenoisePassthroughProgram != 0 &&
-            bitmapPhotonDenoiser.initialize()
-    }
-
-    private fun ensureBitmapDenoisePassthroughProgram() {
-        if (bitmapDenoisePassthroughProgram == 0) {
-            bitmapDenoisePassthroughProgram = createFragmentProgram(
-                IMAGE_VERTEX_SHADER,
-                TEXTURE_PASSTHROUGH_SHADER,
-                "BitmapDenoise_Passthrough",
-            )
+        val context = checkNotNull(appContext) {
+            "Bitmap MGC denoise requires the LutImageProcessor application context"
         }
+        return bitmapMgcDenoiser.denoise(
+            context = context,
+            sourceTextureId = imageTextureId,
+            width = width,
+            height = height,
+            lumaStrength = lumaStrength,
+            chromaStrength = chromaStrength,
+            sensorIso = sensorIso,
+        )
     }
 
     private fun ensureLutSharpenProgram() {
@@ -1355,107 +1730,6 @@ class LutImageProcessor(context: Context? = null) {
             "Static clarity programs initialized: " +
                 "downsample=$clarityDownsampleProgram composite=$clarityCompositeProgram",
         )
-    }
-
-    private fun setupBitmapDenoiseFramebuffers(width: Int, height: Int) {
-        if (bitmapDenoiseWidth == width && bitmapDenoiseHeight == height && bitmapDenoiseTexId[0] != 0) return
-        bitmapDenoiseWidth = width
-        bitmapDenoiseHeight = height
-
-        for (i in 0..1) {
-            if (bitmapDenoiseTexId[i] != 0) GLES30.glDeleteTextures(1, intArrayOf(bitmapDenoiseTexId[i]), 0)
-            if (bitmapDenoiseFboId[i] != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(bitmapDenoiseFboId[i]), 0)
-        }
-
-        for (i in 0..1) {
-            val t = IntArray(1)
-            val f = IntArray(1)
-            GLES30.glGenTextures(1, t, 0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t[0])
-            GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA16F, width, height)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glGenFramebuffers(1, f, 0)
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, f[0])
-            GLES30.glFramebufferTexture2D(
-                GLES30.GL_FRAMEBUFFER,
-                GLES30.GL_COLOR_ATTACHMENT0,
-                GLES30.GL_TEXTURE_2D,
-                t[0],
-                0
-            )
-            bitmapDenoiseTexId[i] = t[0]
-            bitmapDenoiseFboId[i] = f[0]
-
-            val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-            if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-                PLog.e(TAG, "Bitmap denoiseprofile FBO $i incomplete: $status")
-            }
-        }
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-    }
-
-    /**
-     * §9 blind denoise of an ISP-processed Bitmap: the Photon denoiser runs on the sRGB-encoded
-     * values with the fixed BITMAP strengths (no noise model of the source). The input is copied to
-     * RGBA16F first so the denoiser (and the debug dump) read the same texture. The result is in
-     * bitmapDenoiseTexId[1]; returns false (result not written) when both strengths are zero or
-     * the compute path is unavailable.
-     */
-    private fun renderBitmapPhotonDenoise(
-        sourceTextureId: Int,
-        width: Int,
-        height: Int,
-        noiseReduction: Float,
-        chromaNoiseReduction: Float,
-    ): Boolean {
-        val lumaStrength = DenoiseStrength.clamp(noiseReduction)
-        val chromaStrength = DenoiseStrength.clamp(chromaNoiseReduction)
-        if ((lumaStrength <= 0f && chromaStrength <= 0f) || width * height < 2) return false
-        if (!ensureBitmapPhotonDenoisePrograms()) {
-            PLog.e(TAG, "Bitmap Photon denoise is unavailable: GLES compute support is missing")
-            return false
-        }
-        setupBitmapDenoiseFramebuffers(width, height)
-        renderTexturePassthrough(sourceTextureId, bitmapDenoiseFboId[0], width, height)
-        val params = PhotonNoiseModel.buildBitmap(width, height, lumaStrength, chromaStrength)
-        if (PhotonDenoiseDump.enabled) {
-            appContext?.let { context ->
-                PhotonDenoiseDump.write(context, "${params.pipeline.name}_EDIT", bitmapDenoiseTexId[0], width, height,
-                    metadata = null, params = params, lensShadingSource = null)
-            } ?: PLog.w(TAG, "Bitmap denoise dump skipped: LutImageProcessor has no context")
-        }
-        val denoised = checkNotNull(bitmapPhotonDenoiser.denoise(bitmapDenoiseTexId[0], width, height, params)) {
-            "Photon denoise programs are unavailable"
-        }
-        try {
-            renderTexturePassthrough(denoised, bitmapDenoiseFboId[1], width, height)
-        } finally {
-            GLES30.glDeleteTextures(1, intArrayOf(denoised), 0)
-        }
-        checkGlError("Bitmap Photon denoise")
-        return true
-    }
-
-    private fun renderTexturePassthrough(sourceTextureId: Int, targetFboId: Int, width: Int, height: Int) {
-        GLES30.glUseProgram(bitmapDenoisePassthroughProgram)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFboId)
-        GLES30.glViewport(0, 0, width, height)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTextureId)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(bitmapDenoisePassthroughProgram, "uInputTexture"), 0)
-        val identityMatrix = FloatArray(16)
-        android.opengl.Matrix.setIdentityM(identityMatrix, 0)
-        GLES30.glUniformMatrix4fv(
-            GLES30.glGetUniformLocation(bitmapDenoisePassthroughProgram, "uMVPMatrix"),
-            1,
-            false,
-            identityMatrix,
-            0
-        )
-        drawQuad(bitmapDenoisePassthroughProgram)
     }
 
     private fun setupLutSharpenFramebuffer(width: Int, height: Int): Boolean {
@@ -1898,11 +2172,15 @@ class LutImageProcessor(context: Context? = null) {
     private fun renderSoftLightBlur(
         sourceTexId: Int,
         width: Int,
-        height: Int
+        height: Int,
+        forDetailTiles: Boolean = false,
     ) {
         ensureSoftLightPrograms()
         setupSoftLightFramebuffers(width, height)
-        if (softLightBlurHProgram == 0 || hdfBlurVProgram == 0) return
+        if (softLightBlurHProgram == 0 || hdfBlurVProgram == 0) {
+            check(!forDetailTiles) { "Detail tile soft light programs are unavailable" }
+            return
+        }
 
         val dsW = softLightWidth
         val dsH = softLightHeight
@@ -1937,7 +2215,7 @@ class LutImageProcessor(context: Context? = null) {
         drawQuad(hdfBlurVProgram)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        checkGlError("renderSoftLightBlur")
+        checkGlError("renderSoftLightBlur", forDetailTiles)
     }
 
     /**
@@ -1996,9 +2274,17 @@ class LutImageProcessor(context: Context? = null) {
         checkGlError("renderHDFBlur")
     }
 
-    private fun checkGlError(op: String) {
+    private fun clearGlErrors() {
+        repeat(16) {
+            if (GLES30.glGetError() == GLES30.GL_NO_ERROR) return
+        }
+        error("Unable to clear pending GLES errors before rendering detail tiles")
+    }
+
+    private fun checkGlError(op: String, forDetailTiles: Boolean = false) {
         val error = GLES30.glGetError()
         if (error != GLES30.GL_NO_ERROR) {
+            check(!forDetailTiles) { "$op: glError $error" }
             PLog.e(TAG, "$op: glError $error")
         }
     }
@@ -2212,23 +2498,27 @@ class LutImageProcessor(context: Context? = null) {
         if (shaderProgram != 0) {
             GLES30.glDeleteProgram(shaderProgram)
         }
-        if (imageTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(imageTextureId), 0)
-        }
+        releaseImageRenderTargets()
         if (lutTextureId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(lutTextureId), 0)
         }
+        previewEngine.release()
+        if (rawThumbnailOutputProgram != 0) {
+            GLES30.glDeleteProgram(rawThumbnailOutputProgram)
+            rawThumbnailOutputProgram = 0
+        }
+        if (rawThumbnailEngineDelegate.isInitialized()) rawThumbnailEngine.release()
+        if (thumbnailEngineProgram != 0) GLES30.glDeleteProgram(thumbnailEngineProgram)
+        thumbnailEngineProgram = 0
         basicToneTextures.release()
         logInput.release()
-        releaseOutputFramebuffer()
         if (pboId != 0) {
             GLES30.glDeleteBuffers(1, intArrayOf(pboId), 0)
             pboId = 0
         }
         releaseReadbackBuffer()
 
-        if (bitmapDenoisePassthroughProgram != 0) GLES30.glDeleteProgram(bitmapDenoisePassthroughProgram)
-        bitmapPhotonDenoiser.release()
+        bitmapMgcDenoiser.release()
         if (lutSharpenProgram != 0) {
             GLES30.glDeleteProgram(lutSharpenProgram)
             lutSharpenProgram = 0
@@ -2237,44 +2527,33 @@ class LutImageProcessor(context: Context? = null) {
             GLES30.glDeleteProgram(lutLuminanceGainProgram)
             lutLuminanceGainProgram = 0
         }
-        for (i in 0..1) {
-            if (bitmapDenoiseTexId[i] != 0) GLES30.glDeleteTextures(1, intArrayOf(bitmapDenoiseTexId[i]), 0)
-            if (bitmapDenoiseFboId[i] != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(bitmapDenoiseFboId[i]), 0)
-        }
-        releaseLutSharpenFramebuffer()
-
         // 释放 HDF 资源
         if (hdfExtractBlurHProgram != 0) GLES30.glDeleteProgram(hdfExtractBlurHProgram)
         if (hdfBlurVProgram != 0) GLES30.glDeleteProgram(hdfBlurVProgram)
         if (softLightBlurHProgram != 0) GLES30.glDeleteProgram(softLightBlurHProgram)
         if (clarityDownsampleProgram != 0) GLES30.glDeleteProgram(clarityDownsampleProgram)
         if (clarityCompositeProgram != 0) GLES30.glDeleteProgram(clarityCompositeProgram)
-        releaseClarityFramebuffers()
-        filmGrainGl.release()
-        highlightDiffusionGl.release()
-        for (i in 0..1) {
-            if (hdfTexId[i] != 0) GLES30.glDeleteTextures(1, intArrayOf(hdfTexId[i]), 0)
-            if (hdfFboId[i] != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(hdfFboId[i]), 0)
-            if (softLightTexId[i] != 0) GLES30.glDeleteTextures(1, intArrayOf(softLightTexId[i]), 0)
-            if (softLightFboId[i] != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(softLightFboId[i]), 0)
-        }
-        
 
-        EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-        EGL14.eglDestroySurface(eglDisplay, eglSurface)
-        EGL14.eglDestroyContext(eglDisplay, eglContext)
-        EGL14.eglTerminate(eglDisplay)
-
+        releaseEgl()
         isInitialized = false
         PLog.d(TAG, "LutImageProcessor released")
+    }
+
+    private fun releaseEgl() {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
+        EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+        if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+        if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+        EGL14.eglTerminate(eglDisplay)
+        eglSurface = EGL14.EGL_NO_SURFACE
+        eglContext = EGL14.EGL_NO_CONTEXT
+        eglDisplay = EGL14.EGL_NO_DISPLAY
     }
 
     private fun isOnGlThread(): Boolean = Thread.currentThread() === glThread
 
     companion object {
         private const val TAG = "LutImageProcessor"
-        private const val BITMAP_DENOISE_A = 0.008f
-        private const val BITMAP_DENOISE_B = 0.0005f
         private const val LUT_LUMINANCE_OFFSET = 1e-4f
         private const val CLARITY_PYRAMID_LEVELS = 3
         private const val EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100
@@ -2352,7 +2631,7 @@ class LutImageProcessor(context: Context? = null) {
             in vec2 vTexCoord;
             out vec4 fragColor;
 
-            uniform mediump sampler3D uLutTexture;
+            uniform highp sampler3D uLutTexture;
             uniform float uLutSize;
             uniform float uLutIntensity;
             uniform bool uLutEnabled;
@@ -2374,6 +2653,7 @@ class LutImageProcessor(context: Context? = null) {
             uniform float uVibrance;      // 0.0 ~ 2.0 (蓝色增强)
             uniform float uHighlights;    // -1.0 ~ +1.0 (高光调整)
             uniform float uShadows;       // -1.0 ~ +1.0 (阴影调整)
+            uniform int uToneBaseOnly;
             uniform float uVignette;      // -1.0 ~ +1.0 (晕影)
             uniform float uFlash;         // 0.0 ~ 1.0 (镜头轴向直闪模拟)
             uniform float uBleachBypass;  // 0.0 ~ 1.0 (留银冲洗强度)
@@ -2419,36 +2699,6 @@ class LutImageProcessor(context: Context? = null) {
             ${ThreeWayColorGradingShader.GLSL}
             ${PreviewColorShaderModules.SANITIZE}
             ${BasicToneLutShader.GLSL}
-
-            vec3 prepareToneSample(vec3 sampleColor) {
-                vec3 prepared = sampleColor;
-                if (abs(uExposure) > 0.001) {
-                    prepared = applyExposureInLinearSpace(prepared, uExposure);
-                }
-                return sanitizeColor(prepared);
-            }
-
-            vec3 sampleToneSource(vec2 uv) {
-                return prepareToneSample(sampleImage(clamp(uv, vec2(0.0), vec2(1.0))).rgb);
-            }
-
-            vec3 shRgbToXyz(vec3 rgb) {
-                vec3 linearRgb = srgbToLinear(rgb);
-                return mat3(
-                    0.4360747, 0.2225045, 0.0139322,
-                    0.3850649, 0.7168786, 0.0971045,
-                    0.1430804, 0.0606169, 0.7141733
-                ) * linearRgb;
-            }
-
-            vec3 shXyzToRgb(vec3 xyz) {
-                vec3 linearRgb = mat3(
-                     3.1338561, -0.9787684,  0.0719453,
-                    -1.6168667,  1.9161415, -0.2289914,
-                    -0.4906146,  0.0334540,  1.4052427
-                ) * xyz;
-                return linearToSrgb(linearRgb);
-            }
 
             ${ShadowsHighlightsShader.GLSL}
 
@@ -2525,8 +2775,20 @@ class LutImageProcessor(context: Context? = null) {
                         color.rgb = sanitizeColor(color.rgb);
                     }
 
-                    // 2. 高光/阴影调整：RT 风格 tonal width + 局部 base mask，避免线性乘法洗白全图
-                    color.rgb = applyShadowsHighlights(color.rgb, uvCoord);
+                    // 2. 高光/阴影调整：Local Laplacian 三带局部色调映射
+                    if (uToneBaseOnly != 0) {
+                        fragColor = vec4(
+                            shLogLuminance(srgbToLinear(max(color.rgb, 0.0))),
+                            0.0,
+                            0.0,
+                            1.0
+                        );
+                        return;
+                    }
+                    color.rgb = linearToSrgb(applyShadowsHighlightsLinear(
+                        srgbToLinear(max(color.rgb, 0.0)),
+                        vTexCoord
+                    ));
                     color.rgb = sanitizeColor(color.rgb);
 
                     // 3. 对比度（固定 0.5 中点的 S 曲线）

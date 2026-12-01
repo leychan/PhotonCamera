@@ -1,7 +1,6 @@
 package com.hinnka.mycamera.ui.components
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,18 +14,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.ml.DepthModelDownloadState
+import com.hinnka.mycamera.ml.HfModelSource
 import androidx.compose.ui.res.stringResource
 import kotlin.math.roundToInt
 
 @Composable
 fun DepthModelDownloadDialog(
     state: DepthModelDownloadState,
+    source: HfModelSource,
+    onSourceChange: (HfModelSource) -> Unit,
     onDownload: () -> Unit,
-    onImport: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val isBusy = state is DepthModelDownloadState.Downloading ||
-        state is DepthModelDownloadState.Importing
+    val isBusy = state is DepthModelDownloadState.Downloading
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -47,6 +47,10 @@ fun DepthModelDownloadDialog(
                     },
                     style = MaterialTheme.typography.bodyMedium
                 )
+                if (state == DepthModelDownloadState.Missing || state == DepthModelDownloadState.Failed) {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    HfModelSourcePicker(source = source, onSourceChange = onSourceChange)
+                }
                 if (isBusy) {
                     Spacer(modifier = Modifier.height(16.dp))
                     val progress = (state as? DepthModelDownloadState.Downloading)?.progress
@@ -60,9 +64,7 @@ fun DepthModelDownloadDialog(
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = if (state is DepthModelDownloadState.Importing) {
-                            stringResource(R.string.depth_model_importing)
-                        } else if (
+                        text = if (
                             state is DepthModelDownloadState.Downloading &&
                             state.isInstalling
                         ) {
@@ -83,37 +85,21 @@ fun DepthModelDownloadDialog(
         confirmButton = {
             when (state) {
                 DepthModelDownloadState.Missing -> {
-                    Row {
-                        TextButton(onClick = onImport) {
-                            Text(stringResource(R.string.depth_model_import_action))
-                        }
-                        TextButton(onClick = onDownload) {
-                            Text(stringResource(R.string.depth_model_download_action))
-                        }
+                    TextButton(onClick = onDownload) {
+                        Text(stringResource(R.string.depth_model_download_action))
                     }
                 }
                 DepthModelDownloadState.Failed -> {
-                    Row {
-                        TextButton(onClick = onImport) {
-                            Text(stringResource(R.string.depth_model_import_action))
-                        }
-                        TextButton(onClick = onDownload) {
-                            Text(stringResource(R.string.depth_model_retry))
-                        }
+                    TextButton(onClick = onDownload) {
+                        Text(stringResource(R.string.depth_model_retry))
                     }
                 }
                 DepthModelDownloadState.Ready -> {
-                    Row {
-                        TextButton(onClick = onImport) {
-                            Text(stringResource(R.string.depth_model_import_action))
-                        }
-                        TextButton(onClick = onDismiss) {
-                            Text(stringResource(R.string.depth_model_done))
-                        }
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.depth_model_done))
                     }
                 }
                 is DepthModelDownloadState.Downloading -> Unit
-                DepthModelDownloadState.Importing -> Unit
             }
         },
         dismissButton = {

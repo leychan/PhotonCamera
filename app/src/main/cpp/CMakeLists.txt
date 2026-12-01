@@ -12,110 +12,6 @@ set(
 option(PHOTON_ENABLE_DNG_JXL "Enable Adobe DNG SDK JPEG XL support" OFF)
 
 set(
-    MGC_SABRE_CAPSULE
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_sabre_resolve_capsule.bin"
-)
-set(
-    MGC_SABRE_CAPSULE_SHA256
-    "725c5ac2c2de63e7f17c8fb3516fe176d2387c6eed579da25e35df12588e0e69"
-)
-if(NOT EXISTS "${MGC_SABRE_CAPSULE}")
-    message(
-        FATAL_ERROR
-        "MGC Sabre Resolve capsule is missing; regenerate it with "
-        "scripts/research/generate_mgc_sabre_resolve_static_asm.py"
-    )
-endif()
-file(SHA256 "${MGC_SABRE_CAPSULE}" MGC_SABRE_CAPSULE_ACTUAL_SHA256)
-if(NOT MGC_SABRE_CAPSULE_ACTUAL_SHA256 STREQUAL MGC_SABRE_CAPSULE_SHA256)
-    message(FATAL_ERROR "MGC Sabre Resolve capsule hash mismatch")
-endif()
-set(
-    MGC_SABRE_ASM
-    "${CMAKE_CURRENT_BINARY_DIR}/mgc_sabre_resolve_static.S"
-)
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_sabre_resolve_static.S.in"
-    "${MGC_SABRE_ASM}"
-    @ONLY
-)
-set_source_files_properties(
-    "${MGC_SABRE_ASM}"
-    PROPERTIES
-    OBJECT_DEPENDS "${MGC_SABRE_CAPSULE}"
-)
-
-set(
-    MGC_SHARPEN_CAPSULE
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_sharpen_capsule.bin"
-)
-set(
-    MGC_SHARPEN_CAPSULE_SHA256
-    "733065cfec32ac752cc2088ea284b44a55b24a6171e5829f6971dcb098b1d7ce"
-)
-if(NOT EXISTS "${MGC_SHARPEN_CAPSULE}")
-    message(
-        FATAL_ERROR
-        "MGC SharpenTo16Bit capsule is missing; restore the tracked "
-        "mgc_denoise_static/mgc_sharpen_capsule.bin asset"
-    )
-endif()
-file(SHA256 "${MGC_SHARPEN_CAPSULE}" MGC_SHARPEN_CAPSULE_ACTUAL_SHA256)
-if(NOT MGC_SHARPEN_CAPSULE_ACTUAL_SHA256 STREQUAL MGC_SHARPEN_CAPSULE_SHA256)
-    message(FATAL_ERROR "MGC SharpenTo16Bit capsule hash mismatch")
-endif()
-set(
-    MGC_SHARPEN_ASM
-    "${CMAKE_CURRENT_BINARY_DIR}/mgc_sharpen_static.S"
-)
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_sharpen_static.S.in"
-    "${MGC_SHARPEN_ASM}"
-    @ONLY
-)
-set_source_files_properties(
-    "${MGC_SHARPEN_ASM}"
-    PROPERTIES
-    GENERATED TRUE
-    OBJECT_DEPENDS "${MGC_SHARPEN_CAPSULE}"
-)
-
-set(
-    MGC_GUIDED_CAPSULE
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_guided_upsample_capsule.bin"
-)
-set(
-    MGC_GUIDED_CAPSULE_SHA256
-    "d0708404b1d62561eafcae6b3fd2207f3340da5b0036d403c1c30da18bcd2b98"
-)
-if(NOT EXISTS "${MGC_GUIDED_CAPSULE}")
-    message(
-        FATAL_ERROR
-        "MGC GuidedUpsample capsule is missing; restore the tracked "
-        "mgc_denoise_static/mgc_guided_upsample_capsule.bin asset"
-    )
-endif()
-file(SHA256 "${MGC_GUIDED_CAPSULE}" MGC_GUIDED_CAPSULE_ACTUAL_SHA256)
-if(NOT MGC_GUIDED_CAPSULE_ACTUAL_SHA256 STREQUAL MGC_GUIDED_CAPSULE_SHA256)
-    message(FATAL_ERROR "MGC GuidedUpsample capsule hash mismatch")
-endif()
-set(
-    MGC_GUIDED_ASM
-    "${CMAKE_CURRENT_BINARY_DIR}/mgc_guided_upsample_static.S"
-)
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_guided_upsample_static.S.in"
-    "${MGC_GUIDED_ASM}"
-    @ONLY
-)
-set_source_files_properties(
-    "${MGC_GUIDED_ASM}"
-    PROPERTIES
-    GENERATED TRUE
-    OBJECT_DEPENDS "${MGC_GUIDED_CAPSULE}"
-)
-
-set(
     MGC_RAISR_CAPSULE
     "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_raisr_capsule.bin"
 )
@@ -262,51 +158,11 @@ set_source_files_properties(
     OBJECT_DEPENDS "${MGC_RAISR_FILTERS};${MGC_RAISR_RANDOMNESS_LUT}"
 )
 
-set(
-    MGC_SPATIAL_RGB_CAPSULE
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_spatial_rgb_merge_capsule.bin"
-)
-set(
-    MGC_SPATIAL_RGB_CAPSULE_SHA256
-    "196c4fb671a4c1e0667518d334474afd6f81a35a01acfd9d385089630a58eddd"
-)
-if(NOT EXISTS "${MGC_SPATIAL_RGB_CAPSULE}")
-    message(
-        FATAL_ERROR
-        "MGC Spatial RGB Merge capsule is missing; regenerate it with "
-        "scripts/research/generate_mgc_spatial_rgb_merge_static_asm.py"
-    )
-endif()
-file(
-    SHA256
-    "${MGC_SPATIAL_RGB_CAPSULE}"
-    MGC_SPATIAL_RGB_CAPSULE_ACTUAL_SHA256
-)
-if(NOT MGC_SPATIAL_RGB_CAPSULE_ACTUAL_SHA256 STREQUAL MGC_SPATIAL_RGB_CAPSULE_SHA256)
-    message(FATAL_ERROR "MGC Spatial RGB Merge capsule hash mismatch")
-endif()
-set(
-    MGC_SPATIAL_RGB_ASM
-    "${CMAKE_CURRENT_BINARY_DIR}/mgc_spatial_rgb_merge_static.S"
-)
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/mgc_denoise_static/mgc_spatial_rgb_merge_static.S.in"
-    "${MGC_SPATIAL_RGB_ASM}"
-    @ONLY
-)
-set_source_files_properties(
-    "${MGC_SPATIAL_RGB_ASM}"
-    PROPERTIES
-    OBJECT_DEPENDS "${MGC_SPATIAL_RGB_CAPSULE}"
-)
-
 # These are configure-time outputs, so do not mark them GENERATED: Ninja clean
 # would delete them without a build-time command to recreate them. Track them
 # as configure dependencies so a missing output also causes CMake to regenerate it.
 set_property(
     DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${MGC_SABRE_ASM}"
-    "${MGC_SPATIAL_RGB_ASM}"
     "${MGC_RAISR_ASM}"
     "${MGC_RAISR_TABLES_ASM}"
     "${MGC_POLYSHARP_ASM}"
@@ -396,19 +252,20 @@ add_library(my-native-lib SHARED
     fotufilm/fotufilm_jni.cpp
     native_runtime.cpp
     native-lib.cpp
+    sony_lens_correction.cpp
     spektrafilm/spectral_data.cpp
     spektrafilm/spectral_filming.cpp
     spektrafilm/spectral_gamut.cpp
     spektrafilm/spectral_printing.cpp
     spektrafilm/spectral_generator.cpp
+    spektrafilm/spectral_graph.cpp
     spektrafilm/spectral_jni.cpp
     gles_gpu_timer_query_jni.cpp
     gles_hardware_buffer_jni.cpp
-    dng_hdrnet_pgtm_jni.cpp
     raw_signal_stats_jni.cpp
-    raw10_unpack.cpp
-    raw10_unpack_jni.cpp
-    raw_legacy_auto_exposure_solver.cpp
+    raw_packed_unpack.cpp
+    raw_packed_unpack_jni.cpp
+    mgc_strength_map_scaler.cpp
     mgc_eis_reconstruction_jni.cpp
     "${MGC_EIS_RECONSTRUCTION_DIR}/mgc_eis_reconstruction.cpp"
     "${MGC_EIS_RECONSTRUCTION_DIR}/mgc_type18_engine.cpp"
@@ -421,21 +278,13 @@ add_library(my-native-lib SHARED
     lut_processor.cpp
     dcp_parser.cpp
     mgc_denoise_static/mgc_halide_runtime.cpp
-    mgc_denoise_static/mgc_denoise_static.cpp
-    mgc_denoise_static/mgc_sabre_resolve_jni.cpp
-    mgc_denoise_static/mgc_spatial_rgb_merge_jni.cpp
-    mgc_denoise_static/mgc_guided_upsample_jni.cpp
-    mgc_denoise_static/mgc_sharpen_jni.cpp
+    raw_float_texture_transfer_jni.cpp
     mgc_denoise_static/mgc_raisr_jni.cpp
     mgc_denoise_static/mgc_raisr_driver.cpp
     mgc_denoise_static/mgc_polysharp_driver.cpp
-    "${MGC_GUIDED_ASM}"
-    "${MGC_SHARPEN_ASM}"
     "${MGC_RAISR_ASM}"
     "${MGC_RAISR_TABLES_ASM}"
     "${MGC_POLYSHARP_ASM}"
-    "${MGC_SABRE_ASM}"
-    "${MGC_SPATIAL_RGB_ASM}"
     ${LIBRAW_SOURCES}
     ${ADOBE_DNG_SOURCES}
 )
@@ -454,32 +303,23 @@ set_source_files_properties(
     spektrafilm/spectral_gamut.cpp
     spektrafilm/spectral_printing.cpp
     spektrafilm/spectral_generator.cpp
+    spektrafilm/spectral_graph.cpp
     spektrafilm/spectral_jni.cpp
     PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )
 
-# The HDRNet PGTM path rejects non-finite model output and follows the Kotlin
-# reference interpolation order. Keep those invariants independent of fast math.
+# Match the former Kotlin Float bilinear path exactly at Q8 rounding boundaries.
+# This host-side scaler is deliberately independent of the MGC AOT/capsule sources.
 set_source_files_properties(
-    dng_hdrnet_pgtm_jni.cpp
+    mgc_strength_map_scaler.cpp
     PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )
 
 # RAW signal statistics define MGC's physical tuning coordinate, while PGTM validation must
-# reliably reject non-finite values. The sharpen adapter must preserve separate matrix
-# multiply/adds and nearest-even U12 rounding. Keep these independent of fast-math.
+# reliably reject non-finite values. Keep these independent of fast-math.
 set_source_files_properties(
     raw_signal_stats_jni.cpp
-    mgc_denoise_static/mgc_guided_upsample_jni.cpp
-    mgc_denoise_static/mgc_sharpen_jni.cpp
-    PROPERTIES
-    COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-
-# The robust exposure solver relies on finite/NaN state and deterministic score comparisons.
-set_source_files_properties(
-    raw_legacy_auto_exposure_solver.cpp
     PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )
@@ -498,11 +338,9 @@ set_source_files_properties(
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )
 
-# The MGC Halide runtime and AOT wrappers rely on scalar IEEE behavior.
-# Keep them independent of the target-wide fast-math flags.
+# The MGC Halide runtime relies on scalar IEEE behavior.
 set_source_files_properties(
     mgc_denoise_static/mgc_halide_runtime.cpp
-    mgc_denoise_static/mgc_denoise_static.cpp
     PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )

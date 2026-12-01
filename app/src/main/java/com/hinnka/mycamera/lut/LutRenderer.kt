@@ -13,8 +13,12 @@ import com.hinnka.mycamera.preview.EyeFocusProcessingTiming
 import com.hinnka.mycamera.raw.ColorSpace
 import com.hinnka.mycamera.screencapture.PhantomPipCrop
 import com.hinnka.mycamera.camera.MeteringMode
+import com.hinnka.mycamera.camera.PreviewRawFrame
+import com.hinnka.mycamera.camera.PreviewRawFrameChannel
+import com.hinnka.mycamera.camera.PreviewYuvFrameChannel
 import com.hinnka.mycamera.stabilization.DEFAULT_VIDEO_STABILIZATION_LOOKAHEAD
 import com.hinnka.mycamera.stabilization.RealtimeStabilizationCoordinator
+import com.hinnka.mycamera.stabilization.StabilizationImageReader
 import com.hinnka.mycamera.stabilization.StabilizationUseCase
 import com.hinnka.mycamera.stabilization.normalizeStabilizationLookahead
 import com.hinnka.mycamera.stabilization.normalizeStabilizationStrength
@@ -23,9 +27,15 @@ import com.hinnka.mycamera.video.VideoLogProfile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import com.hinnka.mycamera.raw.RawEnginePreviewPlan
+import com.hinnka.mycamera.raw.RawEnginePreviewSettings
+import com.hinnka.mycamera.raw.RawForwardPreviewEngineGl
+import com.hinnka.mycamera.raw.RawPreviewDemosaicGl
+import com.hinnka.mycamera.raw.MgcGlesSurfaces
+import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
+import com.hinnka.mycamera.raw.RawSceneExposureMath
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -69,15 +79,30 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     }
 
     private val colorProgramCache = PreviewColorProgramCache()
-    private val enginePreview = RawEnginePreviewGl()
-    private val mgcEisHardwareBufferRenderer = MgcEisHardwareBufferRenderer(TAG)
-    private val mgcEisYuvRenderer = MgcEisYuvRenderer(TAG)
+    private val rawPreviewDemosaic = RawPreviewDemosaicGl()
+    private val rawPreviewEngine = RawForwardPreviewEngineGl(appContext) { onRequestRender?.invoke() }
+    private val rawPreviewStabilization = RawPreviewStabilizationGl()
+    private val adaptivePreview = RawAdaptivePreviewGl(appContext)
+    private val mgcEisRenderer = MgcEisRenderer(TAG)
+    private val previewTiming = VideoRenderTiming.create("viewfinder")
+    private val previewYuvRenderer = PreviewYuvRenderer(TAG, previewTiming)
+    private val sharedRgbPreviewRenderer = SharedEisRgbPreviewRenderer(TAG)
+    private val focusMagnifier = FocusMagnifierGl(context.resources.displayMetrics.density)
+    private var focusMagnifierTopInsetPx: Int? = null
+    private var sharedRgbChannel: SharedEisRgbFrameChannel? = null
+    private var sharedRgbConsumer: SharedEisRgbFrameChannel.Consumer? = null
+    private var previewYuvChannel: PreviewYuvFrameChannel? = null
+    private val previewYuvFrameAvailable: () -> Unit = { onRequestRender?.invoke() }
+    private val previewYuvMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private var previewRawChannel: PreviewRawFrameChannel? = null
+    private val previewRawFrameAvailable: () -> Unit = { onRequestRender?.invoke() }
 
     private data class PreviewCaptureRequest(
         val width: Int,
         val height: Int,
         val source: PreviewCaptureSource,
-        val onCaptured: (Bitmap) -> Unit
+        val onCaptured: (Bitmap, RawThumbnailSnapshot?) -> Unit,
+        val captureRawSnapshot: Boolean = false,
     )
 
     // 纹理 ID
@@ -99,6 +124,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private var meteringFboId: Int = 0
     private var meteringTextureId: Int = 0
     private val METERING_SIZE = 32
+
     private val meteringExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val meteringDispatchInFlight = AtomicBoolean(false)
     private var captureFboId: Int = 0
@@ -193,6 +219,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private var clarityOutputHeight: Int = 0
     private val filmGrainGl = FilmGrainGl(TAG)
     private val highlightDiffusionGl = HighlightDiffusionGl(TAG)
+    private val previewLiteEffects = PreviewLiteEffectsGl(TAG)
+    private val toneBase = ToneBaseGl(TAG)
     private var filmGrainSourceTextureId: Int = 0
     private var filmGrainSourceFboId: Int = 0
     private var filmGrainSourceWidth: Int = 0
@@ -202,7 +230,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private var focusPeakingProgramId: Int = 0
     private var uPeakInputTexLoc: Int = 0
     private var uPeakTexelSizeLoc: Int = 0
-    private var uPeakThresholdLoc: Int = 0
     private var uPeakColorLoc: Int = 0
     private var aPeakPositionLoc: Int = 0
     private var aPeakTexCoordLoc: Int = 0
@@ -220,6 +247,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
 
     // 相机 SurfaceTexture
     private var surfaceTexture: SurfaceTexture? = null
+
     private val frameAvailable = AtomicBoolean(false)
     private var stabilizationCoordinator: RealtimeStabilizationCoordinator? = null
     @Volatile
@@ -232,7 +260,34 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private var currentCameraTextureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
     private var currentCameraTextureId = 0
     private var currentCameraTextureMatrix: FloatArray = stMatrix
+    private var currentCameraTextureWidth = 0
+    private var currentCameraTextureHeight = 0
     private var currentFrameTimestampNs = 0L
+    private var currentFrameOpticallyInverted = false
+    var frameOpticalInversionResolver: ((Long) -> Boolean)? = null
+    private var lastDrawnCameraFrameTimestampNs = 0L
+    private data class RawPreview(
+        val source: RawPreviewDemosaicGl.Frame,
+        val sessionGeneration: Long,
+        val cameraId: String,
+        val timestampNs: Long,
+        val matrix: FloatArray,
+    )
+
+    private var currentRawPreview: RawPreview? = null
+    private var currentTextureIsRaw = false
+    private var lastQueuedRawTimestampNs = 0L
+    private var rawStreamGeneration = Long.MIN_VALUE
+    private var lastDevelopedRawInput: RawForwardPreviewEngineGl.PreparedFrame? = null
+    private var lastDevelopedRawGainRevision = 0L
+    private var lastDevelopedRawTexture = 0
+    private var rawStabilizationActive = false
+
+    private data class AdaptivePreviewSelection(val mode: RawAdaptiveExposureMode, val maxHdrRatio: Float)
+
+    @Volatile private var adaptivePreviewSelection = AdaptivePreviewSelection(
+        RawAdaptiveExposureMode.DEFAULT, RawSceneExposureMath.FAST_MOMENTS_MAX_HDR_RATIO,
+    )
 
     // 标记 Surface 是否已创建（GL 上下文是否可用）
     private var surfaceReady = false
@@ -349,12 +404,17 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     @Volatile
     var baselineLutEnabled: Boolean = false
 
-    @Volatile
-    private var enginePreviewPlan: RawEnginePreviewPlan? = null
-
     // 色彩配方参数
     @Volatile
     var colorRecipeEnabled: Boolean = false
+
+    /**
+     * Replaces the multi-pass preview effects (highlights / shadows tone map, clarity pyramid,
+     * soft light, bloom, red halation, film grain pass) with single-pass approximations inside the
+     * colour pass. Capture and video keep the full implementations.
+     */
+    @Volatile
+    var previewLiteEffectsEnabled: Boolean = true
 
     @Volatile
     var baselineColorRecipeEnabled: Boolean = false
@@ -487,7 +547,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
 
     // 回调
     var onSurfaceTextureAvailable: ((SurfaceTexture) -> Unit)? = null
-    var onRequestRender: (() -> Unit)? = null
+    @Volatile var onRequestRender: (() -> Unit)? = null
     var onHistogramUpdated: ((IntArray) -> Unit)? = null
     var onMeteringUpdated: ((Double, Double) -> Unit)? = null
     var onHighlightPointUpdated: ((Float, Float) -> Unit)? = null
@@ -497,6 +557,22 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
 
     // Live Photo 录制器
     var livePhotoRecorder: LivePhotoRecorder? = null
+    private class LivePhotoFrameSlot(
+        val fboId: Int,
+        val textureId: Int,
+        val width: Int,
+        val height: Int,
+        val inUse: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var retired: Boolean = false,
+        var deleted: Boolean = false,
+    )
+    private val livePhotoSlots = mutableListOf<LivePhotoFrameSlot>()
+    private val retiredLivePhotoSlots = ConcurrentLinkedQueue<LivePhotoFrameSlot>()
+    private var livePhotoSlotWidth = 0
+    private var livePhotoSlotHeight = 0
+    private var nextLivePhotoSlotIndex = 0
+    private var lastLivePhotoFrameTimestampNs = 0L
+    private var lastLivePhotoRecorderRef: LivePhotoRecorder? = null
     @Volatile
     var videoLogProfile: VideoLogProfile = VideoLogProfile.OFF
 
@@ -574,15 +650,33 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
      */
     private fun resetGlResourceState() {
         colorProgramCache.reset()
-        enginePreview.reset()
-        mgcEisHardwareBufferRenderer.resetAfterContextLoss()
-        mgcEisYuvRenderer.resetAfterContextLoss()
+        previewLiteEffects.reset()
+        toneBase.reset()
+        rawPreviewDemosaic.resetAfterContextLoss()
+        rawPreviewEngine.resetAfterContextLoss()
+        rawPreviewStabilization.resetAfterContextLoss()
+        adaptivePreview.reset()
+        mgcEisRenderer.resetAfterContextLoss()
+        previewYuvRenderer.resetAfterContextLoss()
+        previewTiming?.resetAfterContextLoss()
+        sharedRgbPreviewRenderer.resetAfterContextLoss()
+        focusMagnifier.resetAfterContextLoss()
         cameraTextureId = 0
         currentCameraTextureId = 0
         currentCameraTextureSource = PreviewColorTextureSource.EXTERNAL_OES
         currentCameraTextureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
         currentCameraTextureMatrix = stMatrix
         currentFrameTimestampNs = 0L
+        currentFrameOpticallyInverted = false
+        lastDrawnCameraFrameTimestampNs = 0L
+        currentRawPreview = null
+        currentTextureIsRaw = false
+        lastQueuedRawTimestampNs = 0L
+        rawStreamGeneration = Long.MIN_VALUE
+        lastDevelopedRawInput = null
+        lastDevelopedRawGainRevision = 0L
+        lastDevelopedRawTexture = 0
+        rawStabilizationActive = false
         lutTextureId = 0
         baselineLutTextureId = 0
         basicToneTextures.reset()
@@ -607,6 +701,13 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         stackTextureId = 0
         stackFboWidth = 0
         stackFboHeight = 0
+        livePhotoSlots.clear()
+        retiredLivePhotoSlots.clear()
+        livePhotoSlotWidth = 0
+        livePhotoSlotHeight = 0
+        nextLivePhotoSlotIndex = 0
+        lastLivePhotoFrameTimestampNs = 0L
+        lastLivePhotoRecorderRef = null
         copyProgramId = 0
         hdfExtractBlurHProgram = 0
         hdfBlurVProgram = 0
@@ -763,6 +864,88 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             stackFboHeight == height
     }
 
+    private fun acquireLivePhotoSlot(width: Int, height: Int): LivePhotoFrameSlot? {
+        if (width <= 0 || height <= 0) return null
+        if (livePhotoSlots.isEmpty() || livePhotoSlotWidth != width || livePhotoSlotHeight != height) {
+            retireLivePhotoSlots()
+            drainRetiredLivePhotoSlots()
+            livePhotoSlotWidth = width
+            livePhotoSlotHeight = height
+            nextLivePhotoSlotIndex = 0
+            val ids = IntArray(1)
+            for (i in 0 until 3) {
+                GLES30.glGenFramebuffers(1, ids, 0)
+                val slotFboId = ids[0]
+                GLES30.glGenTextures(1, ids, 0)
+                val slotTexId = ids[0]
+                if (slotFboId == 0 || slotTexId == 0) {
+                    if (slotFboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(slotFboId), 0)
+                    if (slotTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(slotTexId), 0)
+                    continue
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, slotTexId)
+                GLES30.glTexImage2D(
+                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height,
+                    0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null,
+                )
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, slotFboId)
+                GLES30.glFramebufferTexture2D(
+                    GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                    GLES30.GL_TEXTURE_2D, slotTexId, 0,
+                )
+                val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+                if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                    PLog.e(TAG, "LivePhoto slot FBO init failed: status=$status")
+                    GLES30.glDeleteFramebuffers(1, intArrayOf(slotFboId), 0)
+                    GLES30.glDeleteTextures(1, intArrayOf(slotTexId), 0)
+                } else {
+                    livePhotoSlots.add(LivePhotoFrameSlot(slotFboId, slotTexId, width, height))
+                }
+            }
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        }
+        val count = livePhotoSlots.size
+        if (count == 0) return null
+        for (offset in 0 until count) {
+            val idx = (nextLivePhotoSlotIndex + offset) % count
+            val slot = livePhotoSlots[idx]
+            if (slot.inUse.compareAndSet(false, true)) {
+                nextLivePhotoSlotIndex = (idx + 1) % count
+                return slot
+            }
+        }
+        return null
+    }
+
+    private fun retireLivePhotoSlots(forceEnqueueAll: Boolean = false) {
+        for (slot in livePhotoSlots) {
+            slot.retired = true
+            if (forceEnqueueAll || !slot.inUse.get()) {
+                retiredLivePhotoSlots.add(slot)
+            }
+        }
+        livePhotoSlots.clear()
+        livePhotoSlotWidth = 0
+        livePhotoSlotHeight = 0
+        nextLivePhotoSlotIndex = 0
+    }
+
+    private fun drainRetiredLivePhotoSlots(forceDeleteInUse: Boolean = false) {
+        while (true) {
+            val slot = retiredLivePhotoSlots.poll() ?: break
+            if (slot.deleted) continue
+            if (!forceDeleteInUse && slot.inUse.get()) continue
+            slot.deleted = true
+            if (slot.fboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(slot.fboId), 0)
+            if (slot.textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(slot.textureId), 0)
+        }
+    }
+
     private fun hasBaselineLayer(): Boolean {
         return (baselineLutEnabled && currentBaselineLutConfig != null) ||
             baselineColorRecipeEnabled ||
@@ -779,7 +962,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         lutEnabled: Boolean,
         params: com.hinnka.mycamera.model.ColorRecipeParams,
         enableVideoLog: Boolean,
-        includeEnginePreview: Boolean = false,
+        sceneLinearInput: Boolean = false,
     ): ColorPassLocations? {
         val variant = PreviewColorShaderVariant.forPass(
             textureSource = textureSource,
@@ -787,8 +970,9 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             lutConfig = lutConfig,
             lutEnabled = lutEnabled && lutConfig != null,
             videoLogEnabled = enableVideoLog && videoLogProfile.isEnabled,
+            previewLite = previewLiteEffectsEnabled,
         )
-        return colorProgramCache.get(variant.copy(includeEnginePreview = includeEnginePreview))
+        return colorProgramCache.get(variant.copy(sceneLinearInput = sceneLinearInput))
     }
 
     private fun drawColorPass(
@@ -809,13 +993,77 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         curveTextureId: Int,
         curveEnabled: Boolean,
         enableVideoLog: Boolean,
+        toneBaseOnly: Boolean = false,
+        sceneLinearInput: Boolean = false,
+        sourceWidth: Int = if (sourceTextureTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) previewWidth else width,
+        sourceHeight: Int = if (sourceTextureTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) previewHeight else height,
     ) {
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFboId)
-        GLES30.glViewport(0, 0, width, height)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        val shadowsHighlightsActive =
+            ShadowsHighlightsShader.isActive(params.highlights, params.shadows)
+        if (!toneBaseOnly && shadowsHighlightsActive &&
+            toneBase.prepare(width, height) && toneBase.bindLevel0()
+        ) {
+            drawColorPass(
+                locations = locations,
+                targetFboId = targetFboId,
+                width = width,
+                height = height,
+                sourceTextureTarget = sourceTextureTarget,
+                sourceTextureId = sourceTextureId,
+                sourceStMatrix = sourceStMatrix,
+                sourceCropRect = sourceCropRect,
+                targetMvpMatrix = targetMvpMatrix,
+                lutConfig = lutConfig,
+                lutTextureId = lutTextureId,
+                lutSize = lutSize,
+                lutEnabled = lutEnabled,
+                params = params,
+                curveTextureId = curveTextureId,
+                curveEnabled = curveEnabled,
+                enableVideoLog = enableVideoLog,
+                toneBaseOnly = true,
+                sceneLinearInput = sceneLinearInput,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+            )
+            toneBase.buildLevels(::drawSimpleQuad)
+        }
+        val previewBlurTextureId = if (locations.previewBlur && !toneBaseOnly) {
+            previewLiteEffects.render(
+                sourceTarget = sourceTextureTarget,
+                sourceTextureId = sourceTextureId,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                drawQuad = ::drawSimpleQuad,
+                sceneLinearInput = sceneLinearInput,
+            )
+        } else {
+            0
+        }
+        if (!toneBaseOnly) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFboId)
+            GLES30.glViewport(0, 0, width, height)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        }
         GLES30.glUseProgram(locations.programId)
+        GLES30.glUniform1i(locations.uToneBaseOnlyLocation, if (toneBaseOnly) 1 else 0)
+        if (locations.previewBlur) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + PreviewLiteEffectsGl.TEXTURE_UNIT)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, previewBlurTextureId)
+            GLES30.glUniform1i(locations.uPreviewBlurLocation, PreviewLiteEffectsGl.TEXTURE_UNIT)
+            GLES30.glUniform1f(locations.uPreviewClarityLocation, params.clarity.coerceIn(-1f, 1f))
+            GLES30.glUniform1f(locations.uPreviewSoftLightLocation, params.softLight)
+            GLES30.glUniform1f(locations.uPreviewBloomLocation, params.bloom)
+            GLES30.glUniform1f(locations.uPreviewRedHalationLocation, params.redHalation)
+        }
         colorProgramCache.bindLogInput(locations)
-        enginePreview.bind(locations.uEnginePreviewLutLocation)
+        if (shadowsHighlightsActive) {
+            if (toneBaseOnly) {
+                toneBase.bindPlaceholders(locations.programId)
+            } else {
+                toneBase.bind(locations.programId)
+            }
+        }
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(sourceTextureTarget, sourceTextureId)
@@ -864,7 +1112,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 highlightsLocation = locations.uHighlightsLocation,
                 shadowsLocation = locations.uShadowsLocation,
                 highlights = params.highlights,
-                shadows = params.shadows
+                shadows = params.shadows,
             )
             GLES30.glUniform1f(locations.uSharpeningLocation, params.sharpness.coerceIn(-1f, 1f))
             GLES30.glUniform1f(locations.uFilmGrainLocation, params.filmGrain)
@@ -955,12 +1203,19 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             0,
         )
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, indexBufferId)
-        GLES30.glDrawElements(
-            GLES30.GL_TRIANGLES,
-            Shaders.DRAW_ORDER.size,
-            GLES30.GL_UNSIGNED_SHORT,
-            0,
-        )
+        val timingStage = if (previewTiming == null) "" else when {
+            toneBaseOnly -> "color.toneBase"
+            lutEnabled && lutTextureId != 0 -> "color.lut${lutSize.toInt()}"
+            else -> "color.noLut"
+        }
+        previewTiming.gpu(timingStage) {
+            GLES30.glDrawElements(
+                GLES30.GL_TRIANGLES,
+                Shaders.DRAW_ORDER.size,
+                GLES30.GL_UNSIGNED_SHORT,
+                0,
+            )
+        }
         GLES30.glDisableVertexAttribArray(locations.aPositionLocation)
         GLES30.glDisableVertexAttribArray(locations.aTexCoordLocation)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
@@ -987,30 +1242,94 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     override fun onDrawFrame(gl: GL10?) {
         if (renderingPaused) return
         if (viewportWidth <= 0 || viewportHeight <= 0) return
+        previewTiming?.beginFrame()
+        try {
+            drawPreviewFrame()
+        } finally {
+            previewTiming?.endFrame()
+        }
+    }
 
+    private fun drawPreviewFrame() {
+        val rawActive = previewRawChannel?.isActive == true
         val delayedStabilizationRequested = previewStabilizationUseCase != null
         val delayedStabilizationEnabled = delayedStabilizationRequested &&
             stabilizationCoordinator?.isCurrentCameraSupported == true
+        val sharedVideoPreview = delayedStabilizationEnabled &&
+            previewStabilizationUseCase == StabilizationUseCase.VIDEO &&
+            sharedRgbConsumer?.isActive == true
+        if (sharedVideoPreview && stabilizationSessionStarted) {
+            stabilizationSession?.stop()
+            stabilizationSessionStarted = false
+            PLog.i(TAG, "Video preview switched to shared recording EIS RGB")
+        }
         if (!delayedStabilizationEnabled && stabilizationSessionStarted) {
             stabilizationSession?.stop()
             stabilizationSessionStarted = false
             mgcEisPresentationTransform.reset()
         }
-        if (delayedStabilizationEnabled && !stabilizationSessionStarted) {
+        if (delayedStabilizationEnabled && !sharedVideoPreview && !stabilizationSessionStarted) {
             stabilizationSessionStarted = stabilizationSession?.start() == true
         }
+        val rawStabilization = rawActive && stabilizationSessionStarted &&
+            previewStabilizationUseCase == StabilizationUseCase.PHOTO_PREVIEW
+        if (rawStabilizationActive != rawStabilization) {
+            if (rawStabilizationActive) rawPreviewStabilization.release()
+            lastQueuedRawTimestampNs = 0L
+            currentRawPreview = null
+            rawStabilizationActive = rawStabilization
+        }
         val oesFrameUpdated = frameAvailable.getAndSet(false) && acquireLatestCameraFrame()
-        var cameraFrameUpdated = oesFrameUpdated
+        var yuvFrameUpdated = false
+        previewYuvChannel?.take()?.let { frame ->
+            if (rawActive || delayedStabilizationEnabled) {
+                // Discard an ordinary frame queued before the shared input switched to EIS.
+                frame.close()
+            } else if (usePreviewYuvFrame(frame)) {
+                yuvFrameUpdated = true
+            }
+        }
 
-        if (delayedStabilizationEnabled) {
+        if (rawActive) {
+            previewRawChannel?.take()?.use { raw ->
+                if (previewRawChannel?.isActive == true) {
+                    ingestRawPreview(raw, rawStabilization)
+                }
+            }
+            if (!rawStabilization) {
+                developRawPreview(stabilize = false)
+            } else {
+                developRawPreview(stabilize = true)
+                presentStabilizedRawPreview()
+            }
+            if (!currentTextureIsRaw) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glClearColor(0f, 0f, 0f, 1f)
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                return
+            }
+        } else if (delayedStabilizationEnabled) {
+            // Photo mode has no OES stream or ordinary YUV notifications while EIS is active.
+            if (!mgcEisPresentationTransform.captureFromSensorOrientation(sensorOrientation)) {
+                PLog.w(TAG, "MGC cannot derive presentation from sensor orientation $sensorOrientation")
+            }
             val session = stabilizationSession
-            if (!stabilizationSessionStarted) {
+            if (sharedVideoPreview) {
+                sharedRgbConsumer?.take()?.use { frame ->
+                    currentCameraTextureId = sharedRgbPreviewRenderer.render(frame)
+                    currentCameraTextureSource = PreviewColorTextureSource.TEXTURE_2D
+                    currentCameraTextureTarget = GLES30.GL_TEXTURE_2D
+                    currentCameraTextureMatrix = mgcEisPresentationTransform.matrix
+                    currentFrameTimestampNs = frame.timestampNs
+                    currentTextureIsRaw = false
+                }
+            } else if (!stabilizationSessionStarted) {
                 stabilizationSessionStarted = session?.start() == true
             }
             if (stabilizationSessionStarted) {
-                val completedFrame = if (previewStabilizationUseCase == StabilizationUseCase.PHOTO_PREVIEW &&
-                    livePhotoRecorder == null
-                ) {
+                // Video has its own FIFO recording consumer. Preview may skip completed
+                // frames independently; Live Photo still records through this renderer.
+                val completedFrame = if (livePhotoRecorder == null) {
                     session?.dequeueLatestFrame()
                 } else {
                     session?.dequeueFrame()
@@ -1032,7 +1351,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                             currentCameraTextureId = rendered.textureId
                             currentCameraTextureMatrix = mgcEisPresentationTransform.matrix
                             currentFrameTimestampNs = rendered.timestampNs
-                            cameraFrameUpdated = true
+                            currentTextureIsRaw = false
                         }
                     }
                 }
@@ -1045,23 +1364,38 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
                 return
             }
-        } else if (cameraFrameUpdated) {
+        } else if (oesFrameUpdated && !yuvFrameUpdated) {
             useCurrentOesFrame()
         }
 
+        if (!rawActive) {
+            currentRawPreview = null
+            adaptivePreview.clearStream()
+        }
+        val opticallyInverted = frameOpticalInversionResolver?.invoke(currentFrameTimestampNs) == true
+        if (opticallyInverted != currentFrameOpticallyInverted) {
+            currentFrameOpticallyInverted = opticallyInverted
+            updateMVPMatrix()
+        }
+        val cameraFrameUpdated = currentFrameTimestampNs > 0L &&
+            currentFrameTimestampNs != lastDrawnCameraFrameTimestampNs
+        if (cameraFrameUpdated) lastDrawnCameraFrameTimestampNs = currentFrameTimestampNs
+
         val liveRecorder = livePhotoRecorder
-        val hdfEnabled = halation > 0.001f
-        val halationEnabled = redHalation > 0.001f
-        val bloomEnabled = bloom > 0.001f
-        val softLightEnabled = softLight > 0.001f
-        val clarityEnabled = abs(clarity) > 0.001f
+        // Lite mode renders these inside the colour pass instead of as separate passes.
+        val fullPostProcess = !previewLiteEffectsEnabled
+        val hdfEnabled = fullPostProcess && halation > 0.001f
+        val halationEnabled = fullPostProcess && redHalation > 0.001f
+        val bloomEnabled = fullPostProcess && bloom > 0.001f
+        val softLightEnabled = fullPostProcess && softLight > 0.001f
+        val clarityEnabled = fullPostProcess && abs(clarity) > 0.001f
+        val suppressBaselineLayerForVideoLog = !currentTextureIsRaw && videoLogProfile.isEnabled
         val preLogFilmGrainEnabled = filmGrain > 0.001f &&
-            videoLogProfile.isEnabled &&
+            suppressBaselineLayerForVideoLog &&
             !(lutEnabled && currentLutConfig != null)
-        val filmGrainEnabled = filmGrain > 0.001f && !preLogFilmGrainEnabled
+        val filmGrainEnabled = fullPostProcess && filmGrain > 0.001f && !preLogFilmGrainEnabled
         val postProcessEffectEnabled = hdfEnabled || halationEnabled || bloomEnabled || softLightEnabled
         val eyeFocusSamplingNeeded = onEyeFocusInputAvailable != null && !isEyeFocusBusy
-        val suppressBaselineLayerForVideoLog = videoLogProfile.isEnabled
         val hasBaselineLayer = hasBaselineLayer() && !suppressBaselineLayerForVideoLog
         val hasCreativeLayer = hasCreativeLayer()
         val hasDualLayer = hasBaselineLayer && hasCreativeLayer
@@ -1169,33 +1503,74 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
 
             val outputTexId = currentTexId
 
-            // 确保 FBO 内容已刷入显存
-            GLES30.glFlush()
-
-            // Live Photo 录制
-            if (liveRecorder != null) {
-                val applyRotation = getApplyRotation()
-                val isSwapped = applyRotation % 180 != 0
-                val targetWidth = if (isSwapped) viewportHeight else viewportWidth
-                val targetHeight = if (isSwapped) viewportWidth else viewportHeight
-                val rotationMatrix = FloatArray(16)
-                Matrix.setIdentityM(rotationMatrix, 0)
-                if (applyRotation != 0) {
-                    Matrix.translateM(rotationMatrix, 0, 0.5f, 0.5f, 0f)
-                    Matrix.rotateM(rotationMatrix, 0, applyRotation.toFloat(), 0f, 0f, 1f)
-                    Matrix.translateM(rotationMatrix, 0, -0.5f, -0.5f, 0f)
+            // Live Photo 录制：严格按新相机帧提交，并通过独立纹理槽位 + EGLSync 隔离跨线程读写
+            drainRetiredLivePhotoSlots()
+            if (liveRecorder !== lastLivePhotoRecorderRef) {
+                lastLivePhotoRecorderRef = liveRecorder
+                lastLivePhotoFrameTimestampNs = 0L
+            }
+            if (liveRecorder == null || !liveRecorder.isRecording()) {
+                lastLivePhotoFrameTimestampNs = 0L
+                if (liveRecorder == null) {
+                    retireLivePhotoSlots()
+                    drainRetiredLivePhotoSlots()
                 }
-                liveRecorder.onPreviewFrame(
-                    textureId = outputTexId,
-                    transformMatrix = rotationMatrix,
-                    width = targetWidth,
-                    height = targetHeight,
-                    timestampNs = currentFrameTimestampNs,
-                    lutConfig = currentLutConfig,
-                    params = getCurrentRecipeParams(),
-                    sharedContext = EGL14.eglGetCurrentContext(),
-                    sharedDisplay = EGL14.eglGetCurrentDisplay()
-                )
+            } else if (cameraFrameUpdated &&
+                currentFrameTimestampNs > 0L &&
+                currentFrameTimestampNs > lastLivePhotoFrameTimestampNs
+            ) {
+                val slot = acquireLivePhotoSlot(currentWidth, currentHeight)
+                if (slot != null) {
+                    drawFboToScreen(slot.fboId, currentWidth, currentHeight, outputTexId)
+                    val sharedDisplay = EGL14.eglGetCurrentDisplay()
+                    val sharedContext = EGL14.eglGetCurrentContext()
+                    val fenceSync = if (sharedDisplay != EGL14.EGL_NO_DISPLAY) {
+                        EGL15.eglCreateSync(
+                            sharedDisplay,
+                            EGL15.EGL_SYNC_FENCE,
+                            longArrayOf(EGL14.EGL_NONE.toLong()),
+                            0,
+                        )
+                    } else {
+                        EGL15.EGL_NO_SYNC
+                    }
+                    if (fenceSync != EGL15.EGL_NO_SYNC) {
+                        GLES30.glFlush()
+                    } else {
+                        GLES30.glFinish()
+                    }
+                    lastLivePhotoFrameTimestampNs = currentFrameTimestampNs
+
+                    val applyRotation = getApplyRotation()
+                    val isSwapped = applyRotation % 180 != 0
+                    val targetWidth = if (isSwapped) viewportHeight else viewportWidth
+                    val targetHeight = if (isSwapped) viewportWidth else viewportHeight
+                    val rotationMatrix = FloatArray(16)
+                    Matrix.setIdentityM(rotationMatrix, 0)
+                    if (applyRotation != 0) {
+                        Matrix.translateM(rotationMatrix, 0, 0.5f, 0.5f, 0f)
+                        Matrix.rotateM(rotationMatrix, 0, applyRotation.toFloat(), 0f, 0f, 1f)
+                        Matrix.translateM(rotationMatrix, 0, -0.5f, -0.5f, 0f)
+                    }
+                    liveRecorder.onPreviewFrame(
+                        textureId = slot.textureId,
+                        transformMatrix = rotationMatrix,
+                        width = targetWidth,
+                        height = targetHeight,
+                        timestampNs = currentFrameTimestampNs,
+                        lutConfig = currentLutConfig,
+                        params = getCurrentRecipeParams(),
+                        sharedContext = sharedContext,
+                        sharedDisplay = sharedDisplay,
+                        fenceSync = fenceSync,
+                        onFrameConsumed = {
+                            slot.inUse.set(false)
+                            if (slot.retired) {
+                                retiredLivePhotoSlots.add(slot)
+                            }
+                        },
+                    )
+                }
             }
 
             // 峰值对焦仅作用于预览，不进入录制
@@ -1271,6 +1646,10 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 compositeFinalDisplay = false
             )
         }
+        val magnifierTopInset = focusMagnifierTopInsetPx
+        if (magnifierTopInset != null && currentFrameTimestampNs > 0L && copyProgramId != 0) {
+            focusMagnifier.draw(viewportWidth, viewportHeight, magnifierTopInset) { drawCopyTexture(it) }
+        }
         if (cameraFrameUpdated && !firstFrameRendered) {
             firstFrameRendered = true
             onFirstFrameRendered?.invoke()
@@ -1280,12 +1659,177 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         }
     }
 
+    private fun ingestRawPreview(raw: PreviewRawFrame, stabilize: Boolean) {
+        if (rawStreamGeneration != raw.sessionGeneration) {
+            rawStreamGeneration = raw.sessionGeneration
+            currentRawPreview = null
+            clearRawStabilization()
+        }
+        val matrix = resolvePreviewYuvPresentationMatrix(sensorOrientation, lensFacing == 0) ?: return
+        val stabilizationAspect = if (stabilize && stabilizationInputWidth > 0 && stabilizationInputHeight > 0) {
+            stabilizationInputWidth.toFloat() / stabilizationInputHeight
+        } else null
+        val source = rawPreviewDemosaic.render(
+            raw.image.image, raw.result, raw.characteristics, cfaPatternOverride = raw.cfaPatternOverride,
+            streamAspectRatio = stabilizationAspect,
+            rawBlackBorderCrop = raw.rawBlackBorderCrop,
+            exposureCompensationEv = raw.exposureCompensationEv,
+        ) ?: return
+        currentRawPreview = RawPreview(source, raw.sessionGeneration, raw.cameraId, raw.timestampNs, matrix)
+    }
+
+    private fun developRawPreview(stabilize: Boolean) {
+        val input = currentRawPreview ?: return
+        val source = input.source
+        if (stabilize && input.timestampNs <= lastQueuedRawTimestampNs) return
+        val prepared = rawPreviewEngine.prepare(source.textureId, source.width, source.height, source.metadata) ?: return
+        val metadata = source.metadata
+        val selection = adaptivePreviewSelection
+        val adaptedTexture = adaptivePreview.prepare(
+            timestampNs = input.timestampNs,
+            frame = prepared,
+            width = source.width,
+            height = source.height,
+            metadata = metadata,
+            faceSamplingArea = source.faceSamplingArea,
+            mode = selection.mode,
+            streamId = input.sessionGeneration,
+            cameraId = input.cameraId,
+            maxHdrRatio = selection.maxHdrRatio,
+        )
+        val gainRevision = if (adaptedTexture != 0) adaptivePreview.outputRevision else 0L
+        val texture = if (lastDevelopedRawInput === prepared && lastDevelopedRawGainRevision == gainRevision) {
+            lastDevelopedRawTexture
+        } else {
+            rawPreviewEngine.render(prepared, adaptedTexture.takeIf { it != 0 } ?: prepared.textureId).also {
+                if (it != 0) {
+                    lastDevelopedRawInput = prepared
+                    lastDevelopedRawGainRevision = gainRevision
+                    lastDevelopedRawTexture = it
+                }
+            }
+        }
+        if (texture == 0) return
+        if (stabilize) {
+            if (rawPreviewStabilization.push(texture, source.width, source.height, input.timestampNs, input.matrix)) {
+                lastQueuedRawTimestampNs = input.timestampNs
+            }
+        } else {
+            presentRawTexture(texture, source.width, source.height, input.timestampNs, input.matrix)
+        }
+    }
+
+    private fun clearRawStabilization() {
+        rawPreviewStabilization.clear()
+        lastQueuedRawTimestampNs = 0L
+    }
+
+    /** The YUV lease supplies the timestamped MGC pose; the geometry pass samples RAW RGB. */
+    private fun presentStabilizedRawPreview() {
+        val session = stabilizationSession ?: return
+        val pose = if (livePhotoRecorder == null) session.dequeueLatestFrame() else session.dequeueFrame()
+        pose?.let { frame ->
+            frame.image.close()
+            rawPreviewStabilization.take(frame.timestampNs)?.use { raw ->
+                if (frame.transform != null || !currentTextureIsRaw) {
+                    mgcEisRenderer.render(
+                        textureId = raw.textureId,
+                        width = raw.width,
+                        height = raw.height,
+                        timestampNs = raw.timestampNs,
+                        rowHomographies = frame.transform?.rowHomographies,
+                        sceneLinearInput = true,
+                    )?.let { presentRawTexture(it.textureId, raw.width, raw.height, raw.timestampNs, raw.matrix) }
+                }
+            }
+        }
+        if (session.pendingResultCount() > 0) onRequestRender?.invoke()
+    }
+
+    private fun presentRawTexture(texture: Int, width: Int, height: Int, timestampNs: Long, matrix: FloatArray) {
+        val geometryChanged = !currentTextureIsRaw ||
+            currentCameraTextureWidth != width || currentCameraTextureHeight != height
+        currentCameraTextureSource = PreviewColorTextureSource.TEXTURE_2D
+        currentCameraTextureTarget = GLES30.GL_TEXTURE_2D
+        currentCameraTextureId = texture
+        currentCameraTextureMatrix = matrix
+        currentCameraTextureWidth = width
+        currentCameraTextureHeight = height
+        currentFrameTimestampNs = timestampNs
+        currentTextureIsRaw = true
+        if (geometryChanged) updateMVPMatrix()
+    }
+
+    fun setPreviewRawChannel(channel: PreviewRawFrameChannel?) {
+        if (previewRawChannel === channel) return
+        previewRawChannel?.let { previous ->
+            if (previous.clearListener(previewRawFrameAvailable)) previous.take()?.close()
+        }
+        previewRawChannel = channel
+        channel?.onFrameAvailable = previewRawFrameAvailable
+    }
+
+    fun setAdaptivePreviewMode(mode: RawAdaptiveExposureMode, maxHdrRatio: Float) {
+        adaptivePreviewSelection = AdaptivePreviewSelection(mode, maxHdrRatio)
+    }
+
+    /** Converts a viewfinder YUV frame and makes it the camera texture. Always closes [frame]. */
+    private fun usePreviewYuvFrame(image: StabilizationImageReader.AcquiredImage): Boolean = image.use {
+        val matrix = resolvePreviewYuvPresentationMatrix(sensorOrientation, lensFacing == 0) ?: run {
+            PLog.w(TAG, "Preview YUV frame has non-cardinal sensor orientation $sensorOrientation")
+            return false
+        }
+        val size = cameraPreviewTextureSize(image.width, image.height)
+        val textureId = previewTiming.cpu("yuv.total") {
+            previewYuvRenderer.render(image.image, size.width, size.height)
+        }
+        if (textureId == 0) return false
+        System.arraycopy(matrix, 0, previewYuvMatrix, 0, previewYuvMatrix.size)
+        currentCameraTextureSource = PreviewColorTextureSource.TEXTURE_2D
+        currentCameraTextureTarget = GLES30.GL_TEXTURE_2D
+        currentCameraTextureId = textureId
+        currentCameraTextureMatrix = previewYuvMatrix
+        currentCameraTextureWidth = size.width
+        currentCameraTextureHeight = size.height
+        currentFrameTimestampNs = image.timestampNs
+        if (currentTextureIsRaw) {
+            currentTextureIsRaw = false
+            updateMVPMatrix()
+        }
+        true
+    }
+
+    fun setPreviewYuvChannel(channel: PreviewYuvFrameChannel?) {
+        if (previewYuvChannel === channel) return
+        previewYuvChannel?.let { previous ->
+            // A replacement view may already own this shared channel.
+            if (previous.clearListener(previewYuvFrameAvailable)) {
+                previous.take()?.close()
+            }
+        }
+        previewYuvChannel = channel
+        channel?.onFrameAvailable = previewYuvFrameAvailable
+    }
+
+    fun setSharedEisRgbFrames(channel: SharedEisRgbFrameChannel?) {
+        if (sharedRgbChannel === channel) return
+        sharedRgbConsumer?.close()
+        sharedRgbChannel = channel
+        sharedRgbConsumer = channel?.openConsumer { onRequestRender?.invoke() }
+    }
+
     private fun useCurrentOesFrame() {
         currentCameraTextureSource = PreviewColorTextureSource.EXTERNAL_OES
         currentCameraTextureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
         currentCameraTextureId = cameraTextureId
         currentCameraTextureMatrix = stMatrix
+        currentCameraTextureWidth = previewWidth
+        currentCameraTextureHeight = previewHeight
         currentFrameTimestampNs = surfaceTexture?.timestamp ?: 0L
+        if (currentTextureIsRaw) {
+            currentTextureIsRaw = false
+            updateMVPMatrix()
+        }
     }
 
     private fun acquireLatestCameraFrame(): Boolean {
@@ -1308,6 +1852,10 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         }
     }
 
+    fun setFocusMagnifierTopInset(topInsetPx: Int?) {
+        focusMagnifierTopInsetPx = topInsetPx
+    }
+
     /**
      * 将 FBO 纹理绘制到屏幕 (Copy Shader)
      */
@@ -1321,7 +1869,15 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
         GLES30.glViewport(0, 0, width, height)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        drawCopyTexture(sourceTextureId, targetMvpMatrix)
+    }
 
+    private fun drawCopyTexture(
+        sourceTextureId: Int,
+        targetMvpMatrix: FloatArray? = null,
+        sourceStMatrix: FloatArray? = null,
+        sourceCropRect: FloatArray? = null,
+    ) {
         GLES30.glUseProgram(copyProgramId)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -1335,8 +1891,12 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         GLES30.glUniformMatrix4fv(uCopyMVPMatrixLoc, 1, false, targetMvpMatrix ?: identity, 0)
 
         // stMatrix 也设为 Identity，因为 FBO 纹理坐标是标准的
-        GLES30.glUniformMatrix4fv(uCopySTMatrixLoc, 1, false, identity, 0)
-        GLES30.glUniform4f(uCopyCropRectLoc, 0f, 0f, 1f, 1f)
+        GLES30.glUniformMatrix4fv(uCopySTMatrixLoc, 1, false, sourceStMatrix ?: identity, 0)
+        if (sourceCropRect == null) {
+            GLES30.glUniform4f(uCopyCropRectLoc, 0f, 0f, 1f, 1f)
+        } else {
+            GLES30.glUniform4fv(uCopyCropRectLoc, 1, sourceCropRect, 0)
+        }
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vertexBufferId)
         GLES30.glEnableVertexAttribArray(aCopyPositionLoc)
@@ -1367,10 +1927,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         preferBaselineLayer: Boolean = false,
         suppressBaselineLayer: Boolean = false,
         suppressCreativeLayer: Boolean = false,
-        suppressCameraEngine: Boolean = false,
     ) {
-        val plan = if (suppressCameraEngine) null else enginePreviewPlan
-        if (plan != null && !enginePreview.prepare(plan)) return
+        val sceneLinearInput = currentTextureIsRaw
         val baselineLayerAvailable = hasBaselineLayer() && !suppressBaselineLayer
         val creativeLayerAvailable = hasCreativeLayer() && !suppressCreativeLayer
         val useCreativeLayer = creativeLayerAvailable && (!preferBaselineLayer || !baselineLayerAvailable)
@@ -1406,14 +1964,14 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         } else {
             false
         }
-        val enableVideoLog = true
+        val enableVideoLog = !currentTextureIsRaw
         val locations = getColorPassLocations(
             textureSource = currentCameraTextureSource,
             lutConfig = layerLutConfig,
             lutEnabled = layerLutEnabled,
             params = layerParams,
             enableVideoLog = enableVideoLog,
-            includeEnginePreview = plan != null,
+            sceneLinearInput = sceneLinearInput,
         ) ?: return
         drawColorPass(
             locations = locations,
@@ -1433,6 +1991,11 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             curveTextureId = layerCurveTextureId,
             curveEnabled = layerCurveEnabled,
             enableVideoLog = enableVideoLog,
+            sceneLinearInput = sceneLinearInput,
+            sourceWidth = currentCameraTextureWidth.takeIf { sceneLinearInput && it > 0 }
+                ?: if (currentCameraTextureSource == PreviewColorTextureSource.EXTERNAL_OES) previewWidth else width,
+            sourceHeight = currentCameraTextureHeight.takeIf { sceneLinearInput && it > 0 }
+                ?: if (currentCameraTextureSource == PreviewColorTextureSource.EXTERNAL_OES) previewHeight else height,
         )
 
         // 测光和直方图（按需）
@@ -2247,20 +2810,30 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             return
         }
 
+        // AndroidView.update also runs for focus, metering and other UI changes.
+        // LutManager retains the config instance: do not rebuild its unchanged texture.
+        // Keep the texture check so a lost context cannot turn this into a false cache hit.
+        if (currentLutConfig === lutConfig && (lutConfig == null || lutTextureId != 0)) {
+            lutEnabled = lutConfig != null
+            return
+        }
         setLutInternal(lutConfig)
     }
 
-    /** Returns whether the immutable CPU plan changed and needs another draw. */
-    fun setEnginePreview(plan: RawEnginePreviewPlan?): Boolean {
-        if (enginePreviewPlan === plan) return false
-        enginePreviewPlan = plan
-        return true
+    fun setEnginePreview(settings: RawEnginePreviewSettings?) {
+        rawPreviewEngine.setSettings(settings)
     }
 
     fun setBaselineLut(lutConfig: LutConfig?) {
         if (!surfaceReady) {
             currentBaselineLutConfig = lutConfig
             pendingBaselineLutConfig = lutConfig
+            return
+        }
+        if (currentBaselineLutConfig === lutConfig &&
+            (lutConfig == null || baselineLutTextureId != 0)
+        ) {
+            baselineLutEnabled = lutConfig != null
             return
         }
         setBaselineLutInternal(lutConfig)
@@ -2280,7 +2853,9 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         currentLutConfig = lutConfig
 
         if (lutConfig != null && lutConfig.isValid()) {
-            lutTextureId = GlUtils.create3DTexture(lutConfig)
+            lutTextureId = previewTiming.cpu("lut.upload.creative.${lutConfig.size}") {
+                GlUtils.create3DTexture(lutConfig)
+            }
             lutSize = lutConfig.size.toFloat()
             lutEnabled = true
 //            PLog.d(TAG, "LUT set: ${lutConfig.title}, size: ${lutConfig.size}")
@@ -2298,7 +2873,9 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         currentBaselineLutConfig = lutConfig
 
         if (lutConfig != null && lutConfig.isValid()) {
-            baselineLutTextureId = GlUtils.create3DTexture(lutConfig)
+            baselineLutTextureId = previewTiming.cpu("lut.upload.baseline.${lutConfig.size}") {
+                GlUtils.create3DTexture(lutConfig)
+            }
             baselineLutSize = lutConfig.size.toFloat()
             baselineLutEnabled = true
         } else {
@@ -2340,8 +2917,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         previewHeight = height
         surfaceTexture?.setDefaultBufferSize(width, height)
         if (sizeChanged && previewStabilizationUseCase != null) {
-            mgcEisHardwareBufferRenderer.release()
-            mgcEisYuvRenderer.release()
+            mgcEisRenderer.release()
             recreatePreviewStabilizationSession()
         }
         // 更新 MVP 矩阵以处理 center crop
@@ -2358,8 +2934,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         stabilizationInputWidth = width
         stabilizationInputHeight = height
         if (previewStabilizationUseCase != null) {
-            mgcEisHardwareBufferRenderer.release()
-            mgcEisYuvRenderer.release()
+            mgcEisRenderer.release()
             recreatePreviewStabilizationSession()
         }
     }
@@ -2409,29 +2984,36 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 onFrameAvailable = { onRequestRender?.invoke() },
             )
         }
-        stabilizationSessionStarted = stabilizationSession?.start() == true
+        val sharedVideoPreview = previewStabilizationUseCase == StabilizationUseCase.VIDEO &&
+            sharedRgbConsumer?.isActive == true
+        stabilizationSessionStarted = !renderingPaused && !sharedVideoPreview &&
+            stabilizationSession?.start() == true
         currentCameraTextureSource = PreviewColorTextureSource.EXTERNAL_OES
         currentCameraTextureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
         currentCameraTextureId = cameraTextureId
         currentCameraTextureMatrix = stMatrix
         currentFrameTimestampNs = 0L
+        currentTextureIsRaw = false
     }
 
-    /**
-     * Uses MGC's HardwareBuffer/EGLImage renderer whenever the camera buffer and current EGL
-     * context support it. The CPU YUV implementation is retained only for devices without that
-     * platform import path.
-     */
+    /** Converts with the ordinary preview's color rules, then applies only EIS geometry. */
     private fun renderMgcEisFrame(
         frame: com.hinnka.mycamera.stabilization.StabilizationFrame,
-    ): MgcEisHardwareBufferRenderer.Frame? {
-        val hardwareRendered = mgcEisHardwareBufferRenderer.render(frame)
-        if (hardwareRendered != null) {
-            frame.image.close()
-            return hardwareRendered
-        }
-        return mgcEisYuvRenderer.render(frame)?.let { rendered ->
-            MgcEisHardwareBufferRenderer.Frame(rendered.timestampNs, rendered.textureId)
+    ): MgcEisRenderer.Frame? {
+        return frame.image.use { image ->
+            val size = cameraPreviewTextureSize(image.width, image.height)
+            val textureId = previewYuvRenderer.render(image.image, size.width, size.height)
+            if (textureId == 0) return null
+            mgcEisRenderer.render(
+                textureId = textureId,
+                width = size.width,
+                height = size.height,
+                timestampNs = frame.timestampNs,
+                rowHomographies = frame.transform?.rowHomographies,
+            )?.also {
+                currentCameraTextureWidth = size.width
+                currentCameraTextureHeight = size.height
+            }
         }
     }
 
@@ -2547,18 +3129,24 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             return matrix
         }
 
-        val isSwapped = (sensorOrientation + calibrationOffset) % 180 != 0
+        // The display FBO also feeds Live Photo and preview snapshots, so the optical rotation
+        // belongs here and must be applied only once.
+        val opticalOffset = if (currentFrameOpticallyInverted) 180 else 0
+        val presentationOffset = (calibrationOffset + opticalOffset) % 360
+        val isSwapped = (sensorOrientation + presentationOffset) % 180 != 0
         val cropWidth = (cropRect[2] - cropRect[0]).coerceAtLeast(0.05f)
         val cropHeight = (cropRect[3] - cropRect[1]).coerceAtLeast(0.05f)
+        val sourceWidth = if (currentTextureIsRaw) currentCameraTextureWidth else previewWidth
+        val sourceHeight = if (currentTextureIsRaw) currentCameraTextureHeight else previewHeight
         val previewAspect = if (isSwapped) {
-            (previewHeight.toFloat() * cropHeight) / (previewWidth.toFloat() * cropWidth)
+            (sourceHeight.toFloat() * cropHeight) / (sourceWidth.toFloat() * cropWidth)
         } else {
-            (previewWidth.toFloat() * cropWidth) / (previewHeight.toFloat() * cropHeight)
+            (sourceWidth.toFloat() * cropWidth) / (sourceHeight.toFloat() * cropHeight)
         }
         val viewAspect = targetWidth.toFloat() / targetHeight.toFloat()
 
-        if (calibrationOffset != 0) {
-            Matrix.rotateM(matrix, 0, (-calibrationOffset).toFloat(), 0f, 0f, 1f)
+        if (presentationOffset != 0) {
+            Matrix.rotateM(matrix, 0, (-presentationOffset).toFloat(), 0f, 0f, 1f)
         }
 
         if (previewAspect != viewAspect) {
@@ -2644,7 +3232,27 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 width = captureWidth,
                 height = captureHeight,
                 source = source,
-                onCaptured = onCaptured
+                onCaptured = { bitmap, _ -> onCaptured(bitmap) },
+            )
+        )
+    }
+
+    internal fun captureOriginalPreviewFrame(onCaptured: (Bitmap, RawThumbnailSnapshot?) -> Unit) {
+        captureMaxLongEdge = DEFAULT_PREVIEW_CAPTURE_MAX_LONG_EDGE
+        updateCaptureSize()
+        pendingPreviewCaptureRequests.addLast(
+            PreviewCaptureRequest(captureWidth, captureHeight, PreviewCaptureSource.Original, onCaptured, captureRawSnapshot = true)
+        )
+    }
+
+    fun captureRenderedPreviewFrame(onCaptured: (Bitmap) -> Unit) {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return
+        pendingPreviewCaptureRequests.addLast(
+            PreviewCaptureRequest(
+                width = viewportWidth,
+                height = viewportHeight,
+                source = PreviewCaptureSource.FinalDisplay,
+                onCaptured = { bitmap, _ -> onCaptured(bitmap) },
             )
         )
     }
@@ -2717,7 +3325,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                     targetMvpMatrix = buildMvpMatrix(targetWidth, targetHeight),
                     suppressBaselineLayer = suppressColorLayers,
                     suppressCreativeLayer = suppressColorLayers,
-                    suppressCameraEngine = suppressColorLayers,
                 )
             }
 
@@ -2755,7 +3362,10 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             matrix.preScale(1f, -1f)
             val finalBitmap = Bitmap.createBitmap(bitmap, 0, 0, targetWidth, targetHeight, matrix, false)
             bitmap.recycle()
-            request.onCaptured(finalBitmap)
+            val rawSnapshot = if (request.captureRawSnapshot && currentTextureIsRaw) {
+                captureRawThumbnail(targetWidth, targetHeight)
+            } else null
+            request.onCaptured(finalBitmap, rawSnapshot)
 
             // 3. 恢复环境
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
@@ -2772,6 +3382,43 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             request = request,
             suppressColorLayers = true
         )
+    }
+
+    private fun captureRawThumbnail(width: Int, height: Int): RawThumbnailSnapshot? {
+        val input = currentRawPreview ?: return null
+        val scale = 320f / maxOf(width, height)
+        val resultWidth = (width * scale).toInt().coerceAtLeast(1)
+        val resultHeight = (height * scale).toInt().coerceAtLeast(1)
+        var texture = 0
+        var framebuffer = 0
+        return try {
+            texture = MgcGlesSurfaces.texture(
+                GLES30.GL_RGBA16F, resultWidth, resultHeight, "RAW preset thumbnail", GLES30.GL_LINEAR,
+            )
+            framebuffer = MgcGlesSurfaces.framebuffer("RAW preset thumbnail", texture)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer)
+            GLES30.glViewport(0, 0, resultWidth, resultHeight)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            val mvp = buildMvpMatrix(resultWidth, resultHeight)
+            for (index in 1..13 step 4) mvp[index] = -mvp[index]
+            drawCopyTexture(input.source.textureId, mvp, input.matrix, cropRect)
+            val pixels = ByteBuffer.allocateDirect(resultWidth * resultHeight * 4 * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
+            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
+            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
+            GLES30.glReadPixels(0, 0, resultWidth, resultHeight, GLES30.GL_RGBA, GLES30.GL_FLOAT, pixels)
+            check(GLES30.glGetError() == GLES30.GL_NO_ERROR) { "RAW preset thumbnail readback failed" }
+            RawThumbnailSnapshot(resultWidth, resultHeight, pixels.asReadOnlyBuffer(), input.source.metadata)
+        } catch (error: RuntimeException) {
+            PLog.e(TAG, "Unable to capture RAW preset thumbnail", error)
+            null
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            MgcGlesSurfaces.deleteFramebuffers(framebuffer)
+            MgcGlesSurfaces.deleteTextures(texture)
+        }
     }
 
     private var lastRunMeteringTime = 0L
@@ -2832,7 +3479,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                     targetMvpMatrix = buildMvpMatrix(METERING_SIZE, METERING_SIZE),
                     suppressBaselineLayer = true,
                     suppressCreativeLayer = true,
-                    suppressCameraEngine = true,
                 )
             }
 
@@ -3122,10 +3768,22 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
      */
     fun getSurfaceTexture(): SurfaceTexture? = surfaceTexture
 
-    /**
-     * 释放资源
-     */
-    fun release() {
+    /** Called only after GLSurfaceView has joined its GL thread and destroyed its EGL context. */
+    fun releaseAfterGlThreadExit() {
+        releaseNonGlResources()
+        resetGlResourceState()
+        adaptivePreview.reset()
+        rawPreviewEngine.releaseAfterGlThreadExit()
+        PLog.d(TAG, "Released preview consumers after GL thread exit")
+    }
+
+    private fun releaseNonGlResources() {
+        renderingPaused = true
+        setPreviewYuvChannel(null)
+        setPreviewRawChannel(null)
+        sharedRgbConsumer?.close()
+        sharedRgbConsumer = null
+        sharedRgbChannel = null
         stabilizationSession?.stop()
         stabilizationSession = null
         stabilizationCoordinator = null
@@ -3136,6 +3794,32 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         } catch (e: Exception) {
             PLog.e(TAG, "Error shutting down metering executor", e)
         }
+        // 释放 SurfaceTexture
+        surfaceTexture?.release()
+        surfaceTexture = null
+        frameAvailable.set(false)
+
+        // 重置状态
+        surfaceReady = false
+        pendingLutConfig = null
+        pendingBaselineLutConfig = null
+        currentLutConfig = null
+        currentBaselineLutConfig = null
+        onEyeFocusInputAvailable = null
+        isEyeFocusBusy = false
+        resetEyeFocusTiming()
+        onRequestRender = null
+        onSurfaceTextureAvailable = null
+    }
+
+    fun release() {
+        releaseNonGlResources()
+        adaptivePreview.release()
+        rawPreviewDemosaic.release()
+        rawPreviewEngine.release()
+        rawPreviewStabilization.release()
+        previewTiming?.closeGl()
+        focusMagnifier.release()
         // 删除纹理
         if (cameraTextureId != 0) {
             GlUtils.deleteTexture(cameraTextureId)
@@ -3164,6 +3848,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         clarityDownsampleProgram = 0
         clarityCompositeProgram = 0
         releaseClarityPreviewFramebuffers()
+        previewLiteEffects.release()
+        toneBase.release()
         filmGrainGl.release()
         highlightDiffusionGl.release()
         releaseFilmGrainSourceFramebuffer()
@@ -3245,31 +3931,22 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             GLES30.glDeleteTextures(1, intArrayOf(stackTextureId), 0)
             stackTextureId = 0
         }
+        retireLivePhotoSlots(forceEnqueueAll = true)
+        drainRetiredLivePhotoSlots(forceDeleteInUse = true)
+        lastLivePhotoFrameTimestampNs = 0L
+        lastLivePhotoRecorderRef = null
         basicToneTextures.release()
-        mgcEisHardwareBufferRenderer.release()
-        mgcEisYuvRenderer.release()
+        mgcEisRenderer.release()
+        previewYuvRenderer.release()
+        sharedRgbPreviewRenderer.release()
         // 删除程序
         colorProgramCache.release()
-        enginePreview.release()
         GlUtils.deleteProgram(passthroughProgramId)
         passthroughProgramId = 0
         GlUtils.deleteProgram(copyProgramId)
         copyProgramId = 0
 
-        // 释放 SurfaceTexture
-        surfaceTexture?.release()
-        surfaceTexture = null
-        frameAvailable.set(false)
 
-        // 重置状态
-        surfaceReady = false
-        pendingLutConfig = null
-        pendingBaselineLutConfig = null
-        currentLutConfig = null
-        currentBaselineLutConfig = null
-        onEyeFocusInputAvailable = null
-        isEyeFocusBusy = false
-        resetEyeFocusTiming()
     }
 
     /**
@@ -3498,7 +4175,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         if (focusPeakingProgramId != 0) {
             uPeakInputTexLoc = GLES30.glGetUniformLocation(focusPeakingProgramId, "uInputTexture")
             uPeakTexelSizeLoc = GLES30.glGetUniformLocation(focusPeakingProgramId, "uTexelSize")
-            uPeakThresholdLoc = GLES30.glGetUniformLocation(focusPeakingProgramId, "uThreshold")
             uPeakColorLoc = GLES30.glGetUniformLocation(focusPeakingProgramId, "uPeakColor")
             aPeakPositionLoc = GLES30.glGetAttribLocation(focusPeakingProgramId, "aPosition")
             aPeakTexCoordLoc = GLES30.glGetAttribLocation(focusPeakingProgramId, "aTexCoord")
@@ -3523,7 +4199,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         GLES30.glUniform1i(uPeakInputTexLoc, 0)
 
         GLES30.glUniform2f(uPeakTexelSizeLoc, 1.0f / width, 1.0f / height)
-        GLES30.glUniform1f(uPeakThresholdLoc, 0.8f)
         GLES30.glUniform3f(uPeakColorLoc, 1.0f, 0.1f, 0.1f)
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vertexBufferId)

@@ -27,53 +27,8 @@ internal data class GlesMgcRawBaseFrameSelection(
     val candidateIndices: IntArray,
     val prunedLatestIndex: Int?,
     val measurements: Map<Int, GlesMgcRawSharpnessMeasurement>,
-    val fastMomentsRawStats: com.hinnka.mycamera.raw.RawSceneAERawStats? = null,
-    /** Set instead of [fastMomentsRawStats] on a shared context; the caller must collect it. */
-    val fastMomentsSubmission: GlesFastMomentsSubmission? = null,
+    val prunedOldestIndex: Int? = null,
 )
-
-/**
- * Fast Moments statistics queued on the caller's EGL context. [collect] or [release] must run on
- * that context; both are idempotent and release the reference upload and statistics buffers.
- */
-internal class GlesFastMomentsSubmission internal constructor(
-    private val stats: GlesRawAEStats,
-    private var rawTexture: Int,
-    private val context: EGLContext,
-    private val frameNumber: Long,
-    private val sourceWidth: Int,
-    private val sourceHeight: Int,
-    private val uploadMs: Long,
-) {
-    fun collect(): com.hinnka.mycamera.raw.RawSceneAERawStats? = try {
-        val result = stats.collect()
-        PLog.i(
-            TAG,
-            "Fast Moments GPU reference statistics deferred size=${result.stats.width}x" +
-                "${result.stats.height} source=${sourceWidth}x$sourceHeight frame=$frameNumber " +
-                "uploadMs=$uploadMs submitMs=${result.submitMs} gpuWaitMs=${result.gpuWaitMs} " +
-                "mapMs=${result.mapMs}",
-        )
-        result.stats
-    } catch (error: RuntimeException) {
-        PLog.e(TAG, "Fast Moments deferred GPU statistics failed frame=$frameNumber", error)
-        null
-    } finally {
-        release()
-    }
-
-    fun release() {
-        stats.release()
-        if (rawTexture != 0 && EGL14.eglGetCurrentContext() == context) {
-            GLES30.glDeleteTextures(1, intArrayOf(rawTexture), 0)
-        }
-        rawTexture = 0
-    }
-
-    private companion object {
-        const val TAG = "GlesMgcRawBaseFrameSelector"
-    }
-}
 
 /**
  * GPU implementation of MGC 9.6.080 V24's RAW-content base-frame objective.
@@ -81,9 +36,9 @@ internal class GlesFastMomentsSubmission internal constructor(
  * `MeasureSharpnessRaw` at libgcastartup.so+0x33bb2dc produces squared-gradient,
  * noise-correction and saturation terms. Its no-motion path at +0x33bbfe4 selects the upper
  * confidence score `sqr_gradient_sum - 0.95 * noise_correction_term`. MGC's ZSL selector at
- * +0x33b7418 prunes the oldest of eight candidates; Photon's forward burst has the opposite time
- * direction, so it prunes the latest candidate and retains earlier-frame priority. No gyro term is
- * supplied. Every per-pixel operation and reduction runs in GLES; Kotlin reads one vec4 per frame.
+ * +0x33b7418 prunes the oldest of eight candidates. Photon uses newest-first priority for cached
+ * frames and earliest-first priority for forward bursts. No gyro term is supplied. Every per-pixel
+ * operation and reduction runs in GLES; Kotlin reads one vec4 per measured frame.
  */
 internal class GlesMgcRawBaseFrameSelector(
     private val width: Int,
@@ -112,6 +67,10 @@ internal class GlesMgcRawBaseFrameSelector(
     fun select(frames: List<RawStackFrame>): GlesMgcRawBaseFrameSelection? {
         val normalIndices = frames.indices.filter { frames[it].role == RawBurstFrameRole.NORMAL }
         if (normalIndices.isEmpty()) return null
+        // Reference candidates can be limited to the pre-shutter cache. The fusion stage still
+        // receives every normal frame, including those captured after the shutter.
+        val cachedIndices = normalIndices.filter { frames[it].fromRawZsl }
+        val referenceIndices = cachedIndices.ifEmpty { normalIndices }
         if (width < 8 || height < 8 || cfaPattern !in 0..3 || whiteLevel <= 0) {
             PLog.e(
                 TAG,
@@ -124,30 +83,24 @@ internal class GlesMgcRawBaseFrameSelector(
         return try {
             if (useCurrentGlContext) attachCurrentEgl() else initEgl()
             ensureGles31()
-            val selection = if (normalIndices.size == 1) {
+            val selection = if (referenceIndices.size == 1) {
                 GlesMgcRawBaseFrameSelection(
-                    referenceIndex = normalIndices.single(),
-                    candidateIndices = normalIndices.toIntArray(),
+                    referenceIndex = referenceIndices.single(),
+                    candidateIndices = referenceIndices.toIntArray(),
                     prunedLatestIndex = null,
                     measurements = emptyMap(),
                 )
             } else {
-                val measurements = measureFrames(frames, normalIndices)
+                val measurements = measureFrames(frames, referenceIndices)
                 selectFromMeasurements(
-                    normalIndices = normalIndices.toIntArray(),
+                    normalIndices = referenceIndices.toIntArray(),
                     timestampsNs = LongArray(frames.size) { frames[it].sensorTimestampNs },
                     measurements = measurements,
+                    preferNewest = cachedIndices.isNotEmpty(),
                 ) ?: return null
             }
-            if (normalIndices.size > 1) logSelection(frames, normalIndices, selection)
-            val reference = frames[selection.referenceIndex]
-            if (useCurrentGlContext) {
-                // The caller keeps this context current through the merge, so the statistics are
-                // collected after it instead of stalling the merge on their GPU wait and readback.
-                selection.copy(fastMomentsSubmission = submitFastMomentsRawStats(reference))
-            } else {
-                selection.copy(fastMomentsRawStats = buildFastMomentsRawStats(reference))
-            }
+            if (referenceIndices.size > 1) logSelection(frames, referenceIndices, selection)
+            selection
         } catch (error: RuntimeException) {
             PLog.e(TAG, "MGC GLES RAW base-frame selection failed", error)
             null
@@ -224,6 +177,7 @@ internal class GlesMgcRawBaseFrameSelector(
                     minimumSensitivityIso = frame.minimumSensitivityIso,
                     maximumAnalogSensitivityIso = frame.maximumAnalogSensitivityIso,
                     perFrameCamera2Profile = frame.channelNoiseProfile,
+                    cfaPattern = cfaPattern,
                 )
                 check(noiseModel.source != RawNoiseModelSource.UNAVAILABLE) {
                     "Noise model is unavailable for base candidate ${frame.frameNumber}"
@@ -334,79 +288,6 @@ internal class GlesMgcRawBaseFrameSelector(
         }
     }
 
-    private fun buildFastMomentsRawStats(frame: RawStackFrame):
-        com.hinnka.mycamera.raw.RawSceneAERawStats? {
-        val totalStartNs = System.nanoTime()
-        val rawTexture = createRawTexture()
-        val uploadStartNs = System.nanoTime()
-        uploadRaw(frame, rawTexture, "Fast Moments reference ${frame.frameNumber}")
-        val uploadMs = elapsedMs(uploadStartNs)
-        return try {
-            val result = GlesRawAEStats(
-                width = width,
-                height = height,
-                cfaPattern = cfaPattern,
-                blackLevel = canonicalBlackLevelForFrame(frame),
-                whiteLevel = whiteLevel,
-                maxShaderStorageBlockBytes = maxShaderStorageBlockBytes,
-            ).build(rawTexture)
-            val totalMs = elapsedMs(totalStartNs)
-            PLog.i(
-                TAG,
-                "Fast Moments GPU reference statistics size=${result.stats.width}x" +
-                    "${result.stats.height} source=${width}x$height frame=${frame.frameNumber} " +
-                    "baseRgb=${result.stats.baseFrameMetering?.let {
-                        "${com.hinnka.mycamera.raw.RawSceneExposureMath.INPUT_WIDTH}x" +
-                            com.hinnka.mycamera.raw.RawSceneExposureMath.INPUT_HEIGHT
-                    } ?: "unavailable"} uploadMs=$uploadMs submitMs=${result.submitMs} " +
-                    "gpuWaitMs=${result.gpuWaitMs} mapMs=${result.mapMs} totalMs=$totalMs " +
-                    "budgetMs=$FAST_MOMENTS_BUDGET_MS",
-            )
-            if (totalMs > FAST_MOMENTS_BUDGET_MS) {
-                PLog.w(
-                    TAG,
-                    "Fast Moments GPU statistics exceeded budget: totalMs=$totalMs " +
-                        "budgetMs=$FAST_MOMENTS_BUDGET_MS frame=${frame.frameNumber}",
-                )
-            }
-            result.stats
-        } finally {
-            releaseTextures(intArrayOf(rawTexture))
-        }
-    }
-
-    private fun submitFastMomentsRawStats(frame: RawStackFrame): GlesFastMomentsSubmission {
-        // The submission owns this upload until the deferred dispatch has been collected.
-        val rawTexture = createRawTexture().also(textures::remove)
-        val stats = GlesRawAEStats(
-            width = width,
-            height = height,
-            cfaPattern = cfaPattern,
-            blackLevel = canonicalBlackLevelForFrame(frame),
-            whiteLevel = whiteLevel,
-            maxShaderStorageBlockBytes = maxShaderStorageBlockBytes,
-        )
-        return try {
-            val uploadStartNs = System.nanoTime()
-            uploadRaw(frame, rawTexture, "Fast Moments reference ${frame.frameNumber}")
-            val uploadMs = elapsedMs(uploadStartNs)
-            stats.submit(rawTexture)
-            GlesFastMomentsSubmission(
-                stats = stats,
-                rawTexture = rawTexture,
-                context = EGL14.eglGetCurrentContext(),
-                frameNumber = frame.frameNumber,
-                sourceWidth = width,
-                sourceHeight = height,
-                uploadMs = uploadMs,
-            )
-        } catch (error: RuntimeException) {
-            stats.release()
-            GLES30.glDeleteTextures(1, intArrayOf(rawTexture), 0)
-            throw error
-        }
-    }
-
     private fun releaseTextures(textureIds: IntArray) {
         if (textureIds.isEmpty()) return
         GLES30.glDeleteTextures(textureIds.size, textureIds, 0)
@@ -414,9 +295,6 @@ internal class GlesMgcRawBaseFrameSelector(
         textures.removeAll(released)
         checkGlError("release MGC RAW selector textures")
     }
-
-    private fun elapsedMs(startNs: Long): Long =
-        (System.nanoTime() - startNs) / 1_000_000L
 
     private fun reduceFrameMetrics(
         program: Int,
@@ -718,6 +596,7 @@ internal class GlesMgcRawBaseFrameSelector(
                 } +
                 " prunedLatest=" +
                 (selection.prunedLatestIndex?.let { frames[it].frameNumber } ?: "none") +
+                (selection.prunedOldestIndex?.let { " prunedOldest=${frames[it].frameNumber}" } ?: "") +
                 " reference=${frames[selection.referenceIndex].frameNumber}",
         )
     }
@@ -919,29 +798,25 @@ internal class GlesMgcRawBaseFrameSelector(
         private const val EGL_OPENGL_ES3_BIT_KHR = 0x00000040
         private const val RAW_BYTES_PER_PIXEL = 2
         private const val RAW_TEXTURE_RING_SIZE = 2
-        private const val FAST_MOMENTS_BUDGET_MS = 200L
-        private const val PRUNE_LATEST_AT_CANDIDATE_COUNT = 8
+        private const val PRUNE_AT_CANDIDATE_COUNT = 8
         private const val NO_MOTION_NOISE_CORRECTION_SCALE = 0.95
 
         internal fun selectFromMeasurements(
             normalIndices: IntArray,
             timestampsNs: LongArray,
             measurements: Map<Int, GlesMgcRawSharpnessMeasurement>,
+            preferNewest: Boolean = false,
         ): GlesMgcRawBaseFrameSelection? {
             if (normalIndices.isEmpty()) return null
+            val missingTimestamp = if (preferNewest) Long.MIN_VALUE else Long.MAX_VALUE
             val chronologicalIndices = normalIndices.sortedWith(
-                compareBy<Int> { timestampsNs.getOrElse(it) { Long.MAX_VALUE } }
+                compareBy<Int> { timestampsNs.getOrElse(it) { missingTimestamp } }
                     .thenBy { it },
             )
-            val prunedLatestIndex = if (
-                chronologicalIndices.size >= PRUNE_LATEST_AT_CANDIDATE_COUNT
-            ) {
-                chronologicalIndices.last()
-            } else {
-                null
-            }
-            val candidateIndices = chronologicalIndices
-                .filter { it != prunedLatestIndex }
+            val priorityOrder = if (preferNewest) chronologicalIndices.asReversed() else chronologicalIndices
+            val prunedIndex = priorityOrder.last().takeIf { priorityOrder.size >= PRUNE_AT_CANDIDATE_COUNT }
+            val candidateIndices = priorityOrder
+                .filter { it != prunedIndex }
                 .toIntArray()
             var referenceIndex = -1
             var bestScore = Double.NEGATIVE_INFINITY
@@ -956,8 +831,9 @@ internal class GlesMgcRawBaseFrameSelector(
             return GlesMgcRawBaseFrameSelection(
                 referenceIndex = referenceIndex,
                 candidateIndices = candidateIndices,
-                prunedLatestIndex = prunedLatestIndex,
+                prunedLatestIndex = prunedIndex.takeUnless { preferNewest },
                 measurements = measurements,
+                prunedOldestIndex = prunedIndex.takeIf { preferNewest },
             )
         }
 

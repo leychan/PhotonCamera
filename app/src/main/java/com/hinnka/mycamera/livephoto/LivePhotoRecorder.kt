@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -54,6 +55,8 @@ class LivePhotoRecorder(
     private val bufferCapacity = bufferDurationMs + postCaptureDurationMs + 2000L
     private val circularVideoRecorder = CircularSampleRecorder(bufferCapacity)
     private val circularAudioRecorder = CircularSampleRecorder(bufferCapacity)
+    // Keep keyframe selection and retention atomic against eviction on the encoder thread.
+    private val videoSamplesLock = Any()
 
     @Volatile
     private var videoEncoder: MediaCodec? = null
@@ -118,8 +121,8 @@ class LivePhotoRecorder(
     /**
      * 开始录制 (当实况照片模式开启时调用)
      */
-    fun startRecording() {
-        if (isRunning) return
+    fun startRecording() = synchronized(videoSamplesLock) {
+        if (isRunning) return@synchronized
         circularVideoRecorder.startRecording()
         circularAudioRecorder.startRecording()
         latestEncodedVideoTimestampUs.value = Long.MIN_VALUE
@@ -133,7 +136,7 @@ class LivePhotoRecorder(
     /**
      * 停止录制 (当实况照片模式关闭或相机关闭时调用)
      */
-    fun stopRecording() {
+    fun stopRecording() = synchronized(videoSamplesLock) {
         isRunning = false
         pendingCaptureStart.getAndSet(null)?.let {
             isCapturing = false
@@ -162,14 +165,28 @@ class LivePhotoRecorder(
         lutConfig: LutConfig?,
         params: ColorRecipeParams?,
         sharedContext: EGLContext,
-        sharedDisplay: EGLDisplay
+        sharedDisplay: EGLDisplay,
+        fenceSync: EGLSync? = null,
+        onFrameConsumed: (() -> Unit)? = null,
     ) {
-        if (!isRunning) return
-        if (!preCaptureBufferingEnabled && !acceptingTorchFrames) return
         val timestampUs = timestampNs / 1000
-        if (timestampUs < (captureMinimumTimestampUs ?: Long.MIN_VALUE)) return
-        // 界面重绘可能复用同一相机帧，不重复编码相同 PTS，也不为未变化的帧伪造时间戳。
-        if (timestampUs <= lastFrameTimestampUs) return
+        val frameReleased = AtomicBoolean(false)
+        fun releasePendingFrame() {
+            if (!frameReleased.compareAndSet(false, true)) return
+            if (fenceSync != null && fenceSync != EGL15.EGL_NO_SYNC && sharedDisplay != EGL14.EGL_NO_DISPLAY) {
+                EGL15.eglDestroySync(sharedDisplay, fenceSync)
+            }
+            onFrameConsumed?.invoke()
+        }
+
+        if (!isRunning ||
+            (!preCaptureBufferingEnabled && !acceptingTorchFrames) ||
+            timestampUs < (captureMinimumTimestampUs ?: Long.MIN_VALUE) ||
+            (lastFrameTimestampUs > 0L && timestampUs <= lastFrameTimestampUs)
+        ) {
+            releasePendingFrame()
+            return
+        }
 
         val frameGapUs = timestampUs - lastFrameTimestampUs
         if (lastFrameTimestampUs != 0L && frameGapUs > 3_000_000L / frameRateHz) {
@@ -179,58 +196,68 @@ class LivePhotoRecorder(
 
         val matrix = transformMatrix.clone()
         val queuedAtNs = SystemClock.elapsedRealtimeNanos()
-        scope.launch(renderDispatcher) {
-            hardwareMutex.withLock {
-                if (!isRunning) return@withLock
-                if (!preCaptureBufferingEnabled && !acceptingTorchFrames) return@withLock
-                if (timestampNs / 1000 < (captureMinimumTimestampUs ?: Long.MIN_VALUE)) return@withLock
+        val job = scope.launch(renderDispatcher) {
+            try {
+                hardwareMutex.withLock {
+                    if (!isRunning) return@withLock
+                    if (!preCaptureBufferingEnabled && !acceptingTorchFrames) return@withLock
+                    if (timestampUs < (captureMinimumTimestampUs ?: Long.MIN_VALUE)) return@withLock
 
-                // 如果上下文发生了变化（比如 App 重入）或者分辨率发生了变化（旋转），必须释放旧编码器并重新创建
-                if (videoEncoder != null && (
-                            (lastSharedContext != EGL14.EGL_NO_CONTEXT && lastSharedContext != sharedContext) ||
-                                    (lastWidth != width || lastHeight != height)
-                            )
-                ) {
-                    PLog.w(TAG, "Shared EGL Context or dimensions changed, forcing encoder re-init.")
-                    releaseHardwareLocked()
-                }
+                    // 如果上下文发生了变化（比如 App 重入）或者分辨率发生了变化（旋转），必须释放旧编码器并重新创建
+                    if (videoEncoder != null && (
+                                (lastSharedContext != EGL14.EGL_NO_CONTEXT && lastSharedContext != sharedContext) ||
+                                        (lastWidth != width || lastHeight != height)
+                                )
+                    ) {
+                        PLog.w(TAG, "Shared EGL Context or dimensions changed, forcing encoder re-init.")
+                        releaseHardwareLocked()
+                    }
 
-                if (!isRunning) return@withLock
+                    if (!isRunning) return@withLock
 
-                // 延迟初始化编码器
-                if (videoEncoder == null && sharedContext != EGL14.EGL_NO_CONTEXT) {
-                    initEncoder(width, height, lutConfig, params, sharedContext, sharedDisplay)
-                    lastSharedContext = sharedContext
-                    lastWidth = width
-                    lastHeight = height
-                    pendingRelease = false
-                }
+                    // 延迟初始化编码器
+                    if (videoEncoder == null && sharedContext != EGL14.EGL_NO_CONTEXT) {
+                        initEncoder(width, height, lutConfig, params, sharedContext, sharedDisplay)
+                        lastSharedContext = sharedContext
+                        lastWidth = width
+                        lastHeight = height
+                        pendingRelease = false
+                    }
 
-                if (!isRunning) return@withLock
+                    if (!isRunning) return@withLock
 
-                try {
-                    pendingCaptureStart.get()?.let { pending ->
-                        if (!pending.syncFrameRequested && timestampNs / 1000 >= pending.minimumTimestampUs) {
-                            videoEncoder?.setParameters(Bundle().apply {
-                                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                            })
-                            pending.syncFrameRequested = true
+                    try {
+                        pendingCaptureStart.get()?.let { pending ->
+                            if (!pending.syncFrameRequested && timestampUs >= pending.minimumTimestampUs) {
+                                videoEncoder?.setParameters(Bundle().apply {
+                                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                })
+                                pending.syncFrameRequested = true
+                            }
                         }
+                        val renderStartedNs = SystemClock.elapsedRealtimeNanos()
+                        lutRenderer?.renderFrame(textureId, matrix, timestampUs, fenceSync = fenceSync)
+                        val renderFinishedNs = SystemClock.elapsedRealtimeNanos()
+                        val queueDelayMs = (renderStartedNs - queuedAtNs) / 1_000_000
+                        val renderDurationMs = (renderFinishedNs - renderStartedNs) / 1_000_000
+                        if (queueDelayMs > 100 || renderDurationMs > 100) {
+                            PLog.w(
+                                TAG,
+                                "Live Photo render delay: queue=${queueDelayMs}ms, " +
+                                    "render=${renderDurationMs}ms, timestampUs=$timestampUs, capturing=$isCapturing"
+                            )
+                        }
+                    } catch (e: Exception) {
+                        PLog.e(TAG, "Failed to render Live Photo frame: timestampUs=$timestampUs", e)
+                        pendingCaptureStart.get()?.ready?.completeExceptionally(e)
                     }
-                    val renderStartedNs = SystemClock.elapsedRealtimeNanos()
-                    lutRenderer?.renderFrame(textureId, matrix, timestampUs)
-                    val renderFinishedNs = SystemClock.elapsedRealtimeNanos()
-                    val queueDelayMs = (renderStartedNs - queuedAtNs) / 1_000_000
-                    val renderDurationMs = (renderFinishedNs - renderStartedNs) / 1_000_000
-                    if (queueDelayMs > 100 || renderDurationMs > 100) {
-                        PLog.w(TAG, "Live Photo render delay: queue=${queueDelayMs}ms, " +
-                            "render=${renderDurationMs}ms, timestampUs=$timestampUs, capturing=$isCapturing")
-                    }
-                } catch (e: Exception) {
-                    PLog.e(TAG, "Failed to render Live Photo frame: timestampUs=${timestampNs / 1000}", e)
-                    pendingCaptureStart.get()?.ready?.completeExceptionally(e)
                 }
+            } finally {
+                releasePendingFrame()
             }
+        }
+        if (job.isCancelled) {
+            releasePendingFrame()
         }
     }
 
@@ -454,22 +481,45 @@ class LivePhotoRecorder(
     /**
      * 触发快照 (拍照时调用)
      */
-    fun snapshot(): Long? {
-        if (!isRunning) return null
+    fun snapshot(): Long? = synchronized(videoSamplesLock) {
+        if (!isRunning) return@synchronized null
 
         // 使用最近一帧的时间戳作为基准，避免时钟源不一致问题
-        snapshotTimestampUs = lastFrameTimestampUs
-        if (snapshotTimestampUs == 0L) {
-            snapshotTimestampUs = android.os.SystemClock.elapsedRealtimeNanos() / 1000
-        }
+        val centerUs = lastFrameTimestampUs.takeIf { it != 0L }
+            ?: android.os.SystemClock.elapsedRealtimeNanos() / 1000
+        val retainedStartUs = findSnapshotStart(centerUs, latestStartUs = Long.MAX_VALUE)
+        beginSnapshot(centerUs, retainedStartUs)
+        retainedStartUs
+    }
 
-        isCapturing = true
-        // 仅保留现有缓存的起点；后录结束后，再在导出调度器上选择关键帧并创建样本列表。
-        val retainedStartUs = circularVideoRecorder.getOldestTimestamp()
+    /** Retains pre-roll for a cached still only when an earlier decodable start is available. */
+    internal fun snapshotAt(imageTimestampUs: Long): Long? = synchronized(videoSamplesLock) {
+        if (!isRunning || imageTimestampUs <= 0L) return@synchronized null
+        val retainedStartUs = findSnapshotStart(imageTimestampUs, latestStartUs = imageTimestampUs)
+            ?: return@synchronized null
+        beginSnapshot(imageTimestampUs, retainedStartUs)
+        retainedStartUs
+    }
+
+    private fun findSnapshotStart(centerUs: Long, latestStartUs: Long): Long? {
+        val samples = circularVideoRecorder.snapshot()
+        val desiredStartUs = minOf(centerUs - bufferDurationMs * 1000, latestStartUs)
+        val keyframe = samples.lastOrNull {
+            it.info.presentationTimeUs <= desiredStartUs &&
+                (it.info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+        } ?: samples.firstOrNull {
+            it.info.presentationTimeUs <= latestStartUs &&
+                (it.info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+        }
+        return keyframe?.info?.presentationTimeUs
+    }
+
+    private fun beginSnapshot(centerUs: Long, retainedStartUs: Long?) {
         retainedStartUs?.let(::retainCaptureFrom)
+        snapshotTimestampUs = centerUs
+        isCapturing = true
         captureMinimumTimestampUs = retainedStartUs
-        PLog.i(TAG, "Live Photo snapshot: shutter=$snapshotTimestampUs, retainedStart=$retainedStartUs")
-        return retainedStartUs
+        PLog.i(TAG, "Live Photo snapshot: shutter=$centerUs, retainedStart=$retainedStartUs")
     }
 
     /**
@@ -628,7 +678,9 @@ class LivePhotoRecorder(
                     } else if (outputBufferIndex >= 0) {
                         val outputBuffer = encoderRef.getOutputBuffer(outputBufferIndex)
                         if (outputBuffer != null && bufferInfo.size > 0) {
-                            circularVideoRecorder.addSample(outputBuffer, bufferInfo)
+                            synchronized(videoSamplesLock) {
+                                circularVideoRecorder.addSample(outputBuffer, bufferInfo)
+                            }
                             latestEncodedVideoTimestampUs.value = bufferInfo.presentationTimeUs
                             pendingCaptureStart.get()?.let { pending ->
                                 if (bufferInfo.presentationTimeUs >= pending.minimumTimestampUs &&
@@ -722,7 +774,9 @@ class LivePhotoRecorder(
     }
 
     fun release() {
-        isRunning = false
+        synchronized(videoSamplesLock) {
+            isRunning = false
+        }
         // 不要在这里立刻置空 videoFormat，因为异步的 recordVideo 还需要它进行 mux
         scope.launch(renderDispatcher) {
             hardwareMutex.withLock {

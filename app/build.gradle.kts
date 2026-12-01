@@ -7,21 +7,6 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val localProperties = Properties().apply {
-    val localPropertiesFile = rootProject.file("local.properties")
-    if (localPropertiesFile.exists()) {
-        localPropertiesFile.inputStream().use { load(it) }
-    }
-}
-
-fun String.toBuildConfigString(): String =
-    "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
-
-// 最高两层固定分块，保留构建属性用于性能对照，不在拍摄时自动切换。
-val photonSynthesisTileHeight = providers.gradleProperty("photonSynthesisTileHeight")
-    .map(String::toInt).getOrElse(8)
-require(photonSynthesisTileHeight == 8 || photonSynthesisTileHeight == 16)
-
 android {
     namespace = "com.hinnka.mycamera"
     compileSdk = 36
@@ -31,9 +16,8 @@ android {
         applicationId = "com.hinnka.mycamera"
         minSdk = 30
         targetSdk = 36
-        versionCode = 168
-        versionName = "1.28.6"
-        buildConfigField("int", "PHOTON_SYNTHESIS_TILE_HEIGHT", photonSynthesisTileHeight.toString())
+        versionCode = 172
+        versionName = "1.29.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
@@ -48,17 +32,6 @@ android {
                 targets += "my-native-lib"
             }
         }
-
-        buildConfigField(
-            "String",
-            "BUILT_IN_API_URL",
-            "https://camera-api.hinnka.me/v1".toBuildConfigString()
-        )
-        buildConfigField(
-            "String",
-            "BUILT_IN_API_KEY",
-            localProperties.getProperty("BUILT_IN_API_KEY_GOOGLE", "").toBuildConfigString()
-        )
     }
 
     signingConfigs {

@@ -17,6 +17,8 @@ internal object BackupPreferenceSanitizer {
         CUSTOM_PRESETS_KEY,
         "active_preset_id",
         "deleted_built_in_ids",
+        PRESET_ORDER_KEY,
+        BUILT_IN_PRESET_EDIT_REVISIONS_KEY,
     )
 
     data class RestoreResult(
@@ -50,6 +52,7 @@ internal object BackupPreferenceSanitizer {
         "raw_white_level_modes",
         "raw_custom_white_levels",
         "raw_cfa_correction_modes",
+        "raw_preview_stream",
         "raw_lens_shading_correction_enabled",
         "vendor_capture_settings",
         "custom_vendor_key_settings",

@@ -23,23 +23,14 @@ import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawToneMappingParameters
 import com.hinnka.mycamera.raw.RawOutputUpscaleMode
 import com.hinnka.mycamera.raw.RawCaptureExposureCompensationMetadata
+import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.utils.DeviceUtil
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.log2
 
-private fun JSONObject.optCompatibleRawAutoExposure(): Boolean? {
-    if (!isNull("rawAutoExposureMode")) {
-        when (optString("rawAutoExposureMode")) {
-            "OFF" -> return false
-            "PHOTON_HDR" -> return false
-            "LEGACY_AUTO_EXPOSURE" -> return true
-            "VIEWFINDER_MATCH", "DYNAMIC_SCENE_ESTIMATION" -> return true
-        }
-    }
-    return if (isNull("rawAutoExposure")) null else optBoolean("rawAutoExposure")
-}
+private fun JSONObject.optCompatibleRawAutoExposure(): Boolean = false
 
 /**
  * 照片元数据
@@ -54,6 +45,8 @@ data class MediaMetadata(
     val tonemapMode: String? = null,
     // 色彩配方配置
     val colorRecipeParams: ColorRecipeParams? = null,
+    /** LUT 配方基底与照片独立调节，用于再次编辑。colorRecipeParams 保留渲染快照。 */
+    val photoColorRecipeEdits: String? = null,
     val baselineTarget: BaselineColorCorrectionTarget? = null,
     val baselineLutId: String? = null,
     val baselineColorRecipeParams: ColorRecipeParams? = null,
@@ -154,10 +147,10 @@ data class MediaMetadata(
     val spectralFilmStock: String? = null,
     val spectralFilmPrint: String? = null,
     val fotufilmDocument: String? = null,
-    val spectralFilmCDensityGain: Float = 1f,
-    val spectralFilmMDensityGain: Float = 1f,
-    val spectralFilmYDensityGain: Float = 1f,
+    val spectralFilmParameters: String? = null,
 ) {
+    fun decodeSpectralFilmTuning(): SpectralFilmTuning = SpectralFilmTuning.decodeParameters(spectralFilmParameters)
+
     /**
      * 将元数据转换为 CaptureInfo，用于写入 EXIF
      *
@@ -313,6 +306,11 @@ data class MediaMetadata(
                     lutId = if (obj.isNull("lutId")) null else obj.optString("lutId"),
                     tonemapMode = if (obj.isNull("tonemapMode")) null else obj.optString("tonemapMode"),
                     colorRecipeParams = colorRecipeParams,
+                    photoColorRecipeEdits = if (obj.isNull("photoColorRecipeEdits")) {
+                        null
+                    } else {
+                        obj.optString("photoColorRecipeEdits")
+                    },
                     baselineTarget = if (obj.isNull("baselineTarget")) null else runCatching {
                         BaselineColorCorrectionTarget.valueOf(obj.optString("baselineTarget"))
                     }.getOrNull(),
@@ -408,10 +406,15 @@ data class MediaMetadata(
                         canonUseR5ColorMatrix = obj.optBoolean("rawCanonUseR5ColorMatrix", false),
                         leicaUseM9ColorMatrix = obj.optBoolean("rawLeicaUseM9ColorMatrix", false),
                         useOppoMasterToneMap = obj.optBoolean("rawOppoMasterToneMap", false),
+                        useQualcommAdrc = obj.optString("rawAutoExposureMode")
+                            .equals("QUALCOMM_ADRC", ignoreCase = true) ||
+                            obj.optBoolean("rawQualcommAdrc", false),
                         usePhotonHdr =
-                            obj.optBoolean("rawPhotonHdr", false) ||
-                                obj.optBoolean("rawPhotonPgtmToneMap", false) ||
-                                obj.optBoolean("rawGooglePixelToneMap", false)
+                            !obj.optString("rawAutoExposureMode")
+                                .equals("QUALCOMM_ADRC", ignoreCase = true) &&
+                                (obj.optBoolean("rawPhotonHdr", false) ||
+                                    obj.optBoolean("rawPhotonPgtmToneMap", false) ||
+                                    obj.optBoolean("rawGooglePixelToneMap", false))
                     ).normalized(),
                     rawBlackLevelMode = if (obj.isNull("rawBlackLevelMode")) null else obj.optString("rawBlackLevelMode"),
                     rawCustomBlackLevel = if (obj.isNull("rawCustomBlackLevel")) null else obj.optDouble("rawCustomBlackLevel").toFloat(),
@@ -511,9 +514,7 @@ data class MediaMetadata(
                     spectralFilmStock = if (obj.isNull("spectralFilmStock")) null else obj.optString("spectralFilmStock"),
                     spectralFilmPrint = if (obj.isNull("spectralFilmPrint")) null else obj.optString("spectralFilmPrint"),
                     fotufilmDocument = if (obj.isNull("fotufilmDocument")) null else obj.optString("fotufilmDocument"),
-                    spectralFilmCDensityGain = if (obj.isNull("spectralFilmCDensityGain")) 1f else obj.optDouble("spectralFilmCDensityGain").toFloat(),
-                    spectralFilmMDensityGain = if (obj.isNull("spectralFilmMDensityGain")) 1f else obj.optDouble("spectralFilmMDensityGain").toFloat(),
-                    spectralFilmYDensityGain = if (obj.isNull("spectralFilmYDensityGain")) 1f else obj.optDouble("spectralFilmYDensityGain").toFloat(),
+                    spectralFilmParameters = if (obj.isNull("spectralFilmParameters")) null else obj.optString("spectralFilmParameters"),
                 )
             } catch (e: Exception) {
                 PLog.e(TAG, "Failed to parse JSON", e)

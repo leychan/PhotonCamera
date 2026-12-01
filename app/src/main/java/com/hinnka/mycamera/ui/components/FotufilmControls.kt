@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,7 +55,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
  * The Fotufilm edit: upstream's Android control catalogue resolved for the document's film and
@@ -70,9 +70,9 @@ fun FotufilmControls(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var catalogue by remember { mutableStateOf<FotufilmCatalogue?>(null) }
+    var catalogue by remember(document.stockId) { mutableStateOf<FotufilmCatalogue?>(null) }
     // Slider positions while a drag is in flight; the document changes when the drag ends.
-    val dragging = remember { mutableStateMapOf<String, Float>() }
+    val dragging = remember(document.stockId) { mutableStateMapOf<String, Float>() }
 
     LaunchedEffect(document) {
         catalogue = withContext(Dispatchers.Default) {
@@ -95,38 +95,55 @@ fun FotufilmControls(
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        val visible = current.controls.filter { control ->
-            control.available && control.kind !is FotufilmCatalogue.Kind.Other &&
-                (control.section in SHOWN_SECTIONS || control.field in SHOWN_LIGHT_FIELDS) &&
-                (control.foldsUnder == null || current.control(control.foldsUnder)?.moved == true)
-        }
-        visible.groupBy { sectionOf(it) }.forEach { (section, controls) ->
-            Text(
-                text = FotufilmStrings.section(section),
-                color = Color.White.copy(alpha = 0.5f),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+    val visible = current.controls.filter { control ->
+        control.available && control.kind !is FotufilmCatalogue.Kind.Other &&
+            (control.section in SHOWN_SECTIONS || control.field == CAMERA_PREFLASH_FIELD) &&
+            (control.foldsUnder == null || current.control(control.foldsUnder)?.moved == true)
+    }
+    val (primary, adjustments) = visible.partition { control ->
+        control.field == FotufilmDocument.STOCK_FIELD || control.field == OUTPUT_MEDIUM_FIELD
+    }
+    val bySection = adjustments.groupBy { it.section }
+    val filmControls = FILM_SECTION_ORDER.flatMap { bySection[it].orEmpty() }
+
+    val showControl: @Composable (FotufilmCatalogue.Control) -> Unit = { control ->
+        key(control.field) {
+            FotufilmControl(
+                control = control,
+                draggingValue = dragging[control.field],
+                onDrag = { value ->
+                    onAdjustmentStart()
+                    dragging[control.field] = value
+                },
+                onDragEnd = {
+                    val value = dragging.remove(control.field) ?: return@FotufilmControl
+                    commit(document.withNumber(control, value.toDouble()))
+                },
+                onValue = { value ->
+                    onAdjustmentStart()
+                    commit(document.withValue(control, value))
+                },
+                onStock = ::changeStock,
             )
-            controls.forEach { control ->
-                FotufilmControl(
-                    control = control,
-                    draggingValue = dragging[control.field],
-                    onDrag = { value ->
-                        onAdjustmentStart()
-                        dragging[control.field] = value
-                    },
-                    onDragEnd = {
-                        val value = dragging.remove(control.field) ?: return@FotufilmControl
-                        commit(document.withNumber(control, value.toDouble()))
-                    },
-                    onValue = { value ->
-                        onAdjustmentStart()
-                        commit(document.withValue(control, value))
-                    },
-                    onStock = ::changeStock,
-                )
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        primary.forEach { showControl(it) }
+        Spacer(modifier = Modifier.height(8.dp))
+        key(document.stockId) {
+            if (filmControls.isNotEmpty()) {
+                FilmAdjustmentSection(title = stringResource(R.string.spektrafilm_section_film)) {
+                    filmControls.forEach { showControl(it) }
+                }
+            }
+            ADJUSTMENT_SECTION_ORDER.forEach { section ->
+                val controls = bySection[section] ?: return@forEach
+                key(section) {
+                    FilmAdjustmentSection(title = FotufilmStrings.section(section)) {
+                        controls.forEach { showControl(it) }
+                    }
+                }
             }
         }
     }
@@ -149,6 +166,22 @@ private fun FotufilmControl(
         is FotufilmCatalogue.Kind.Slider -> {
             val scale = kind.scale
             val stored = (control.value as? FotufilmDocument.Value.Number)?.value ?: scale.neutral
+            // Push/pull selects complete development curves, not an interpolated value.
+            // Other sliders (e.g. age) use stops only as suggested detents.
+            if (control.field == PUSH_FIELD) {
+                val stops = scale.stops.distinct()
+                FotufilmChips(
+                    title = title,
+                    description = description,
+                    options = stops.map { it to FotufilmStrings.formatValue(context, scale, it.toFloat()) },
+                    selected = stops.firstOrNull { matchesDevelopmentStop(it, stored) },
+                    onSelected = { value ->
+                        onValue(if (value == scale.neutral) null else FotufilmDocument.Value.Number(value))
+                    },
+                    modifier = indent,
+                )
+                return
+            }
             SliderSettingItem(
                 title = title,
                 description = description,
@@ -361,8 +394,9 @@ private fun FotufilmMenu(
 /** Sets a slider's value; the resting value is the field's absence, as upstream stores it. */
 private fun FotufilmDocument.withNumber(control: FotufilmCatalogue.Control, value: Double): FotufilmDocument {
     val kind = control.kind as FotufilmCatalogue.Kind.Slider
-    return if (value == kind.scale.neutral) without(control.field)
-    else with(control.field, FotufilmDocument.Value.Number(value))
+    val bounded = value.coerceIn(kind.scale.min, kind.scale.max)
+    return if (bounded == kind.scale.neutral) without(control.field)
+    else with(control.field, FotufilmDocument.Value.Number(bounded))
 }
 
 private fun FotufilmDocument.withValue(control: FotufilmCatalogue.Control, value: FotufilmDocument.Value?): FotufilmDocument =
@@ -371,9 +405,9 @@ private fun FotufilmDocument.withValue(control: FotufilmCatalogue.Control, value
 /**
  * The document on another film: the edit carries over, less every value the new film cannot take
  * — a control it does not admit or its medium does not offer, a menu choice it does not list (a
- * shutter time without a stated reciprocity), a number outside its admitted range (a push it has
- * no development for). Dropping one can change the medium and with it what is offered, so the
- * check repeats until the document is stable; upstream then accepts it or says why not.
+ * shutter time without a stated reciprocity), a number outside its admitted range or a push
+ * without a matching development condition. Dropping one can change the medium and with it what
+ * is offered, so the check repeats until the document is stable; upstream then accepts it or says why not.
  */
 private fun documentForStock(
     context: android.content.Context,
@@ -402,7 +436,8 @@ private fun FotufilmCatalogue.accepts(field: String, value: FotufilmDocument.Val
             value is FotufilmDocument.Value.Choice && kind.choices.any { it.id == value.id }
         is FotufilmCatalogue.Kind.Slider ->
             value is FotufilmDocument.Value.Number &&
-                value.value in kind.scale.admittedMin..kind.scale.admittedMax
+                value.value in kind.scale.admittedMin..kind.scale.admittedMax &&
+                (field != PUSH_FIELD || kind.scale.stops.any { matchesDevelopmentStop(it, value.value) })
         is FotufilmCatalogue.Kind.Chips ->
             value is FotufilmDocument.Value.Number &&
                 value.value in kind.scale.admittedMin..kind.scale.admittedMax
@@ -411,13 +446,18 @@ private fun FotufilmCatalogue.accepts(field: String, value: FotufilmDocument.Val
     }
 }
 
-private fun sectionOf(control: FotufilmCatalogue.Control): String =
-    if (control.field in SHOWN_LIGHT_FIELDS) LIGHT_SECTION else control.section
+/** Matches FilmStock::supportsDevelopment and developmentCondition in PushPull.cpp. */
+private fun matchesDevelopmentStop(stop: Double, value: Double): Boolean =
+    if (stop == 0.0) value.toFloat() == 0f else abs(stop.toFloat() - value.toFloat()) <= 1e-4f
 
 private const val TAG = "FotufilmControls"
+private const val PUSH_FIELD = "push"
 private const val STOCK_MENU = "stocks"
-private const val LIGHT_SECTION = "lightExposure"
-private val SHOWN_SECTIONS = setOf(
-    "filmStock", "filmGrain", "filmHalation", "filmEmulsion", "filmLab", "printPaper", "printLamp",
+private const val OUTPUT_MEDIUM_FIELD = "paper"
+private const val CAMERA_PREFLASH_FIELD = "cameraPreflash"
+private const val LIGHT_EXPOSURE_SECTION = "lightExposure"
+private val FILM_SECTION_ORDER = listOf(LIGHT_EXPOSURE_SECTION, "filmLab", "filmStock")
+private val ADJUSTMENT_SECTION_ORDER = listOf(
+    "filmEmulsion", "printPaper", "printLamp", "filmHalation", "filmGrain",
 )
-private val SHOWN_LIGHT_FIELDS = setOf("cameraPreflash")
+private val SHOWN_SECTIONS = (FILM_SECTION_ORDER + ADJUSTMENT_SECTION_ORDER).toSet() - LIGHT_EXPOSURE_SECTION

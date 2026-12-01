@@ -1,11 +1,15 @@
 package com.hinnka.mycamera.ui.camera
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
@@ -18,7 +22,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -29,18 +36,25 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.ui.theme.OnAccentColor
 import com.hinnka.mycamera.R
+import com.hinnka.mycamera.camera.CameraWhiteBalanceCalibration
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /** Parameters supported by the manual control ruler. */
 enum class CameraParameter {
     EXPOSURE_COMPENSATION,
     SHUTTER_SPEED,
+    APERTURE,
     ISO,
     FOCUS,
     WHITE_BALANCE
@@ -58,8 +72,10 @@ fun ParameterRuler(
     isAdjustable: Boolean,
     isAutoMode: Boolean,
     showAutoButton: Boolean,
+    showScale: Boolean = true,
     isAutoModeToggleEnabled: Boolean = true,
     valueStep: Float = 1f / 3f,
+    discreteValues: List<Float>? = null,
     resetValue: Float? = null,
     showHyperfocalButton: Boolean = false,
     hyperfocalEnabled: Boolean = false,
@@ -69,25 +85,29 @@ fun ParameterRuler(
     onAutoModeToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val scaleValues = remember(parameter, minValue, maxValue, valueStep) {
-        getScaleValues(parameter, minValue, maxValue, valueStep)
+    val isWhiteBalance = parameter == CameraParameter.WHITE_BALANCE
+    val scaleValues = remember(parameter, minValue, maxValue, valueStep, discreteValues) {
+        discreteValues?.takeIf { it.isNotEmpty() } ?: getScaleValues(parameter, minValue, maxValue, valueStep)
     }
     val accentColor = AccentColor
     var selectedValue by remember(parameter, scaleValues) { mutableFloatStateOf(currentValue) }
     var scrollIndex by remember(parameter, scaleValues) {
         mutableFloatStateOf(closestScaleIndex(scaleValues, currentValue).toFloat())
     }
-    var isDragging by remember(parameter, scaleValues) { mutableStateOf(false) }
+    var isInteracting by remember(parameter, scaleValues) { mutableStateOf(false) }
+    var flingJob by remember(parameter, scaleValues) { mutableStateOf<Job?>(null) }
     val currentValueState by rememberUpdatedState(currentValue)
+    val canReset = resetValue != null
     val resetValueState by rememberUpdatedState(resetValue)
-    val adjustableState by rememberUpdatedState(isAdjustable && scaleValues.size > 1)
+    val canAdjust = showScale && isAdjustable && scaleValues.size > 1
     val autoModeState by rememberUpdatedState(isAutoMode)
     val onValueChangeState by rememberUpdatedState(onValueChange)
     val haptic = LocalHapticFeedback.current
+    val flingDecay = rememberSplineBasedDecay<Float>()
 
-    LaunchedEffect(currentValue, isDragging, scaleValues) {
-        // Capture results continue to arrive during a gesture; they must not pull the ruler back.
-        if (!isDragging) {
+    LaunchedEffect(currentValue, isInteracting, parameter, scaleValues) {
+        // The ruler owns the position through both the drag and the fling.
+        if (!isInteracting) {
             selectedValue = currentValue
             scrollIndex = closestScaleIndex(scaleValues, currentValue).toFloat()
         }
@@ -104,7 +124,40 @@ fun ParameterRuler(
         }
     }
 
-    val displayedValue = if (isDragging) selectedValue else currentValue
+    fun moveRuler(index: Float) {
+        val previousIndex = scrollIndex.roundToInt()
+        scrollIndex = index.coerceIn(0f, scaleValues.lastIndex.toFloat())
+        val nextIndex = scrollIndex.roundToInt()
+        // Keep the metered white balance until scrolling actually selects a Kelvin step.
+        if (isWhiteBalance && previousIndex == nextIndex) return
+        val value = scaleValues[nextIndex]
+        if (value != selectedValue) selectValue(value)
+    }
+
+    fun settleRuler() {
+        flingJob = null
+        scrollIndex = scrollIndex.roundToInt().toFloat()
+        isInteracting = false
+    }
+
+    fun stopMotion() {
+        flingJob?.cancel()
+        settleRuler()
+    }
+
+    suspend fun animateFling(velocity: Float, spacing: Float) {
+        val position = Animatable(scrollIndex * spacing)
+        position.updateBounds(0f, scaleValues.lastIndex * spacing)
+        position.animateDecay(velocity, flingDecay) { moveRuler(value / spacing) }
+        val target = scrollIndex.roundToInt() * spacing
+        if (position.value != target) {
+            position.animateTo(target) { moveRuler(value / spacing) }
+        }
+        settleRuler()
+    }
+
+    val displayedValue = if (isInteracting) selectedValue else currentValue
+    val displayedValueLabel = formatParameterValue(parameter, displayedValue)
     Row(
         modifier = modifier.fillMaxWidth().height(CameraParameterRulerHeight)
             .padding(horizontal = 12.dp),
@@ -115,10 +168,17 @@ fun ParameterRuler(
             RulerModeButton(
                 selected = isAutoMode,
                 enabled = isAutoModeToggleEnabled,
-                onClick = onAutoModeToggle
+                role = if (isWhiteBalance) Role.Button else Role.Switch,
+                onClick = {
+                    stopMotion()
+                    onAutoModeToggle()
+                }
             ) {
                 Text(
-                    text = stringResource(R.string.camera_parameter_auto),
+                    text = stringResource(
+                        if (isWhiteBalance) R.string.camera_white_balance_auto else R.string.camera_parameter_auto
+                    ),
+                    modifier = if (isWhiteBalance) Modifier.padding(horizontal = 8.dp) else Modifier,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -127,7 +187,10 @@ fun ParameterRuler(
         if (showHyperfocalButton && onHyperfocalToggle != null) {
             RulerModeButton(
                 selected = hyperfocalEnabled,
-                onClick = { onHyperfocalToggle(!hyperfocalEnabled) },
+                onClick = {
+                    stopMotion()
+                    onHyperfocalToggle(!hyperfocalEnabled)
+                },
                 modifier = Modifier.width(64.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -150,61 +213,90 @@ fun ParameterRuler(
         Box(
             modifier = Modifier.weight(1f).fillMaxHeight().clipToBounds()
                 .semantics {
-                    stateDescription = formatParameterValue(parameter, displayedValue)
-                    progressBarRangeInfo = ProgressBarRangeInfo(
-                        closestScaleIndex(scaleValues, displayedValue).toFloat(),
-                        0f..scaleValues.lastIndex.toFloat(),
-                        (scaleValues.size - 2).coerceAtLeast(0)
-                    )
-                    if (isAdjustable && scaleValues.size > 1) {
+                    stateDescription = displayedValueLabel
+                    if (showScale) {
+                        progressBarRangeInfo = ProgressBarRangeInfo(
+                            closestScaleIndex(scaleValues, displayedValue).toFloat(),
+                            0f..scaleValues.lastIndex.toFloat(),
+                            (scaleValues.size - 2).coerceAtLeast(0)
+                        )
+                    }
+                    if (canAdjust) {
                         setProgress { index ->
+                            stopMotion()
                             selectValue(scaleValues[index.roundToInt().coerceIn(scaleValues.indices)], force = true)
                             true
                         }
                     }
                 }
-                .pointerInput(parameter, scaleValues) {
+                .pointerInput(parameter, scaleValues, canReset, canAdjust) {
+                    if (!canAdjust) return@pointerInput
                     detectTapGestures(
-                        onDoubleTap = {
-                            if (adjustableState) {
+                        onDoubleTap = if (canReset) {
+                            {
                                 resetValueState?.let { selectValue(it, force = true) }
                             }
-                        },
-                        onTap = { position ->
-                            if (adjustableState) {
-                                val index = (scrollIndex + (position.x - size.width / 2f) /
-                                    ParameterRulerTickSpacing.toPx()).roundToInt().coerceIn(scaleValues.indices)
-                                selectValue(scaleValues[index], force = true)
-                            }
+                        } else null,
+                        onTap = onTap@{ position ->
+                            if (isInteracting) return@onTap
+                            val index = (scrollIndex + (position.x - size.width / 2f) /
+                                ParameterRulerTickSpacing.toPx()).roundToInt().coerceIn(scaleValues.indices)
+                            selectValue(scaleValues[index], force = true)
                         }
                     )
                 }
-                .pointerInput(parameter, scaleValues) {
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            isDragging = adjustableState
-                            if (isDragging) {
-                                scrollIndex = closestScaleIndex(scaleValues, currentValueState).toFloat()
-                                selectValue(scaleValues[scrollIndex.roundToInt()], force = true)
-                            }
-                        },
-                        onDragEnd = { isDragging = false },
-                        onDragCancel = { isDragging = false },
-                        onHorizontalDrag = { change, delta ->
-                            if (isDragging && adjustableState) {
-                                change.consume()
-                                scrollIndex = (scrollIndex - delta / ParameterRulerTickSpacing.toPx())
-                                    .coerceIn(0f, scaleValues.lastIndex.toFloat())
-                                val value = scaleValues[scrollIndex.roundToInt()]
-                                if (value != selectedValue) selectValue(value)
-                            }
+                .pointerInput(parameter, scaleValues, canAdjust, flingDecay) {
+                    if (!canAdjust) return@pointerInput
+                    val spacing = ParameterRulerTickSpacing.toPx()
+                    val velocityTracker = VelocityTracker()
+                    val maxSpeed = viewConfiguration.maximumFlingVelocity
+                    val maxVelocity = Velocity(maxSpeed, maxSpeed)
+                    try {
+                        coroutineScope {
+                            detectDragGestures(
+                                orientationLock = Orientation.Horizontal,
+                                shouldAwaitTouchSlop = { flingJob?.isActive != true },
+                                onDragStart = { down, _, _ ->
+                                    flingJob?.cancel()
+                                    flingJob = null
+                                    velocityTracker.addPointerInputChange(down)
+                                    if (!isInteracting) {
+                                        isInteracting = true
+                                        scrollIndex = closestScaleIndex(scaleValues, currentValueState).toFloat()
+                                        if (isWhiteBalance) {
+                                            selectedValue = currentValueState
+                                        } else {
+                                            selectValue(scaleValues[scrollIndex.roundToInt()], force = true)
+                                        }
+                                    }
+                                },
+                                onDragEnd = onDragEnd@{ up ->
+                                    if (!isInteracting) return@onDragEnd
+                                    velocityTracker.addPointerInputChange(up)
+                                    val velocity = -velocityTracker.calculateVelocity(maxVelocity).x
+                                    if (abs(velocity) <= viewConfiguration.minimumFlingVelocity) {
+                                        settleRuler()
+                                    } else {
+                                        flingJob = launch { animateFling(velocity, spacing) }
+                                    }
+                                },
+                                onDragCancel = { stopMotion() },
+                                onDrag = { change, delta ->
+                                    if (!change.changedToDownIgnoreConsumed()) {
+                                        velocityTracker.addPointerInputChange(change)
+                                    }
+                                    if (isInteracting) moveRuler(scrollIndex - delta.x / spacing)
+                                },
+                            )
                         }
-                    )
+                    } finally {
+                        stopMotion()
+                    }
                 },
             contentAlignment = Alignment.TopCenter
         ) {
             Text(
-                text = formatParameterValue(parameter, displayedValue),
+                text = displayedValueLabel,
                 modifier = Modifier.padding(top = 3.dp),
                 color = AccentColor,
                 fontSize = 14.sp,
@@ -213,7 +305,7 @@ fun ParameterRuler(
                 maxLines = 1,
                 softWrap = false
             )
-            Canvas(Modifier.fillMaxSize()) {
+            if (showScale) Canvas(Modifier.fillMaxSize()) {
                 val center = size.width / 2f
                 val spacing = ParameterRulerTickSpacing.toPx()
                 val baseline = size.height - 9.dp.toPx()
@@ -250,12 +342,19 @@ private fun RulerModeButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    role: Role = Role.Switch,
     content: @Composable () -> Unit
 ) {
     Box(
         modifier = modifier.defaultMinSize(minWidth = 44.dp, minHeight = 48.dp)
             .clip(CircleShape)
-            .toggleable(value = selected, enabled = enabled, role = Role.Switch, onValueChange = { onClick() })
+            .then(
+                if (role == Role.Button) {
+                    Modifier.selectable(selected = selected, enabled = enabled, role = role, onClick = onClick)
+                } else {
+                    Modifier.toggleable(value = selected, enabled = enabled, role = role, onValueChange = { onClick() })
+                }
+            )
             .padding(horizontal = 6.dp, vertical = 10.dp)
             .border(1.dp, if (selected) AccentColor else Color.White.copy(alpha = 0.3f), CircleShape)
             .background(if (selected) AccentColor else Color.Transparent, CircleShape),
@@ -282,6 +381,7 @@ private fun formatHyperfocalDistance(distanceMeters: Float): String = if (distan
 private fun closestScaleIndex(values: List<Float>, value: Float): Int =
     values.indices.minByOrNull { abs(values[it] - value) } ?: 0
 
+@Composable
 private fun formatParameterValue(parameter: CameraParameter, value: Float): String = when (parameter) {
     CameraParameter.EXPOSURE_COMPENSATION -> when {
         abs(value) < 0.05f -> "0"
@@ -289,14 +389,21 @@ private fun formatParameterValue(parameter: CameraParameter, value: Float): Stri
         else -> String.format("%.1f", value)
     }
     CameraParameter.SHUTTER_SPEED -> formatShutterSpeedValue(value.toLong())
+    CameraParameter.APERTURE -> if (value > 0f) formatPhysicalAperture(value) else stringResource(R.string.unknown)
     CameraParameter.ISO -> value.roundToInt().toString()
-    CameraParameter.WHITE_BALANCE -> "${value.roundToInt()}K"
+    CameraParameter.WHITE_BALANCE -> if (value > 0f) {
+        stringResource(R.string.camera_white_balance_kelvin, value.roundToInt())
+    } else {
+        stringResource(R.string.camera_white_balance_auto)
+    }
     CameraParameter.FOCUS -> formatFocusDistance(value)
 }
 
 private fun getScaleValues(parameter: CameraParameter, minValue: Float, maxValue: Float, valueStep: Float): List<Float> {
     if (maxValue <= minValue) return listOf(minValue)
     return when (parameter) {
+        CameraParameter.APERTURE -> listOf(minValue)
+
         CameraParameter.EXPOSURE_COMPENSATION -> {
             (0..((maxValue - minValue) / valueStep).roundToInt()).map { minValue + it * valueStep }
         }
@@ -394,10 +501,10 @@ private fun getScaleValues(parameter: CameraParameter, minValue: Float, maxValue
         }
 
         CameraParameter.WHITE_BALANCE -> {
-            // Color temperature presets
-            generateSequence(minValue) { it + 100f }
+            val step = CameraWhiteBalanceCalibration.TEMPERATURE_STEP
+            val firstStep = ceil(minValue / step) * step
+            generateSequence(firstStep) { it + step }
                 .takeWhile { it <= maxValue }
-                .filter { it in minValue..maxValue }
                 .toList()
         }
 
