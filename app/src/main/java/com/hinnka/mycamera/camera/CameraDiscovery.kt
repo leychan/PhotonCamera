@@ -28,6 +28,8 @@ class CameraDiscovery(private val context: Context) {
 
     companion object {
         private const val TAG = "CameraDiscovery"
+        private val MIN_EXPOSURE_COMPENSATION_RANGE = Range(-24, 24)
+        private const val DEFAULT_EXPOSURE_COMPENSATION_STEP = 1f / 3f
 
         // 探测的最大 Camera ID
         private const val MAX_PROBE_ID = 6
@@ -243,7 +245,12 @@ class CameraDiscovery(private val context: Context) {
                     }
                 }
 
-                PLog.d(TAG, "Camera2: $cameraId: facing=$lensFacing, intrinsicZoom=$intrinsicZoomRatio")
+                PLog.d(
+                    TAG,
+                    "Camera2: selected=$cameraId, open=${info.getOpenCameraId()}, facing=$lensFacing, " +
+                        "intrinsicZoom=$intrinsicZoomRatio, evRange=${info.exposureCompensationRange}, " +
+                        "evStep=${info.exposureCompensationStep}"
+                )
 
             } catch (e: Exception) {
                 PLog.w(TAG, "Failed to get camera $cameraId info", e)
@@ -678,7 +685,7 @@ class CameraDiscovery(private val context: Context) {
                     characteristics,
                     lensFacing
                 ),
-                focalLength35mmEquivalent = get35mmEquivalentFocalLength(characteristics),
+                focalLength35mmEquivalent = get35mmEquivalentFocalLength(physicalCameraId, characteristics),
                 focalLength = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                     ?.firstOrNull()
                     ?: 0f
@@ -778,7 +785,7 @@ class CameraDiscovery(private val context: Context) {
     private fun saveIszLensConfigs(configs: List<IszLensConfig>) {
         try {
             runBlocking {
-                userPreferencesRepository.saveIszLensConfigs(configs)
+                userPreferencesRepository.update { iszLensConfigs = configs }
             }
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to persist migrated ISZ lens crop coordinates", e)
@@ -871,7 +878,7 @@ class CameraDiscovery(private val context: Context) {
             runBlocking {
                 val preferences = userPreferencesRepository.userPreferences.firstOrNull()
                 LogicalCameraDiscoveryConfig(
-                    autoDiscoveryEnabled = preferences?.enableLogicalMultiCameraDiscovery ?: false,
+                    autoDiscoveryEnabled = userPreferencesRepository.latest().enableLogicalMultiCameraDiscovery,
                     forcedBindings = parseLogicalCameraBindingRequests(
                         preferences?.logicalCameraBindingWhitelist ?: emptyList()
                     )
@@ -957,6 +964,18 @@ class CameraDiscovery(private val context: Context) {
                 // Calculate before AF filtering so an unreliable-AF lens can still be retained
                 // when it is the widest usable ultra-wide candidate.
                 val intrinsicZoomRatio = calculateIntrinsicZoomRatio(cameraId, characteristics, lensFacing)
+                if (lensFacing == CameraCharacteristics.LENS_FACING_BACK &&
+                    UltraHighResolutionProfiles.isXiaomi17UltraCamera(cameraId)
+                ) {
+                    // The full-resolution profile needs a standalone camera, including the 1x ID.
+                    PLog.d(TAG, "Probed standalone Ultra HD camera $cameraId: intrinsicZoom=$intrinsicZoomRatio")
+                    foundIds.add(cameraId)
+                    foundMap[cameraId] = intrinsicZoomRatio
+                    if (isValidIntrinsicZoomRatio(intrinsicZoomRatio)) {
+                        normalBackCameraZoomRatios.add(intrinsicZoomRatio)
+                    }
+                    continue
+                }
 
                 when (
                     getAutomaticallyDiscoveredLensDisposition(
@@ -1140,7 +1159,7 @@ class CameraDiscovery(private val context: Context) {
         lensFacing: Int
     ): Float {
         try {
-            val current35mm = get35mmEquivalentFocalLength(characteristics)
+            val current35mm = get35mmEquivalentFocalLength(cameraId, characteristics)
             val default35mm = getDefault35mmEquivalent(lensFacing)
 
             if (current35mm <= 0 || default35mm <= 0) {
@@ -1166,7 +1185,7 @@ class CameraDiscovery(private val context: Context) {
 
                 if (facing != lensFacing) continue
 
-                return get35mmEquivalentFocalLength(characteristics)
+                return get35mmEquivalentFocalLength(cameraId, characteristics)
             }
         } catch (e: Exception) {
             PLog.w(TAG, "Failed to get default focal length", e)
@@ -1179,7 +1198,8 @@ class CameraDiscovery(private val context: Context) {
      * 计算 35mm 等效焦距
      * 35mm Equivalent = Physical Focal Length * (35mm Diagonal / Sensor Diagonal)
      */
-    private fun get35mmEquivalentFocalLength(characteristics: CameraCharacteristics): Float {
+    private fun get35mmEquivalentFocalLength(cameraId: String, characteristics: CameraCharacteristics): Float {
+        if (Xiaomi17UltraOpticalZoom.matches(cameraId)) return Xiaomi17UltraOpticalZoom.MIN_FOCAL_LENGTH_MM.toFloat()
         val focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
         val sensorSize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
 
@@ -1422,9 +1442,19 @@ class CameraDiscovery(private val context: Context) {
         if (!existing.isCustomLensId && candidate.isCustomLensId) return true
         if (existing.isCustomLensId != candidate.isCustomLensId) return false
 
+        val existingSupportsUltraHd = hasStandaloneXiaomiUltraHighResolutionProfile(existing)
+        val candidateSupportsUltraHd = hasStandaloneXiaomiUltraHighResolutionProfile(candidate)
+        if (existingSupportsUltraHd != candidateSupportsUltraHd) return candidateSupportsUltraHd
+
         val existingHasPhysicalBinding = existing.physicalCameras.isNotEmpty()
         val candidateHasPhysicalBinding = candidate.physicalCameras.isNotEmpty()
         return existingHasPhysicalBinding && !candidateHasPhysicalBinding
+    }
+
+    private fun hasStandaloneXiaomiUltraHighResolutionProfile(camera: CameraInfo): Boolean {
+        val cameraId = camera.cameraId
+        return cameraId == camera.getOpenCameraId() && camera.outputPhysicalCameraId == null &&
+            UltraHighResolutionProfiles.isXiaomi17UltraCamera(cameraId)
     }
 
     private fun isSameFocalLength(firstZoomRatio: Float, secondZoomRatio: Float): Boolean {
@@ -1484,27 +1514,34 @@ class CameraDiscovery(private val context: Context) {
         val focalLength = focalLengths?.firstOrNull() ?: 0f
 
         // 计算 35mm 等效焦距
-        val focalLength35mm = get35mmEquivalentFocalLength(characteristics)
+        val focalLength35mm = get35mmEquivalentFocalLength(cameraId, characteristics)
 
-        // ISO 范围
-        val isoRange = characteristics.readMetadataOrNull(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val exposureRanges = characteristics.readExposureRanges(
+            cameraId = cameraId,
+            // Exposure requests target the opened device, so a bound physical camera's vendor range may not apply.
+            allowVendorExtension = logicalBinding == null,
+        )
 
-        // 曝光时间范围
-        val exposureTimeRange = characteristics.readMetadataOrNull(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-
-        // 曝光补偿范围
-        val exposureCompensationRange = characteristics.readMetadataOrNull(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-            ?: Range(0, 0)
-
-        // 曝光补偿步长
-        val exposureCompensationStep =
-            characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+        // AE compensation is set on the opened device's request, including for bound physical outputs.
+        val aeCharacteristics = logicalBinding?.let { getCameraCharacteristics(it.logicalCameraId) }
+            ?: characteristics
+        val exposureCompensationStep = aeCharacteristics
+            .readMetadataOrNull(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+            ?.toFloat()
+            ?.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_EXPOSURE_COMPENSATION_STEP
+        val exposureCompensationRange = aeCharacteristics
+            .readMetadataOrNull(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            ?.extend(MIN_EXPOSURE_COMPENSATION_RANGE)
+            ?: MIN_EXPOSURE_COMPENSATION_RANGE
 
         // Camera2 zoom ratio range 可以表达逻辑多摄的 <1x 超广角范围
         val zoomRatioRange = characteristics.readMetadataOrNull(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        val maxZoom = zoomRatioRange?.upper
+        val maxDigitalZoom = zoomRatioRange?.upper
             ?: characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
             ?: 1f
+        val maxZoom = if (logicalBinding == null && Xiaomi17UltraOpticalZoom.matches(cameraId)) {
+            maxOf(maxDigitalZoom, Xiaomi17UltraOpticalZoom.MAX_ZOOM_RATIO)
+        } else maxDigitalZoom
         val minZoom = zoomRatioRange?.lower ?: 1f
 
         // 传感器方向
@@ -1524,8 +1561,8 @@ class CameraDiscovery(private val context: Context) {
             lensFacing = lensFacing,
             lensType = LensType.BACK_MAIN, // 临时，后续分类
             physicalCameraIds = logicalBinding?.physicalCameraIds ?: characteristics.physicalCameraIds.toList(),
-            isoRange = isoRange,
-            exposureTimeRange = exposureTimeRange,
+            isoRange = exposureRanges.iso,
+            exposureTimeRange = exposureRanges.shutter,
             exposureCompensationRange = exposureCompensationRange,
             exposureCompensationStep = exposureCompensationStep,
             maxZoom = maxZoom,

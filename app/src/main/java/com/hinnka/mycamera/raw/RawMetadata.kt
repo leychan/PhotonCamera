@@ -1,6 +1,7 @@
 package com.hinnka.mycamera.raw
 
 import android.R
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
@@ -9,7 +10,7 @@ import android.hardware.camera2.params.RggbChannelVector
 import android.util.Log
 import android.util.Rational
 import com.hinnka.mycamera.camera.readMetadataOrNull
-import com.hinnka.mycamera.camera.readMetadataOrThrow
+import com.hinnka.mycamera.processor.CalibratedRawNoiseProfile
 import com.hinnka.mycamera.processor.RawNoiseModel
 import com.hinnka.mycamera.processor.RawNoiseProfileSelection
 import com.hinnka.mycamera.utils.PLog
@@ -91,12 +92,7 @@ data class RawMetadata(
      */
     val colorCorrectionMatrix: FloatArray,
 
-    /**
-     * Camera2 static lens calibration or calibration embedded in an imported RAW.
-     * LibRaw's built-in camera matrices are never used for this field. Kept separate from
-     * [colorCorrectionMatrix], which is resolved for the current frame/WB.
-     * CM retains XYZ -> camera direction; FM retains WB reference camera -> XYZ D50.
-     */
+    /** DNG source calibration from the camera, the capture's ISP CCM, or the imported RAW. */
     val cameraCalibration: RawCameraCalibration? = null,
 
     /** Per-frame Camera2 COLOR_CORRECTION_GAINS in canonical [R, Gr, Gb, B] order. */
@@ -150,24 +146,6 @@ data class RawMetadata(
     val lensShadingMapGrid: FloatArray? = null,
 
     /**
-     * 已乘入像素的 LSC 增益（合成时施加），降噪入口除去、出口乘回。
-     * 与待施加的 [lensShadingMap] 相互独立，见 docs/photon-multiscale-denoise.md §3.2。
-     */
-    val appliedLensShading: RawAppliedLensShading? = null,
-
-    /**
-     * 合成方差比与已降噪的残余比，见 docs/photon-multiscale-denoise.md §2.2、§2.4。
-     * null 表示未合成、未降噪的单帧。
-     */
-    val denoiseHistory: RawDenoiseHistory? = null,
-
-    /**
-     * 本次渲染测得的平均绿色信号（归一化、未白平衡，MGC EstimateSnr 的均值），用于降噪的整图 SNR，
-     * 见 docs/photon-multiscale-denoise.md §5.1。仅进程内；没有 CPU 像素时为 null。
-     */
-    val denoiseSignal: Float? = null,
-
-    /**
      * 数字增益 (Post RAW Boost)
      */
     val postRawSensitivityBoost: Float = 1.0f,
@@ -185,9 +163,13 @@ data class RawMetadata(
     val iso: Int = 100,
     /** CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE lower bound. */
     val minimumSensitivityIso: Int = 0,
+    /** CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE upper bound. */
+    val maximumSensitivityIso: Int = 0,
     /** CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY for GCam noise-model digital gain. */
     val maxAnalogSensitivity: Int = 0,
     val shutterSpeed: Long = 0L,
+    /** CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE upper bound in nanoseconds. */
+    val maxExposureTimeNs: Long = 0L,
     val aperture: Float = FALLBACK_APERTURE_F_NUMBER,
     /** CameraCharacteristics sensor geometry used only for adaptive noise-model estimation. */
     val sensorPhysicalWidthMm: Float = 0f,
@@ -195,6 +177,19 @@ data class RawMetadata(
     val sensorPixelArrayWidth: Int = 0,
     val sensorPixelArrayHeight: Int = 0,
     val frameCount: Int = 1,
+    /**
+     * MGC's normalized 128-bin power-correlation spectrum after the selected MGC merge branch.
+     * Null means either a single uncorrelated source or an unsupported propagated model.
+     */
+    val mgcDenoiseCorrelation: FloatArray? = null,
+    /** Process-local normalized camera-RGB read variance emitted by the selected MGC merge branch. */
+    val mgcDenoiseReadNoise: FloatArray? = null,
+    /** Process-local normalized camera-RGB shot coefficient emitted by the selected MGC merge branch. */
+    val mgcDenoiseShotNoise: FloatArray? = null,
+    /** Exact process-local Q8 Spatial variance multiplier; never serialized into DNG. */
+    val mgcSpatialStrengthMap: MgcSpatialStrengthMap? = null,
+    /** Merged output-frame SNR used by MGC FinishRaw to select luma/chroma tuning. */
+    val mgcDenoiseTuningSnr: Float? = null,
     /** Reference-frame SNR for original MGC sharpen curve selection; not the merged SNR. */
     val mgcSharpenTuningSnr: Float? = null,
     /** MGC-derived attenuation applied to the final sharpen kernel. */
@@ -203,6 +198,10 @@ data class RawMetadata(
     val profileGainTableMap: DngProfileGainTableMap? = null,
     /** Whether the exact CaptureResult paired with this RAW reported at least one face. */
     val sceneHasFace: Boolean = false,
+    /** Normalized [0, 1] face bounds relative to activeArray for scene-linear ADRC metering. */
+    val faceRects: List<android.graphics.RectF> = emptyList(),
+    /** DNG ColorimetricReference is not scene-referred. */
+    val dngOutputReferred: Boolean = false,
 ) {
     fun withNoiseProfileSelection(selection: RawNoiseProfileSelection): RawMetadata {
         val profile = when (selection) {
@@ -239,6 +238,36 @@ data class RawMetadata(
                 noiseProfileLayout = RawNoiseProfileLayout.NONE,
             )
         }
+    }
+
+    /**
+     * Keeps a usable source noise model; otherwise evaluates [profile] at this capture's ISO
+     * (its lowest compatible ISO when the source reports none).
+     */
+    fun withFallbackNoiseProfile(profile: CalibratedRawNoiseProfile): RawMetadata {
+        if (hasUsableSourceNoiseProfile()) return this
+        val sensitivity = iso.takeIf { it > 0 } ?: profile.minimumCompatibleSensitivity
+        // The fallback must evaluate from ISO alone; a profile that needs camera gain limits
+        // cannot serve as the fallback.
+        val model = checkNotNull(
+            profile.evaluate(
+                sensitivity = sensitivity,
+                minimumSensitivityIso = minimumSensitivityIso,
+                maximumAnalogSensitivityIso = maxAnalogSensitivity,
+            ),
+        ) {
+            "RAW fallback noise profile ${profile.id} did not evaluate: iso=$sensitivity " +
+                "minIso=$minimumSensitivityIso maxAnalogIso=$maxAnalogSensitivity"
+        }
+        PLog.i(
+            TAG,
+            "RAW source has no usable noise model ($noiseProfileLayout); " +
+                "using fallback profile ${profile.id} at iso=$sensitivity",
+        )
+        return copy(
+            channelNoiseProfile = model.canonicalChannelPairs(cfaPattern),
+            noiseProfileLayout = RawNoiseProfileLayout.CANONICAL_BAYER,
+        )
     }
 
     private fun hasUsableSourceNoiseProfile(): Boolean = when (noiseProfileLayout) {
@@ -287,7 +316,9 @@ data class RawMetadata(
             captureResult: CaptureResult,
             userExposureBias: Float? = null,
             captureExposureCompensationEv: Float = 0f,
-            colorSpace: ColorSpace = ColorSpace.SRGB
+            colorSpace: ColorSpace = ColorSpace.SRGB,
+            sourceFormat: Int? = null,
+            useDynamicWhiteLevel: Boolean = false,
         ): RawMetadata {
             // 1. 获取 CFA 排列模式
             val cfaId = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
@@ -334,8 +365,21 @@ data class RawMetadata(
             }
 
             // 2. 获取白电平
-            val whiteLevel = characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)?.toFloat()
-                ?: 1023f // 默认 10-bit
+            val staticWhiteLevel = characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+            val packedMaximum = when (sourceFormat) {
+                ImageFormat.RAW10 -> 1023
+                ImageFormat.RAW12 -> 4095
+                else -> null
+            }
+            val whiteLevel = if (packedMaximum != null || useDynamicWhiteLevel) {
+                val declaredWhiteLevel = captureResult.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)?.takeIf { it > 0 }
+                    ?: staticWhiteLevel?.takeIf { it > 0 }
+                    ?: packedMaximum
+                    ?: 1023
+                (packedMaximum?.let { minOf(declaredWhiteLevel, it) } ?: declaredWhiteLevel).toFloat()
+            } else {
+                staticWhiteLevel?.toFloat() ?: 1023f
+            }
 
             // 3. 获取黑电平
             // 注意：动态黑电平和静态黑电平模式都是按 2x2 Bayer 位置存储的
@@ -402,7 +446,7 @@ data class RawMetadata(
             }
 
             // 4. 获取白平衡增益
-            val wbGains = captureResult.readMetadataOrThrow(CaptureResult.COLOR_CORRECTION_GAINS)
+            val wbGains = RawColorCalibrationPolicy.readCaptureWhiteBalanceGains(characteristics, captureResult)
             val whiteBalanceGains = if (wbGains != null) {
                 // Android 顺序为 [R, G_even, G_odd, B]
                 // 无论 CFA 模式如何，G_even 始终定义为与 R 同行的绿像素 (Gr)，G_odd 始终定义为与 B 同行的绿像素 (Gb)
@@ -418,12 +462,10 @@ data class RawMetadata(
                 floatArrayOf(1f, 1f, 1f, 1f)
             }
 
-            // 5. 获取色彩校正矩阵
-            // 优先使用 ForwardMatrix/ColorMatrix 计算 CCM
-            val colorCorrectionMatrix = computeCCMFromCharacteristics(characteristics, wbGains, colorSpace)
-            // Keep the same selected source calibration for rendering, source identity
-            // and DNG writing. A per-frame CCM is never used as fixed calibration.
-            val cameraCalibration = RawColorCalibrationPolicy.fromCharacteristics(characteristics).toRawCalibration()
+            // 5. 同一次拍摄的色彩和白点计算使用同一套校准矩阵。
+            val cameraCalibration = RawColorCalibrationPolicy.fromCapture(characteristics, captureResult)
+                .toRawCalibration()
+            val colorCorrectionMatrix = computeCCM(cameraCalibration, whiteBalanceGains, colorSpace)
             val camera2ColorCorrectionGains = wbGains
                 ?.let { gains ->
                     floatArrayOf(gains.red, gains.greenEven, gains.greenOdd, gains.blue)
@@ -435,15 +477,15 @@ data class RawMetadata(
                 }
                 ?.copyOf(4)
             val camera2ColorCorrectionTransform = captureResult
-                .get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+                .readMetadataOrNull(CaptureResult.COLOR_CORRECTION_TRANSFORM)
                 ?.let(::extractCCM)
                 ?.takeIf { matrix ->
                     matrix.size == 9 && matrix.all(Float::isFinite)
                 }
             val camera2ColorCorrectionMode = captureResult
                 .get(CaptureResult.COLOR_CORRECTION_MODE)
-            val cameraWhite = computeCameraWhiteFromCharacteristics(characteristics, wbGains)
-            val whitePointXy = computeWhiteXyFromCharacteristics(characteristics, wbGains)
+            val cameraWhite = computeCameraWhite(cameraCalibration, whiteBalanceGains)
+            val whitePointXy = if (wbGains != null) computeWhiteXy(cameraCalibration, whiteBalanceGains) else null
             val colorTemperature = whitePointXy?.let(DngSdkColorSpec::colorTemperatureForXy)
 
             // 6. 获取镜头阴影校正
@@ -475,14 +517,18 @@ data class RawMetadata(
 
             // 10. 获取 ISO 和快门
             val iso = captureResult.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100
-            val minimumSensitivityIso = characteristics
+            val sensitivityRange = characteristics
                 .readMetadataOrNull(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-                ?.lower
-                ?: 0
+            val minimumSensitivityIso = sensitivityRange?.lower ?: 0
+            val maximumSensitivityIso = sensitivityRange?.upper ?: 0
             val maxAnalogSensitivity = characteristics.get(
                 CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY,
             ) ?: 0
             val shutterSpeed = captureResult.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val maxExposureTimeNs = characteristics
+                .readMetadataOrNull(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                ?.upper
+                ?: 0L
             val aperture = resolveRawApertureFNumber(
                 frameAperture = captureResult.get(CaptureResult.LENS_APERTURE),
                 availableApertures = characteristics.get(
@@ -530,8 +576,10 @@ data class RawMetadata(
                 exposureBias = userExposureBias ?: exposureCompensation,
                 iso = iso,
                 minimumSensitivityIso = minimumSensitivityIso,
+                maximumSensitivityIso = maximumSensitivityIso,
                 maxAnalogSensitivity = maxAnalogSensitivity,
                 shutterSpeed = shutterSpeed,
+                maxExposureTimeNs = maxExposureTimeNs,
                 aperture = aperture,
                 sensorPhysicalWidthMm = sensorPhysicalSize?.width ?: 0f,
                 sensorPhysicalHeightMm = sensorPhysicalSize?.height ?: 0f,
@@ -539,7 +587,31 @@ data class RawMetadata(
                 sensorPixelArrayHeight = sensorPixelArraySize?.height ?: 0,
                 sceneHasFace = captureResult.get(CaptureResult.STATISTICS_FACES)
                     ?.isNotEmpty() == true,
+                faceRects = extractNormalizedFaceRects(captureResult, activeArray, width, height),
             )
+        }
+
+        private fun extractNormalizedFaceRects(
+            captureResult: CaptureResult,
+            activeArray: android.graphics.Rect?,
+            rawWidth: Int,
+            rawHeight: Int,
+        ): List<android.graphics.RectF> {
+            val faces = captureResult.get(CaptureResult.STATISTICS_FACES) ?: return emptyList()
+            if (faces.isEmpty()) return emptyList()
+            val refLeft = activeArray?.left?.toFloat() ?: 0f
+            val refTop = activeArray?.top?.toFloat() ?: 0f
+            val refWidth = (activeArray?.width()?.takeIf { it > 0 } ?: rawWidth).toFloat()
+            val refHeight = (activeArray?.height()?.takeIf { it > 0 } ?: rawHeight).toFloat()
+            if (refWidth <= 0f || refHeight <= 0f) return emptyList()
+            return faces.mapNotNull { face ->
+                val bounds = face.bounds ?: return@mapNotNull null
+                val l = ((bounds.left - refLeft) / refWidth).coerceIn(0f, 1f)
+                val t = ((bounds.top - refTop) / refHeight).coerceIn(0f, 1f)
+                val r = ((bounds.right - refLeft) / refWidth).coerceIn(0f, 1f)
+                val b = ((bounds.bottom - refTop) / refHeight).coerceIn(0f, 1f)
+                if (r > l && b > t) android.graphics.RectF(l, t, r, b) else null
+            }
         }
 
         private fun extractChannelNoiseProfile(captureResult: CaptureResult): FloatArray {
@@ -665,26 +737,20 @@ data class RawMetadata(
          *
          * WB 通过 CameraNeutral 进入 CameraToPCS，不在 demosaic 阶段预乘。
          */
-        private fun computeCCMFromCharacteristics(
-            characteristics: CameraCharacteristics,
-            wbGains: RggbChannelVector?,
-            colorSpace: ColorSpace = ColorSpace.SRGB
+        private fun computeCCM(
+            calibration: RawCameraCalibration,
+            whiteBalanceGains: FloatArray,
+            colorSpace: ColorSpace
         ): FloatArray {
-            val whiteBalanceGains = if (wbGains != null) {
-                floatArrayOf(wbGains.red, wbGains.greenEven, wbGains.greenOdd, wbGains.blue)
-            } else {
-                floatArrayOf(1f, 1f, 1f, 1f)
-            }
-            val calibration = RawColorCalibrationPolicy.fromCharacteristics(characteristics)
             return DngSdkColorSpec.computeCameraToWorkingMatrix(
-                colorMatrix1 = calibration.colorMatrix1?.let(::extractCCM),
-                colorMatrix2 = calibration.colorMatrix2?.let(::extractCCM),
-                forwardMatrix1 = calibration.forwardMatrix1?.let(::extractCCM),
-                forwardMatrix2 = calibration.forwardMatrix2?.let(::extractCCM),
-                calibrationIlluminant1 = calibration.illuminant1,
-                calibrationIlluminant2 = calibration.illuminant2,
-                cameraCalibration1 = calibration.calibration1?.let(::extractCCM),
-                cameraCalibration2 = calibration.calibration2?.let(::extractCCM),
+                colorMatrix1 = calibration.colorMatrix1,
+                colorMatrix2 = calibration.colorMatrix2,
+                forwardMatrix1 = calibration.forwardMatrix1,
+                forwardMatrix2 = calibration.forwardMatrix2,
+                calibrationIlluminant1 = calibration.calibrationIlluminant1,
+                calibrationIlluminant2 = calibration.calibrationIlluminant2,
+                cameraCalibration1 = calibration.cameraCalibration1,
+                cameraCalibration2 = calibration.cameraCalibration2,
                 whiteBalanceGains = whiteBalanceGains,
                 workingColorSpace = colorSpace
             ) ?: run {
@@ -693,52 +759,35 @@ data class RawMetadata(
             }
         }
 
-        private fun computeCameraWhiteFromCharacteristics(
-            characteristics: CameraCharacteristics,
-            wbGains: RggbChannelVector?
-        ): FloatArray {
-            val whiteBalanceGains = if (wbGains != null) {
-                floatArrayOf(wbGains.red, wbGains.greenEven, wbGains.greenOdd, wbGains.blue)
-            } else {
-                floatArrayOf(1f, 1f, 1f, 1f)
-            }
-            val calibration = RawColorCalibrationPolicy.fromCharacteristics(characteristics)
-            return DngSdkColorSpec.computeCameraWhite(
-                colorMatrix1 = calibration.colorMatrix1?.let(::extractCCM),
-                colorMatrix2 = calibration.colorMatrix2?.let(::extractCCM),
-                forwardMatrix1 = calibration.forwardMatrix1?.let(::extractCCM),
-                forwardMatrix2 = calibration.forwardMatrix2?.let(::extractCCM),
-                calibrationIlluminant1 = calibration.illuminant1,
-                calibrationIlluminant2 = calibration.illuminant2,
-                cameraCalibration1 = calibration.calibration1?.let(::extractCCM),
-                cameraCalibration2 = calibration.calibration2?.let(::extractCCM),
-                whiteBalanceGains = whiteBalanceGains
-            ) ?: floatArrayOf(1f, 1f, 1f)
-        }
+        private fun computeCameraWhite(
+            calibration: RawCameraCalibration,
+            whiteBalanceGains: FloatArray
+        ): FloatArray = DngSdkColorSpec.computeCameraWhite(
+            colorMatrix1 = calibration.colorMatrix1,
+            colorMatrix2 = calibration.colorMatrix2,
+            forwardMatrix1 = calibration.forwardMatrix1,
+            forwardMatrix2 = calibration.forwardMatrix2,
+            calibrationIlluminant1 = calibration.calibrationIlluminant1,
+            calibrationIlluminant2 = calibration.calibrationIlluminant2,
+            cameraCalibration1 = calibration.cameraCalibration1,
+            cameraCalibration2 = calibration.cameraCalibration2,
+            whiteBalanceGains = whiteBalanceGains
+        ) ?: floatArrayOf(1f, 1f, 1f)
 
-        private fun computeWhiteXyFromCharacteristics(
-            characteristics: CameraCharacteristics,
-            wbGains: RggbChannelVector?
-        ): FloatArray? {
-            if (wbGains == null) return null
-            val calibration = RawColorCalibrationPolicy.fromCharacteristics(characteristics)
-            return DngSdkColorSpec.computeWhiteXy(
-                colorMatrix1 = calibration.colorMatrix1?.let(::extractCCM),
-                colorMatrix2 = calibration.colorMatrix2?.let(::extractCCM),
-                forwardMatrix1 = calibration.forwardMatrix1?.let(::extractCCM),
-                forwardMatrix2 = calibration.forwardMatrix2?.let(::extractCCM),
-                calibrationIlluminant1 = calibration.illuminant1,
-                calibrationIlluminant2 = calibration.illuminant2,
-                cameraCalibration1 = calibration.calibration1?.let(::extractCCM),
-                cameraCalibration2 = calibration.calibration2?.let(::extractCCM),
-                whiteBalanceGains = floatArrayOf(
-                    wbGains.red,
-                    wbGains.greenEven,
-                    wbGains.greenOdd,
-                    wbGains.blue
-                )
-            )
-        }
+        private fun computeWhiteXy(
+            calibration: RawCameraCalibration,
+            whiteBalanceGains: FloatArray
+        ): FloatArray? = DngSdkColorSpec.computeWhiteXy(
+            colorMatrix1 = calibration.colorMatrix1,
+            colorMatrix2 = calibration.colorMatrix2,
+            forwardMatrix1 = calibration.forwardMatrix1,
+            forwardMatrix2 = calibration.forwardMatrix2,
+            calibrationIlluminant1 = calibration.calibrationIlluminant1,
+            calibrationIlluminant2 = calibration.calibrationIlluminant2,
+            cameraCalibration1 = calibration.cameraCalibration1,
+            cameraCalibration2 = calibration.cameraCalibration2,
+            whiteBalanceGains = whiteBalanceGains
+        )
 
         /**
          * 计算双光源插值权重
@@ -1172,18 +1221,32 @@ data class RawMetadata(
         } else if (other.camera2ColorCorrectionTransform != null) return false
         if (camera2ColorCorrectionMode != other.camera2ColorCorrectionMode) return false
         if (!cameraWhite.contentEquals(other.cameraWhite)) return false
-        if (appliedLensShading != other.appliedLensShading) return false
-        if (denoiseHistory != other.denoiseHistory) return false
-        if (denoiseSignal != other.denoiseSignal) return false
         if (baselineExposure != other.baselineExposure) return false
         if (shadowScale != other.shadowScale) return false
+        if (dngOutputReferred != other.dngOutputReferred) return false
         if (iso != other.iso) return false
         if (minimumSensitivityIso != other.minimumSensitivityIso) return false
+        if (maximumSensitivityIso != other.maximumSensitivityIso) return false
         if (maxAnalogSensitivity != other.maxAnalogSensitivity) return false
         if (shutterSpeed != other.shutterSpeed) return false
+        if (maxExposureTimeNs != other.maxExposureTimeNs) return false
         if (frameCount != other.frameCount) return false
         if (!channelNoiseProfile.contentEquals(other.channelNoiseProfile)) return false
         if (noiseProfileLayout != other.noiseProfileLayout) return false
+        if (mgcDenoiseCorrelation != null) {
+            if (other.mgcDenoiseCorrelation == null) return false
+            if (!mgcDenoiseCorrelation.contentEquals(other.mgcDenoiseCorrelation)) return false
+        } else if (other.mgcDenoiseCorrelation != null) return false
+        if (mgcDenoiseReadNoise != null) {
+            if (other.mgcDenoiseReadNoise == null) return false
+            if (!mgcDenoiseReadNoise.contentEquals(other.mgcDenoiseReadNoise)) return false
+        } else if (other.mgcDenoiseReadNoise != null) return false
+        if (mgcDenoiseShotNoise != null) {
+            if (other.mgcDenoiseShotNoise == null) return false
+            if (!mgcDenoiseShotNoise.contentEquals(other.mgcDenoiseShotNoise)) return false
+        } else if (other.mgcDenoiseShotNoise != null) return false
+        if (mgcSpatialStrengthMap != other.mgcSpatialStrengthMap) return false
+        if (mgcDenoiseTuningSnr != other.mgcDenoiseTuningSnr) return false
         if (mgcSharpenTuningSnr != other.mgcSharpenTuningSnr) return false
         if (mgcSharpenAttenuationScale != other.mgcSharpenAttenuationScale) return false
         if (rotation != other.rotation) return false
@@ -1207,19 +1270,24 @@ data class RawMetadata(
         result = 31 * result + lensShadingMapWidth
         result = 31 * result + lensShadingMapHeight
         result = 31 * result + (lensShadingMapGrid?.contentHashCode() ?: 0)
-        result = 31 * result + (appliedLensShading?.hashCode() ?: 0)
-        result = 31 * result + (denoiseHistory?.hashCode() ?: 0)
-        result = 31 * result + (denoiseSignal?.hashCode() ?: 0)
         result = 31 * result + postRawSensitivityBoost.hashCode()
         result = 31 * result + baselineExposure.hashCode()
         result = 31 * result + shadowScale.hashCode()
+        result = 31 * result + dngOutputReferred.hashCode()
         result = 31 * result + iso
         result = 31 * result + minimumSensitivityIso
+        result = 31 * result + maximumSensitivityIso
         result = 31 * result + maxAnalogSensitivity
         result = 31 * result + shutterSpeed.hashCode()
+        result = 31 * result + maxExposureTimeNs.hashCode()
         result = 31 * result + frameCount
         result = 31 * result + channelNoiseProfile.contentHashCode()
         result = 31 * result + noiseProfileLayout.hashCode()
+        result = 31 * result + (mgcDenoiseCorrelation?.contentHashCode() ?: 0)
+        result = 31 * result + (mgcDenoiseReadNoise?.contentHashCode() ?: 0)
+        result = 31 * result + (mgcDenoiseShotNoise?.contentHashCode() ?: 0)
+        result = 31 * result + (mgcSpatialStrengthMap?.hashCode() ?: 0)
+        result = 31 * result + (mgcDenoiseTuningSnr?.hashCode() ?: 0)
         result = 31 * result + (mgcSharpenTuningSnr?.hashCode() ?: 0)
         result = 31 * result + (mgcSharpenAttenuationScale?.hashCode() ?: 0)
         result = 31 * result + (rotation ?: 0)

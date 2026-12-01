@@ -19,14 +19,41 @@
 | `RGBA16UI` attachment 回读 | 跨驱动约束 | 以 RGBA16 回读，在 native 层批量移除 Alpha |
 | MRT attachment 残留 | 已确认，Adreno | render-target 数减少时显式 detach 尾部 attachment |
 | `uint16 -> float` | 已确认，Mali | 首次转换走 compute image load/store，不走 fragment sampler 直接转换 |
+| 前导零计数的零值保护 | 已确认，Adreno 660 | 不写 `x == 0u ? 32 : 31 - findMSB(x)`；`findMSB` 只接收 `x \| 1`，零值单独补位 |
 | 纹理/sampler 状态 | 跨驱动约束 | 每次 draw 显式绑定 program、framebuffer、texture unit 和所有 sampler |
+| sampler 未赋值落 unit 0 | 已确认，Adreno 840 | 首个 draw 前显式赋 unit；不能绑定真实纹理时用 1x1 占位，避免读到 unit 0 的外部纹理 |
 | 浮点纹理 sampler 精度 | 规范约束 | 线性 RGB 与浮点曲线/增益纹理显式声明 `highp` sampler；`highp float` 不覆盖 sampler |
+| 全分辨率坐标的整数转浮点 | 已在 Adreno 840 复现；规范精度约束 | 坐标及函数形参使用 `highp int`；`highp float` 不提升 `float(int)` 构造的操作数精度 |
 | `imageStore` 可见性 | 跨驱动约束 | barrier 必须覆盖下一位 consumer，而非只覆盖 producer |
 | CPU/GPU Float 除法 | 已确认，Adreno；跨驱动精度约束 | CPU 算法迁到 GPU 时不能假定 `/` 与 JVM Float 逐位一致 |
 | 后台 compute 调度 | 已确认，Mali | 以资源 RAW/WAR/WAW 冲突和 fence 管理并发，不以队列长度代替所有权 |
+| `GL_EXT_disjoint_timer_query` 计时 compute | 已确认，Adreno 840 | `GL_TIME_ELAPSED` 包住 `glDispatchCompute` 读数约为 0（非 disjoint）；compute 耗时用排空队列后的 `glFinish` 墙钟测，仅限调试 |
 | IMG/PowerVR `imageSize` | 研究线索，项目未复现 | 只做对照验证，复现前不建立全局兼容分支 |
 
 ## 全局基线
+
+### 全分辨率坐标的整数转浮点精度
+
+PMA110 / Adreno 840 / GLES 3.2 V@0842.52 上，YUV 输出 shader 仅声明
+`precision highp float` 时，`ivec2` 坐标仍使用 fragment 默认的 `mediump int`。
+`float(outP.x)`、`vec2(ivec2)` 等构造继承操作数的精度，后续赋给 highp 变量不能
+恢复已丢失的像素坐标。这属于 [GLSL ES 精度规则](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.html#precision-qualifiers)
+允许的行为，不应认定为驱动违反规范。
+
+4080×3060 的生产归一化 shader 对照中，以整数直通采样为基准，0° 浮点变换从
+横坐标 2049（零基）开始跳点，共 4,653,725 个像素不一致；180° 有
+11,970,704 个像素不一致。仅增加 `highp sampler2D` 不消除差异；仅增加
+`precision highp int` 后两种变换均逐像素一致。该路径差异会使横屏出现锯齿，
+而先整数直通、再整数旋转的竖屏路径不触发同一问题。
+
+修复后的生产归一化、HDR 单帧输出和旋转回读 shader，在同一设备上覆盖四种
+旋转、全幅/居中裁切、8-bit/P010 颜色转换分支，共 32 组均与整数直通参考的
+CPU 裁切/旋转结果逐像素一致。此验证使用合成纹理，不代替相机输入或实拍画质验证。
+
+- 参与全分辨率像素变换的整型 uniform、局部变量、函数参数和返回值使用 highp；
+  fragment 优先显式声明 `precision highp int`，不要只提升最终浮点接收变量。
+- 对照必须覆盖超过 2048 的坐标、正向与反向变换，并经过实际纹理采样和回读；
+  shader 编译成功不能证明每个输出像素采到了正确的源像素。
 
 ### CPU/GPU 全局位移均值精度
 
@@ -165,6 +192,25 @@ shader storage block binding gets value 12, out of range [0 - 7]
 - 保持 pass 间颜色空间契约；线性 RGB 不能未经输出转换直接显示或传给要求 sRGB 的 LUT。
 - 不依赖 helper 调用顺序或上一帧遗留的 active unit、framebuffer、program、texture binding。
 
+### 未赋值 sampler 落在 unit 0：`sampler2D` 读到外部纹理
+
+**证据**：PMA110 / Adreno 840 / GLES 3.2 V@0842.44。
+
+local Laplacian 高光/阴影的金字塔复用颜色 program：先用该 program 渲染 level 0，再绑定金字塔纹理
+渲染调整后的帧。新链接的 program 里 `uToneBase1..3`、`uToneStats` 仍是 GL 默认的 unit 0，而 unit 0
+上绑的是相机 `GL_TEXTURE_EXTERNAL_OES`，于是 level-0 pass 的 `glDrawElements` 报
+`GL_INVALID_OPERATION (1282)`。shader 在该 pass 由 `uToneBaseOnly` 提前 return、根本不采样这些
+sampler，驱动仍按 active sampler 校验对应 unit 上的目标类型。错误只出现在该 program 的第一次
+draw：之后 sampler 已被赋到真实 unit，稳态帧干净，因此容易被误判为“偶发”。
+
+实现契约：
+
+- sampler 的 unit 归属与纹理绑定放在同一处，并在任何 draw 之前显式赋值，不依赖 GL 默认值 0。
+- 某个 pass 不能绑定真实纹理时（例如它正在写入该纹理），绑定 1x1 占位纹理，避免采样 render target
+  或上一帧遗留的绑定。
+- 颜色 program 变体多，首个 draw 常常正是“辅助 sampler 尚未赋值”的 pass；验证要按 program 变体
+  检查首个 draw 的 GL error，只看稳态帧会漏掉。
+
 ## SSBO 与 image format
 
 ### 线性浮点纹理的 sampler 精度
@@ -272,6 +318,20 @@ unsupported format on read/write image
 - 在 native 层批量执行 RGBA16 -> RGB16，只改变内存布局，不改变通道值或图像语义。
 - 不在 Kotlin 中用 `ShortBuffer.get/put` 逐像素移除 Alpha；高分辨率 direct-buffer 边界检查成本过高。
 
+## 前导零计数：零值保护被编译器折叠
+
+**证据**：Xiaomi M2011K2C（Mi 11），Adreno 660，`OpenGL ES 3.2 V@0530.49`；用户设备 Redmi K60（Adreno 730）现象一致。
+
+`int clz32(uint x) { return x == 0u ? 32 : 31 - findMSB(x); }` 对 `x = 0` 返回错误值：同一驱动下，compute 中得到 `-1`，MGC 绿色去马赛克的 fragment 中得到 `0`（GLSL 语义应为 32）。`findMSB` 本身正确（`findMSB(0u) == -1`），错误来自编译器把整个表达式降为硬件前导零计数并折叠掉零值分支，结果与上下文和内联方式有关。
+
+后果：`GlesMgcGreenDemosaicShaders` 的 `ig2` 在方向代价为 0 时（暗部平坦区很常见）把右移变成左移 15 位，绿色回绕到约 −32768，经色度插值、多帧合并与降噪扩散成暗部“单通道饱和、G=0”的彩色冲击。Sabre 与 Spatial 共用此段，二者都受影响，单帧路径不受影响。
+
+实现契约：
+
+- 前导零计数不让 `findMSB` 接收 0：`31 - findMSB(x | 1u) + (x == 0u ? 1 : 0)`（16 位同理）。`x | 1` 不改变非零值的最高位，零值的结果不依赖驱动对 `findMSB(0)` 或硬件前导零计数的处理。
+- 只在参数可证明非零时直接使用 `findMSB`（例如 `GlesSpatialGlobalAlignment` 中先排除了 `total == 0` 的长除法）。
+- 验证必须在真实 fragment/compute 上下文中进行：独立的小 compute 测试曾得到与 app 内着色器不同的结果。用设备 GPU 运行 app 的着色器原文、输入真实中间平面，再与原版 AOT 逐比特比较（`tools/mgc_demosaic_green` 的 `green_oracle`）。
+
 ## 16-bit 整数纹理转浮点
 
 **证据**：vivo V2242A，Mali-G715-Immortalis MC11，驱动 `v1.r38p1`。
@@ -353,6 +413,15 @@ Render-target helper 必须记录前一次 attachment 数量。数量减少时�
 上述设备同尺寸 SSBO image 上传包含 GPU 完成约 3–4ms；对照覆盖完整 U12 灰阶及
 Q14/白平衡得到的浮点值，全部目标纹理值与原 PBO 路径一致。37×19 探针强制分段，
 覆盖尾段、上传后直接 sampler 消费和 framebuffer readback，未在 sampler 前插入 CPU wait。
+
+### 三维半精度纹理上传
+
+桌面 SwiftShader 4.0 上，`glTexSubImage3D` 用 `GL_FLOAT` 上传到 `R16F`，随后采样得到 0，
+期间 `glGetError` 返回 `GL_NO_ERROR`。同一纹理用预先打包的 `GL_HALF_FLOAT` 上传后，
+在 SwiftShader 和 ANGLE D3D11 的实际 draw 和回读中均得到正常值。
+
+- `R16F` 三维纹理从 CPU 上传紧密排列的 half 数据。每行含奇数个 texel 时，上传前设置
+  `GL_UNPACK_ALIGNMENT = 2`，上传后恢复 4。验证覆盖线性采样和 framebuffer 回读。
 
 ### GPU -> GPU 交接
 

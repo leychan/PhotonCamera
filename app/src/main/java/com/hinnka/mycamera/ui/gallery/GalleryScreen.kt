@@ -1,5 +1,7 @@
 package com.hinnka.mycamera.ui.gallery
 
+import com.hinnka.mycamera.data.UserPreferences
+import com.hinnka.mycamera.ui.prefs.rememberPreference
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ApplicationInfo
@@ -64,6 +66,7 @@ import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.gallery.MediaData
 import com.hinnka.mycamera.gallery.GalleryManager
+import com.hinnka.mycamera.gallery.GalleryRawSource
 import com.hinnka.mycamera.gallery.ProcessingPhoto
 import com.hinnka.mycamera.ui.components.ProcessingPhotoShimmerView
 import coil.load
@@ -83,6 +86,10 @@ import androidx.recyclerview.widget.DiffUtil
 import android.os.Parcelable
 import kotlin.math.abs
 import com.hinnka.mycamera.ui.icons.AppIcons
+import com.hinnka.mycamera.ml.AestheticModelManager
+import com.hinnka.mycamera.ml.HfModelSource
+import com.hinnka.mycamera.ml.HfModelState
+import com.hinnka.mycamera.ui.components.HfModelDownloadDialog
 
 /**
  * 相册浏览界面
@@ -122,6 +129,21 @@ fun GalleryScreen(
     val scope = rememberCoroutineScope()
     var shouldRenderGrid by rememberSaveable { mutableStateOf(false) }
 
+    var showAestheticScores by rememberPreference(UserPreferences::showAestheticScores)
+    val aestheticModelState by remember(context.applicationContext) {
+        AestheticModelManager.observe(context)
+    }.collectAsState()
+    // Scores were switched on while the model is missing; they are shown once it is installed.
+    var pendingShowAestheticScores by remember { mutableStateOf(false) }
+    LaunchedEffect(aestheticModelState, pendingShowAestheticScores) {
+        if (aestheticModelState is HfModelState.Ready && pendingShowAestheticScores) {
+            pendingShowAestheticScores = false
+            showAestheticScores = true
+        }
+    }
+    val aestheticScores by viewModel.aestheticScores.collectAsState()
+    val isAestheticScoreVisible = showAestheticScores && aestheticModelState is HfModelState.Ready
+
     BackHandler(enabled = isSelectionMode) {
         if (!isBatchOperationRunning) {
             viewModel.exitSelectionMode()
@@ -138,6 +160,10 @@ fun GalleryScreen(
         }
         val videoUris = uniqueUris.map { selection.pairedVideoUris[it] }
         viewModel.importPhotos(uniqueUris, videoUris) { importedIds ->
+            val failedCount = uniqueUris.size - importedIds.size
+            if (failedCount > 0) {
+                Toast.makeText(context, context.getString(R.string.import_failed, failedCount), Toast.LENGTH_SHORT).show()
+            }
             if (importedIds.size == 1) {
                 val newPhotoId = importedIds.first()
                 viewModel.setCurrentPhotoById(newPhotoId)
@@ -147,7 +173,7 @@ fun GalleryScreen(
         }
     }
 
-    val launcher = rememberLauncherForActivityResult(
+    val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = PickMultipleVisualMediaWithLivePhoto()
     ) { selection ->
         PLog.d(
@@ -156,6 +182,11 @@ fun GalleryScreen(
         )
         importSelectedMedia(selection)
     }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        importSelectedMedia(SelectedVisualMedia(uris))
+    }
+    var showImportSources by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -292,13 +323,46 @@ fun GalleryScreen(
                             }
                         } else {
                             IconButton(onClick = {
-                                launcher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                when {
+                                    showAestheticScores -> showAestheticScores = false
+                                    AestheticModelManager.isInstalled(context) -> showAestheticScores = true
+                                    else -> pendingShowAestheticScores = true
+                                }
                             }) {
                                 Icon(
-                                    imageVector = AppIcons.AddPhotoAlternate,
-                                    contentDescription = stringResource(R.string.import_photo),
-                                    tint = Color.White
+                                    imageVector = AppIcons.AutoAwesome,
+                                    contentDescription = stringResource(R.string.gallery_aesthetic_score),
+                                    tint = if (isAestheticScoreVisible) AccentColor else Color.White
                                 )
+                            }
+                            Box {
+                                IconButton(onClick = { showImportSources = true }) {
+                                    Icon(
+                                        imageVector = AppIcons.AddPhotoAlternate,
+                                        contentDescription = stringResource(R.string.import_photo),
+                                        tint = Color.White
+                                    )
+                                }
+                                DropdownMenu(expanded = showImportSources, onDismissRequest = { showImportSources = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.import_from_photo_library)) },
+                                        onClick = {
+                                            showImportSources = false
+                                            photoPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                            )
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.import_from_files)) },
+                                        onClick = {
+                                            showImportSources = false
+                                            filePickerLauncher.launch(
+                                                arrayOf("image/*", "video/*", "application/octet-stream")
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     },
@@ -611,6 +675,7 @@ fun GalleryScreen(
                     processingPhotos = processingPhotos,
                     isSelectionMode = isSelectionMode,
                     isSelectionEnabled = !isBatchOperationRunning,
+                    aestheticScores = if (isAestheticScoreVisible) aestheticScores else null,
                     isLoadingMore = (selectedTab == GalleryTab.SYSTEM && isSystemLoadingMore) ||
                             (selectedTab == GalleryTab.PHOTON && isPhotonLoadingMore),
                     onPhotoClick = onPhotoClick,
@@ -621,7 +686,20 @@ fun GalleryScreen(
         }
     }
 
-    val deleteExportedPref by viewModel.deleteExported.collectAsState()
+    var deleteExportedPref by rememberPreference(UserPreferences::deleteExported)
+
+    if (pendingShowAestheticScores) {
+        var aestheticModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
+        HfModelDownloadDialog(
+            title = stringResource(R.string.aesthetic_model_title),
+            description = stringResource(R.string.aesthetic_model_description),
+            state = aestheticModelState,
+            source = aestheticModelSource,
+            onSourceChange = { aestheticModelSource = it },
+            onDownload = { AestheticModelManager.download(context, aestheticModelSource) },
+            onDismiss = { pendingShowAestheticScores = false }
+        )
+    }
 
     // 删除确认对话框
     if (showDeleteDialog) {
@@ -687,7 +765,7 @@ fun GalleryScreen(
                     onClick = {
                         val finalDeleteExported = if (viewModel.selectedTab == GalleryTab.PHOTON && exportedPhotosCount > 0) deleteExportedState else true
                         if (viewModel.selectedTab == GalleryTab.PHOTON && exportedPhotosCount > 0) {
-                            viewModel.setDeleteExported(deleteExportedState)
+                            deleteExportedPref = deleteExportedState
                         }
                         viewModel.deleteSelectedPhotos(finalDeleteExported)
                         showDeleteDialog = false
@@ -747,6 +825,7 @@ private fun GalleryRecyclerGrid(
     processingPhotos: Map<String, ProcessingPhoto>,
     isSelectionMode: Boolean,
     isSelectionEnabled: Boolean,
+    aestheticScores: Map<String, Float>?,
     isLoadingMore: Boolean,
     onPhotoClick: (GalleryTab, Int) -> Unit,
     onLoadMore: () -> Unit,
@@ -854,6 +933,7 @@ private fun GalleryRecyclerGrid(
                     processingPhotos = processingPhotos,
                     isSelectionMode = isSelectionMode,
                     isSelectionEnabled = isSelectionEnabled,
+                    aestheticScores = aestheticScores,
                     isLoadingMore = isLoadingMore,
                     isLandscape = OrientationObserver.isUiLandscape,
                     rotationDegrees = OrientationObserver.uiRotationDegrees,
@@ -1087,8 +1167,10 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
     private var viewModel: GalleryViewModel? = null
     private var selectedPhotoIds: Set<String> = emptySet()
     private var processingPhotos: Map<String, ProcessingPhoto> = emptyMap()
+    private var thumbnailRefreshKeys: Map<String, Long> = emptyMap()
     private var isSelectionMode: Boolean = false
     private var isSelectionEnabled: Boolean = true
+    private var aestheticScores: Map<String, Float>? = null
     private var isLoadingMore: Boolean = false
     private var isLandscape: Boolean = false
     private var rotationDegrees: Float = 0f
@@ -1107,6 +1189,7 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
         processingPhotos: Map<String, ProcessingPhoto>,
         isSelectionMode: Boolean,
         isSelectionEnabled: Boolean,
+        aestheticScores: Map<String, Float>?,
         isLoadingMore: Boolean,
         isLandscape: Boolean,
         rotationDegrees: Float,
@@ -1117,8 +1200,10 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
         val oldLoadingMore = this.isLoadingMore
         val oldSelectedPhotoIds = this.selectedPhotoIds
         val oldProcessingPhotos = this.processingPhotos
+        val oldThumbnailRefreshKeys = this.thumbnailRefreshKeys
         val oldIsSelectionMode = this.isSelectionMode
         val oldIsSelectionEnabled = this.isSelectionEnabled
+        val oldAestheticScores = this.aestheticScores
         val oldIsLandscape = this.isLandscape
         val oldRotationDegrees = this.rotationDegrees
 
@@ -1127,8 +1212,12 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
         this.viewModel = viewModel
         this.selectedPhotoIds = selectedPhotoIds
         this.processingPhotos = processingPhotos
+        // The final thumbnail can replace the placeholder while the capture remains read-only.
+        val thumbnailRefreshKeys = viewModel.photoRefreshKeys.toMap()
+        this.thumbnailRefreshKeys = thumbnailRefreshKeys
         this.isSelectionMode = isSelectionMode
         this.isSelectionEnabled = isSelectionEnabled
+        this.aestheticScores = aestheticScores
         this.isLoadingMore = isLoadingMore
         this.isLandscape = isLandscape
         this.rotationDegrees = rotationDegrees
@@ -1172,8 +1261,13 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                         val id = oldEntry.photo.id
                         val wasSelected = id in oldSelectedPhotoIds
                         val isSelected = id in selectedPhotoIds
+                        val scoreKey = viewModel.aestheticScoreKey(newEntry.photo)
                         wasSelected == isSelected && oldEntry.photo == newEntry.photo &&
-                            oldProcessingPhotos[id] == processingPhotos[id]
+                            oldProcessingPhotos[id] == processingPhotos[id] &&
+                            (processingPhotos[id]?.isDisplayReady != true ||
+                                oldThumbnailRefreshKeys[id] == thumbnailRefreshKeys[id]) &&
+                            (oldAestheticScores == null) == (aestheticScores == null) &&
+                            oldAestheticScores?.get(scoreKey) == aestheticScores?.get(scoreKey)
                     }
 
                     else -> false
@@ -1252,6 +1346,7 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                     viewModel = model,
                     isSelected = photo.id in selectedPhotoIds,
                     isSelectionMode = isSelectionMode,
+                    aestheticScores = aestheticScores,
                     isLandscape = isLandscape,
                     rotationDegrees = rotationDegrees,
                     scope = scope,
@@ -1316,6 +1411,8 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
     ) : RecyclerView.ViewHolder(view) {
         private var job: Job? = null
         private var processingPhotoId: String? = null
+        // The photo queued for aesthetic scoring by this cell, with the view model that queued it.
+        private var scoringRequest: Pair<MediaData, GalleryViewModel>? = null
 
         fun bind(
             photo: MediaData,
@@ -1323,6 +1420,7 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
             viewModel: GalleryViewModel,
             isSelected: Boolean,
             isSelectionMode: Boolean,
+            aestheticScores: Map<String, Float>?,
             isLandscape: Boolean,
             rotationDegrees: Float,
             scope: CoroutineScope,
@@ -1330,10 +1428,12 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
             onLongClick: () -> Unit
         ) {
             job?.cancel()
+            cancelScoring()
             if (processingPhoto == null && processingPhotoId == photo.id) {
                 viewModel.invalidatePreviewCache(photo.id)
             }
             processingPhotoId = processingPhoto?.photo?.id
+            val previewPlaceholder = processingPhoto?.takeUnless { it.isDisplayReady }
             view.bindStatic(
                 photo = photo,
                 viewModel = viewModel,
@@ -1341,12 +1441,21 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
                 isSelectionMode = isSelectionMode && processingPhoto == null,
                 isLandscape = isLandscape,
                 rotationDegrees = rotationDegrees,
-                isProcessing = processingPhoto != null,
+                processingPhoto = processingPhoto,
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            view.bindProcessingPreview(processingPhoto)
-            if (processingPhoto == null) {
+            view.bindProcessingPreview(previewPlaceholder)
+            val isScored = aestheticScores != null && photo.isImage && processingPhoto == null
+            view.bindAestheticScore(
+                if (isScored) aestheticScores?.get(viewModel.aestheticScoreKey(photo)) else null
+            )
+            if (isScored) {
+                viewModel.requestAestheticScore(photo)
+                scoringRequest = photo to viewModel
+            }
+            if (previewPlaceholder == null) {
+                view.bindThumbnail(photo.id, processingPhoto?.thumbnail)
                 job = scope.launch {
                     val bitmap = viewModel.getGridThumbnailBitmap(photo)
                     view.bindThumbnail(photo.id, bitmap)
@@ -1354,9 +1463,15 @@ private class GalleryRecyclerAdapter : RecyclerView.Adapter<RecyclerView.ViewHol
             }
         }
 
+        private fun cancelScoring() {
+            scoringRequest?.let { (photo, viewModel) -> viewModel.cancelAestheticScore(photo) }
+            scoringRequest = null
+        }
+
         fun recycle() {
             job?.cancel()
             job = null
+            cancelScoring()
             processingPhotoId = null
             view.clearThumbnail()
         }
@@ -1388,6 +1503,7 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
     private val rawBadge: TextView
     private val importedBadge: TextView
     private val relatedBadge: View
+    private val scoreBadge: TextView
     private var aspectRatio: Float = 1f
     private var boundPhotoId: String? = null
     private val processingShimmer = ProcessingPhotoShimmerView(context)
@@ -1411,6 +1527,7 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
         rawBadge = findViewById(R.id.gallery_photo_raw_badge)
         importedBadge = findViewById(R.id.gallery_photo_imported_badge)
         relatedBadge = findViewById(R.id.gallery_photo_related_badge)
+        scoreBadge = findViewById(R.id.gallery_photo_score_badge)
         contentLayer.addView(processingShimmer, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -1426,7 +1543,7 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
         isSelectionMode: Boolean,
         isLandscape: Boolean,
         rotationDegrees: Float,
-        isProcessing: Boolean,
+        processingPhoto: ProcessingPhoto?,
         onClick: () -> Unit,
         onLongClick: () -> Unit
     ) {
@@ -1444,9 +1561,13 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
         videoDuration.text = photo.getFormattedDuration()
         motionIcon.visibility = if (photo.isMotionPhoto) VISIBLE else GONE
         burstIcon.visibility = if (photo.isBurstPhoto) VISIBLE else GONE
-        val isRawPhoto = !isProcessing && when (viewModel.selectedTab) {
-            GalleryTab.PHOTON -> viewModel.isRawInGallery(photo.id)
-            GalleryTab.SYSTEM -> photo.isSystemRawImage()
+        val isRawPhoto = if (processingPhoto != null) {
+            processingPhoto.isDisplayReady && processingPhoto.isRawSource
+        } else {
+            when (viewModel.selectedTab) {
+                GalleryTab.PHOTON -> viewModel.isRawInGallery(photo.id)
+                GalleryTab.SYSTEM -> photo.isSystemRawImage()
+            }
         }
         rawBadge.visibility = if (photo.isImage && isRawPhoto) VISIBLE else GONE
         rawBadge.text = context.getString(R.string.gallery_raw_badge)
@@ -1480,6 +1601,18 @@ private class GalleryPhotoItemView(context: Context) : FrameLayout(context) {
             requestLayout()
         }
         imageView.setImageBitmap(bitmap)
+    }
+
+    /** Shows [score] tinted by its tier; hidden when null. */
+    fun bindAestheticScore(score: Float?) {
+        if (score == null) {
+            scoreBadge.visibility = GONE
+            return
+        }
+        scoreBadge.text = formatAestheticScore(score)
+        scoreBadge.setTextColor(AestheticTier.of(score).argb)
+        scoreBadge.contentDescription = context.getString(R.string.gallery_aesthetic_score) + " " + scoreBadge.text
+        scoreBadge.visibility = VISIBLE
     }
 
     fun bindProcessingPreview(processingPhoto: ProcessingPhoto?) {
@@ -1562,18 +1695,11 @@ private fun Bitmap.galleryBitmapAspectRatio(): Float {
 
 private fun MediaData.isSystemRawImage(): Boolean {
     if (!isImage) return false
-    if (mimeType?.let { type ->
-            type.contains("raw", ignoreCase = true) ||
-                    type.contains("dng", ignoreCase = true)
-        } == true
-    ) {
-        return true
-    }
-
+    if (GalleryRawSource.isImportable(displayName, mimeType)) return true
     return displayName.substringAfterLast('.', missingDelimiterValue = "")
         .lowercase()
         .let { extension ->
-            extension in setOf("dng", "arw", "cr2", "cr3", "nef", "nrw", "orf", "pef", "raf", "rw2", "srw")
+            extension in setOf("cr2", "nrw", "orf", "pef", "raf", "srw")
         }
 }
 

@@ -1,5 +1,11 @@
 package com.hinnka.mycamera.ui.gallery
 
+import com.hinnka.mycamera.lut.ColorMatchReferenceStore
+import com.hinnka.mycamera.lut.PhotoColorMatch
+import android.net.Uri
+import androidx.activity.result.PickVisualMediaRequest
+import com.hinnka.mycamera.ml.ColorFmModelManager
+import com.hinnka.mycamera.ui.prefs.preferenceValue
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
@@ -18,10 +24,13 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import kotlin.math.roundToInt
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -71,8 +80,10 @@ import com.hinnka.mycamera.model.RecipeParam
 import com.hinnka.mycamera.model.toEffectParams
 import com.hinnka.mycamera.ml.DepthModelDownloadState
 import com.hinnka.mycamera.ml.DepthModelManager
+import com.hinnka.mycamera.ml.HfModelSource
+import com.hinnka.mycamera.ml.AiDenoiseModelManager
+import com.hinnka.mycamera.ml.HfModelState
 import com.hinnka.mycamera.raw.SpectralFilmSelection
-import com.hinnka.mycamera.raw.SpectralFilmTuning
 import com.hinnka.mycamera.raw.DngEmbeddedProfile
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.processor.DenoiseStrength
@@ -94,6 +105,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import me.saket.telephoto.zoomable.ZoomSpec
@@ -112,6 +124,8 @@ import com.hinnka.mycamera.video.VideoLogProfile
 import com.hinnka.mycamera.ui.camera.autoRotate
 import com.hinnka.mycamera.ui.components.RawEditPanelContentMode
 import me.saket.telephoto.zoomable.DoubleClickToZoomListener
+import me.saket.telephoto.zoomable.ZoomableContentTransformation
+import me.saket.telephoto.zoomable.ZoomableState
 import com.hinnka.mycamera.ui.icons.AppIcons
 import kotlin.math.abs
 import kotlin.math.max
@@ -125,6 +139,19 @@ private const val EDIT_TAB_DETAIL = 3
 private const val EDIT_TAB_RAW = 4
 private const val EDIT_TAB_CROP = 5
 private const val DEFAULT_COMPUTATIONAL_APERTURE = 1.4f
+private const val EDIT_PREVIEW_MIN_ZOOM = 0.25f
+private const val EDIT_PREVIEW_DOUBLE_TAP_ZOOM = 3f
+private val EditPanelMaxHeight = 544.dp
+private val EditPanelCornerRadius = 24.dp
+private val EditPanelShape = RoundedCornerShape(topStart = EditPanelCornerRadius, topEnd = EditPanelCornerRadius)
+private val EditPanelGlassStyle = LiquidGlassStyle(
+    blurRadius = 24.dp,
+    refractionAmount = 0.dp,
+    saturation = 1f,
+    tint = AppPanelMaterial.Tint.copy(alpha = 0.15f),
+    highlightAlpha = 0f,
+    fallbackColor = AppPanelMaterial.Tint.copy(alpha = 0.55f),
+)
 
 private data class EmbeddedDngProfileUiState(
     val options: List<RawEmbeddedDngProfileOption> = emptyList(),
@@ -135,16 +162,13 @@ private data class PreviewRenderSignature(
     val photoId: String,
     val refreshKey: Long,
     val editLutId: String?,
-    val editPhotoRecipeParams: ColorRecipeParams?,
-    val editLutRecipeParams: ColorRecipeParams?,
-    val editLutConfig: Any?,
+    val recipeParams: ColorRecipeParams,
     val editFrameId: String?,
     val editFrameCustomProperties: Map<String, String>,
     val editSharpening: Float,
     val editNoiseReduction: Float,
     val editChromaNoiseReduction: Float,
     val editRawExposureCompensation: Float,
-    val editRawAutoExposure: Boolean,
     val editRawHighlightsAdjustment: Float,
     val editRawShadowsAdjustment: Float,
     val editRawBlackPointCorrection: Float,
@@ -191,28 +215,37 @@ fun GalleryEditScreen(
     onBack: () -> Unit,
     onOpenFrameEditor: (String) -> Unit,
     onFilterManagementClick: (String?) -> Unit,
+    onCreatePresetClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val isPurchased by viewModel.isPurchased.collectAsState()
     val depthModelState by remember(context.applicationContext) {
         DepthModelManager.observe(context)
     }.collectAsState()
     val isDepthModelInstalled = DepthModelManager.isInstalled(context)
-    var showDepthModelDownloadDialog by remember { mutableStateOf(false) }
     var pendingVirtualAperture by remember { mutableStateOf<Float?>(null) }
-    val depthModelImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+    val colorFmModelState by remember(context.applicationContext) {
+        ColorFmModelManager.observe(context)
+    }.collectAsState()
+    val isAiColorMatching by viewModel.isAiColorMatching.collectAsState()
+    var pendingColorMatchReference by remember { mutableStateOf<ColorMatchReferenceStore.Source?>(null) }
+    var colorMatchReferenceToDelete by remember { mutableStateOf<ColorMatchReferenceStore.Reference?>(null) }
+    val colorMatchReferences by ColorMatchReferenceStore.references.collectAsState()
+    LaunchedEffect(Unit) { ColorMatchReferenceStore.load(context.applicationContext) }
+    val colorMatchReferenceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        uri?.let { DepthModelManager.importModel(context, it) }
+        if (uri != null && viewModel.requireEditPurchase()) {
+            pendingColorMatchReference = ColorMatchReferenceStore.Source.NewImage(uri)
+        }
     }
 
-    LaunchedEffect(depthModelState, pendingVirtualAperture) {
-        val pendingAperture = pendingVirtualAperture
-        if (depthModelState is DepthModelDownloadState.Ready && pendingAperture != null) {
-            viewModel.setComputationalAperture(pendingAperture)
-            pendingVirtualAperture = null
-            showDepthModelDownloadDialog = false
-        }
+    LaunchedEffect(isPurchased, depthModelState, pendingVirtualAperture) {
+        val pendingAperture = pendingVirtualAperture ?: return@LaunchedEffect
+        if (isPurchased && depthModelState !is DepthModelDownloadState.Ready) return@LaunchedEffect
+        pendingVirtualAperture = null
+        if (isPurchased) viewModel.setComputationalAperture(pendingAperture)
     }
 
     val userPreferencesRepository = remember {
@@ -224,22 +257,24 @@ fun GalleryEditScreen(
     val currentPhotos by viewModel.currentPhotos.collectAsState()
     val currentPhoto = currentPhotos.getOrNull(viewModel.currentPhotoIndex)
     val editSourcePhoto = currentPhoto?.relatedPhoto ?: currentPhoto
-    val editLutId by viewModel.editLutId.collectAsState()
-    val editLutRecipeParams by viewModel.editLutRecipeParams.collectAsState()
-    val editPhotoRecipeParams by viewModel.editPhotoRecipeParams.collectAsState()
-    val editLutConfig = viewModel.editLutConfig
+    val editLook by viewModel.editLook.collectAsState()
+    val editLutId = editLook.lutId
+    val effectiveRecipe = editLook.recipe
+    val activeColorMatchReferenceId by produceState<String?>(null, editLutId) {
+        value = viewModel.aiColorMatchReferenceId(editLutId)
+    }
     val availableLuts = viewModel.selectableEditLuts
     val videoSourceProfile = viewModel.editVideoSourceProfile
     val lutSwipeState = rememberLutSwipeState()
     val density = LocalDensity.current
     val showPaymentDialog = viewModel.showPaymentDialog
-    val isPurchased by viewModel.isPurchased.collectAsState()
-    val categoryOrder by viewModel.categoryOrder.collectAsState()
+    val categoryOrder by preferenceValue { it.categoryOrder }
     val hasCopiedEditSettings by viewModel.hasCopiedEditSettings.collectAsState()
 
     var isSaving by remember { mutableStateOf(false) }
     var isLoadingPreview by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
+    val defaultPresetName = stringResource(R.string.preset_new_preset_default)
     var showImageHistogram by remember { mutableStateOf(false) }
     val frameScrollState = rememberLazyListState()
     var showBaselineLutEditSheet by remember { mutableStateOf(false) }
@@ -267,7 +302,6 @@ fun GalleryEditScreen(
     val editNoiseReduction by viewModel.editNoiseReduction.collectAsState()
     val editChromaNoiseReduction by viewModel.editChromaNoiseReduction.collectAsState()
     val editRawExposureCompensation by viewModel.editRawExposureCompensation.collectAsState()
-    val editRawAutoExposure by viewModel.editRawAutoExposure.collectAsState()
     val editRawHighlightsAdjustment by viewModel.editRawHighlightsAdjustment.collectAsState()
     val editRawShadowsAdjustment by viewModel.editRawShadowsAdjustment.collectAsState()
     val editRawBlackPointCorrection by viewModel.editRawBlackPointCorrection.collectAsState()
@@ -292,14 +326,13 @@ fun GalleryEditScreen(
     val editRawSpectralFilmStock by viewModel.editRawSpectralFilmStock.collectAsState()
     val editRawSpectralFilmPrint by viewModel.editRawSpectralFilmPrint.collectAsState()
     val editRawFotufilmDocument by viewModel.editRawFotufilmDocument.collectAsState()
-    val editRawSpectralFilmCDensityGain by viewModel.editRawSpectralFilmCDensityGain.collectAsState()
-    val editRawSpectralFilmMDensityGain by viewModel.editRawSpectralFilmMDensityGain.collectAsState()
-    val editRawSpectralFilmYDensityGain by viewModel.editRawSpectralFilmYDensityGain.collectAsState()
+    val editRawSpectralFilmTuning by viewModel.editRawSpectralFilmTuning.collectAsState()
     val availableDcps = viewModel.availableDcps
     
     val editComputationalAperture by viewModel.editComputationalAperture.collectAsState()
     val editBokehStyle by viewModel.editBokehStyle.collectAsState()
     val isBokehProcessing by viewModel.isBokehProcessing.collectAsState()
+    val isPhotonDenoising by viewModel.isPhotonDenoising.collectAsState()
     val editFocusX by viewModel.editFocusPointX.collectAsState()
     val editFocusY by viewModel.editFocusPointY.collectAsState()
 
@@ -309,7 +342,7 @@ fun GalleryEditScreen(
     val editStraightenDegrees by viewModel.editStraightenDegrees.collectAsState()
     val editMirrorHorizontal by viewModel.editMirrorHorizontal.collectAsState()
 
-    val editAiDenoiseStrength by viewModel.editAiDenoiseStrength.collectAsState()
+    val editAiDenoiseEnabled by viewModel.editAiDenoiseEnabled.collectAsState()
 
     val isRaw = editSourcePhoto?.let { viewModel.isRaw(it.id) } ?: false
     val refreshKey = editSourcePhoto?.id?.let { viewModel.photoRefreshKeys[it] } ?: 0L
@@ -380,7 +413,8 @@ fun GalleryEditScreen(
     // 编辑标签页状态
     var editTab by remember { mutableIntStateOf(EDIT_TAB_LUT) }
     var areEditControlsHidden by remember { mutableStateOf(false) }
-    var isZoomed by remember { mutableStateOf(false) }
+    val previewZoom = remember { mutableFloatStateOf(1f) }
+    val isZoomed by remember { derivedStateOf { previewZoom.floatValue > 1.01f } }
     val editTabsScrollState = rememberScrollState()
     val editPanelScrollState = rememberScrollState()
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -404,20 +438,19 @@ fun GalleryEditScreen(
     fun currentPreviewSignature(fast: Boolean = false): PreviewRenderSignature? {
         val photo = editSourcePhoto ?: return null
         val rawDevelopIsBaked = isRaw
+        val look = editLook
         return PreviewRenderSignature(
             photoId = photo.id,
             refreshKey = refreshKey,
-            editLutId = editLutId,
-            editPhotoRecipeParams = editPhotoRecipeParams,
-            editLutRecipeParams = editLutRecipeParams,
-            editLutConfig = editLutConfig,
+            editLutId = look.lutId,
+            recipeParams = look.recipe,
             editFrameId = editFrameId,
             editFrameCustomProperties = editFrameCustomProperties.toMap(),
             editSharpening = if (rawDevelopIsBaked) 0f else editSharpening,
-            editNoiseReduction = if (fast || rawDevelopIsBaked) 0f else editNoiseReduction,
-            editChromaNoiseReduction = if (fast || rawDevelopIsBaked) 0f else editChromaNoiseReduction,
+            // 降噪烘焙在底图里（RAW 开发 / JPG 降噪基底），松手后通过 refreshKey 刷新。
+            editNoiseReduction = 0f,
+            editChromaNoiseReduction = 0f,
             editRawExposureCompensation = if (fast || rawDevelopIsBaked) 0f else editRawExposureCompensation,
-            editRawAutoExposure = if (fast || rawDevelopIsBaked) false else editRawAutoExposure,
             editRawHighlightsAdjustment = if (fast || rawDevelopIsBaked) 0f else editRawHighlightsAdjustment,
             editRawShadowsAdjustment = if (fast || rawDevelopIsBaked) 0f else editRawShadowsAdjustment,
             editRawBlackPointCorrection = if (fast || rawDevelopIsBaked) 0f else editRawBlackPointCorrection,
@@ -606,6 +639,32 @@ fun GalleryEditScreen(
     }
     val currentEditSourcePhoto = editSourcePhoto ?: currentPhoto
     val currentEditMetadata = currentEditSourcePhoto.metadata ?: viewModel.currentMediaMetadata
+    val aiDenoiseModelState by remember(context.applicationContext) {
+        AiDenoiseModelManager.observe(context)
+    }.collectAsState()
+    // AI denoise was requested while its model is missing; applied once the model is installed.
+    var pendingAiDenoise by remember { mutableStateOf(false) }
+    val showAiDenoiseFailure = {
+        Toast.makeText(context, context.getString(R.string.ai_denoise_failed), Toast.LENGTH_SHORT).show()
+    }
+    val startAiDenoise = {
+        viewModel.applyAiDenoise(photo = currentEditSourcePhoto) { success ->
+            if (!success) {
+                viewModel.revertAiDenoiseEnabled()
+                showAiDenoiseFailure()
+            }
+        }
+    }
+    LaunchedEffect(isPurchased, aiDenoiseModelState, pendingAiDenoise) {
+        if (!pendingAiDenoise) return@LaunchedEffect
+        if (!isPurchased) {
+            pendingAiDenoise = false
+            viewModel.revertAiDenoiseEnabled()
+        } else if (aiDenoiseModelState is HfModelState.Ready) {
+            pendingAiDenoise = false
+            startAiDenoise()
+        }
+    }
     val isImportedRaw = currentEditMetadata?.isImported == true && isRaw
 
     val previewSourceWidth = previewBitmap?.width?.takeIf { it > 0 }
@@ -618,39 +677,21 @@ fun GalleryEditScreen(
         0
     }
     val visibleTopBarHeightPx = if (areEditControlsHidden) 0 else topBarHeightPx
-    val targetPreviewOffsetYPx = if (
-        viewportSize != IntSize.Zero &&
-        previewSourceWidth != null &&
-        previewSourceHeight != null
-    ) {
-        val viewportWidth = viewportSize.width.toFloat()
-        val viewportHeight = viewportSize.height.toFloat()
+    val allowZoomOutBelowFit = shouldShowEditPanel && !areEditControlsHidden && editTab != EDIT_TAB_CROP
+    val viewportHeight = viewportSize.height.toFloat()
+    val previewHeightAtFit = if (previewSourceWidth != null && previewSourceHeight != null) {
         val sourceAspectRatio = previewSourceWidth.toFloat() / previewSourceHeight.toFloat()
-        val viewportAspectRatio = viewportWidth / viewportHeight
-        val displayedPhotoHeight = if (sourceAspectRatio > viewportAspectRatio) {
-            viewportWidth / sourceAspectRatio
-        } else {
-            viewportHeight
-        }
-        val remainingTop = visibleTopBarHeightPx.toFloat()
-            .coerceIn(0f, viewportHeight)
-        val remainingBottom = (viewportHeight - visibleEditPanelHeightPx.toFloat())
-            .coerceIn(remainingTop, viewportHeight)
-        val remainingHeight = remainingBottom - remainingTop
-        val targetPhotoTop = if (displayedPhotoHeight <= remainingHeight) {
-            remainingTop + (remainingHeight - displayedPhotoHeight) / 2f
-        } else {
-            (remainingBottom - displayedPhotoHeight).coerceAtLeast(0f)
-        }
-        val fullScreenCenteredPhotoTop = (viewportHeight - displayedPhotoHeight) / 2f
-        targetPhotoTop - fullScreenCenteredPhotoTop
+        (viewportSize.width / sourceAspectRatio).coerceAtMost(viewportHeight)
     } else {
         0f
     }
-    val previewOffsetYPx by animateFloatAsState(
-        targetValue = targetPreviewOffsetYPx,
-        label = "editPreviewVerticalPosition"
+    val targetPreviewTop = visibleTopBarHeightPx.toFloat().coerceAtMost(viewportHeight)
+    val previewTopPx by animateFloatAsState(targetPreviewTop, label = "editPreviewTop")
+    val previewBottomPx by animateFloatAsState(
+        targetValue = (viewportHeight - visibleEditPanelHeightPx).coerceAtLeast(targetPreviewTop),
+        label = "editPreviewBottom",
     )
+    val previewBackdrop = rememberLiquidGlassBackdrop()
 
     var pendingRawPreviewRefresh by remember(currentEditSourcePhoto.id) { mutableStateOf(false) }
     var pendingPhotonPgtmRegeneration by remember(currentEditSourcePhoto.id) { mutableStateOf(false) }
@@ -715,6 +756,7 @@ fun GalleryEditScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { viewportSize = it }
+                .padding(it)
                 .animateContentSize()
         ) {
             // Draggable Floating Reference Photo
@@ -816,7 +858,7 @@ fun GalleryEditScreen(
                                                 .background(Color.Black.copy(alpha = 0.6f))
                                                 .clickable {
                                                     scope.launch {
-                                                        userPreferencesRepository.saveReferencePhotoUrl(null)
+                                                        userPreferencesRepository.update { this.referencePhotoUrl = null }
                                                     }
                                                 },
                                             contentAlignment = Alignment.Center
@@ -910,7 +952,7 @@ fun GalleryEditScreen(
                                         val nextLut = viewModel.peekNextLut()
                                         // 先确认以横向为主，竖向/斜向手势不触发切换
                                         val horizontal = abs(dx) > abs(dy) * 1.5f
-                                        if (horizontal && nextLut != null && nextLut.id != editLutId) {
+                                        if (horizontal && nextLut != null && nextLut.id != (editLook.lutId ?: "none")) {
                                             swipeTracking = true
                                             lutSwipeState.begin(
                                                 width = size.width,
@@ -974,7 +1016,7 @@ fun GalleryEditScreen(
                                                 toggleEditControls()
                                             } else if (
                                                 editTab == EDIT_TAB_DETAIL &&
-                                                viewModel.editComputationalAperture.value != null &&
+                                                viewModel.editComputationalAperture.value?.let { it > 0f } == true &&
                                                 previewBitmap != null
                                             ) {
                                                 val tapPosition = upEvent.changes[0].position
@@ -1026,11 +1068,27 @@ fun GalleryEditScreen(
             ) {
                 val previewMediaModifier = Modifier
                     .fillMaxSize()
+                    .liquidGlassBackdropSource(previewBackdrop)
+                    .background(Color.Black)
                     .offset {
-                        IntOffset(
-                            x = 0,
-                            y = previewOffsetYPx.roundToInt()
-                        )
+                        if (previewHeightAtFit == 0f) return@offset IntOffset.Zero
+
+                        val previewScale = if (currentPhoto.isVideo || editTab == EDIT_TAB_CROP) {
+                            1f
+                        } else {
+                            minOf(previewZoom.floatValue, 1f)
+                        }
+                        val photoHeight = previewHeightAtFit * previewScale
+                        val top = previewTopPx.coerceIn(0f, viewportHeight)
+                        val bottom = previewBottomPx.coerceIn(top, viewportHeight)
+                        val availableHeight = bottom - top
+                        val photoTop = if (photoHeight <= availableHeight) {
+                            top + (availableHeight - photoHeight) / 2f
+                        } else {
+                            (bottom - photoHeight).coerceAtLeast(0f)
+                        }
+                        val centeredPhotoTop = (viewportHeight - photoHeight) / 2f
+                        IntOffset(0, (photoTop - centeredPhotoTop).roundToInt())
                     }
 
                 // 显示预览
@@ -1038,8 +1096,9 @@ fun GalleryEditScreen(
                     if (videoSourceProfile != null) {
                         VideoEditPlayer(
                             photo = currentPhoto,
-                            lutConfig = if (showOrigin) null else editLutConfig,
-                            recipeParams = if (showOrigin) null else (editPhotoRecipeParams ?: editLutRecipeParams),
+                            lutConfig = if (showOrigin) null else editLook.lutConfig,
+                            recipeParams = if (showOrigin) null else effectiveRecipe,
+                            updateLook = showOrigin || !editLook.isLutConfigLoading,
                             sourceLogProfile = videoSourceProfile,
                             modifier = previewMediaModifier
                         )
@@ -1112,10 +1171,9 @@ fun GalleryEditScreen(
                     ZoomableEditImage(
                         previewBitmap = previewBitmap,
                         isLutEditing = editTab == EDIT_TAB_ADJUSTMENTS || isBaselineLutEditSheetVisible,
+                        allowZoomOutBelowFit = allowZoomOutBelowFit,
                         contentDescription = stringResource(R.string.edit),
-                        onZoomChange = {
-                            isZoomed = it
-                        },
+                        onZoomChange = { previewZoom.floatValue = it },
                         modifier = previewMediaModifier
                     )
                 }
@@ -1128,9 +1186,9 @@ fun GalleryEditScreen(
                     )
                 }
 
-                // 虚化处理中提示
+                // 虚化 / 降噪基底处理中提示
                 AnimatedVisibility(
-                    visible = isBokehProcessing && !currentPhoto.isVideo,
+                    visible = (isBokehProcessing || isPhotonDenoising) && !currentPhoto.isVideo,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -1150,7 +1208,10 @@ fun GalleryEditScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.gallery_bokeh_processing),
+                            text = stringResource(
+                                if (isBokehProcessing) R.string.gallery_bokeh_processing
+                                else R.string.gallery_denoise_processing
+                            ),
                             color = Color.White,
                             fontSize = 13.sp
                         )
@@ -1235,7 +1296,8 @@ fun GalleryEditScreen(
                                         // edit setting or enabling HDR reuses the embedded map.
                                         requestRawPreviewRefresh(
                                             showResultToast = true,
-                                            forceRegeneratePhotonPgtm = editRawToneMappingParameters.usePhotonHdr,
+                                            forceRegeneratePhotonPgtm = editRawToneMappingParameters.usePhotonHdr ||
+                                                editRawToneMappingParameters.useQualcommAdrc,
                                         )
                                     },
                                     enabled = !isRefreshingRawPreview
@@ -1353,6 +1415,25 @@ fun GalleryEditScreen(
                                             )
                                         }
                                     )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.save_as_preset)) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            cameraViewModel.draftPreset =
+                                                viewModel.createPresetFromCurrentEdit(
+                                                    cameraViewModel.prepareCurrentSettingsPresetDraft(
+                                                        defaultPresetName
+                                                    )
+                                                )
+                                            onCreatePresetClick()
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = AppIcons.Bookmark,
+                                                contentDescription = null
+                                            )
+                                        }
+                                    )
                                 }
                             }
                         },
@@ -1371,654 +1452,608 @@ fun GalleryEditScreen(
                 exit = slideOutVertically(targetOffsetY = { it }) + shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
-                Surface(
-                    color = Color.Transparent,
-                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                LiquidGlassSurface(
+                    backdrop = previewBackdrop,
+                    cornerRadius = EditPanelCornerRadius,
+                    openBottomEdge = true,
+                    style = EditPanelGlassStyle,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = EditPanelMaxHeight)
                         .onSizeChanged { editPanelHeightPx = it.height }
+                        .clip(EditPanelShape)
                 ) {
                     Column(
                         modifier = Modifier
                             .navigationBarsPadding()
                             .padding(bottom = if (areEditControlsHidden) 4.dp else 16.dp)
                     ) {
-                        val editPanelToggleDescription = stringResource(
-                            if (areEditControlsHidden) {
-                                R.string.edit_panel_expand
-                            } else {
-                                R.string.edit_panel_minimize
-                            }
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(44.dp)
-                                .clickable(
-                                    onClickLabel = editPanelToggleDescription
-                                ) {
-                                    toggleEditControls()
+                        EditPanelHeader(
+                            collapsed = areEditControlsHidden,
+                            selectedTab = editTab,
+                            isVideo = currentPhoto.isVideo,
+                            isRaw = isRaw,
+                            scrollState = editTabsScrollState,
+                            onTabSelected = { tab ->
+                                if (tab == EDIT_TAB_CROP && editTab != EDIT_TAB_CROP) {
+                                    cropPreviewBitmap = null
                                 }
-                                .padding(horizontal = 16.dp)
-                        ) {
-                            if (areEditControlsHidden) {
-                                Text(
-                                    text = stringResource(R.string.edit_panel_title),
-                                    color = Color.White.copy(alpha = 0.82f),
-                                    fontSize = 14.sp,
-                                    modifier = Modifier
-                                        .align(Alignment.CenterStart)
-                                        .padding(start = 4.dp)
-                                )
-                            }
-                            Icon(
-                                imageVector = if (areEditControlsHidden) {
-                                    AppIcons.ExpandLess
-                                } else {
-                                    AppIcons.ExpandMore
-                                },
-                                contentDescription = editPanelToggleDescription,
-                                tint = Color.White.copy(alpha = 0.82f),
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .padding(end = 4.dp)
-                                    .size(24.dp)
-                            )
-                        }
+                                editTab = tab
+                            },
+                            onToggle = ::toggleEditControls,
+                        )
 
                         AnimatedVisibility(
                             visible = !areEditControlsHidden,
                             enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
                             exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()
                         ) {
-                            Column {
-                                // 标签页切换
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp)
-                                        .horizontalScroll(editTabsScrollState),
-                                    horizontalArrangement = Arrangement.spacedBy(24.dp)
-                                ) {
-                                    TabItem(
-                                        title = stringResource(R.string.filter),
-                                        isSelected = editTab == EDIT_TAB_LUT,
-                                        onClick = { editTab = EDIT_TAB_LUT }
-                                    )
-                                    if (!currentPhoto.isVideo) {
-                                        TabItem(
-                                            title = stringResource(R.string.frame),
-                                            isSelected = editTab == EDIT_TAB_FRAME,
-                                            onClick = { editTab = EDIT_TAB_FRAME }
-                                        )
-                                    }
-                                    TabItem(
-                                        title = stringResource(R.string.edit),
-                                        isSelected = editTab == EDIT_TAB_ADJUSTMENTS,
-                                        onClick = { editTab = EDIT_TAB_ADJUSTMENTS }
-                                    )
-                                    TabItem(
-                                        title = stringResource(R.string.recipe_tab_post),
-                                        isSelected = editTab == EDIT_TAB_DETAIL,
-                                        onClick = { editTab = EDIT_TAB_DETAIL }
-                                    )
-                                    if (isRaw) {
-                                        TabItem(
-                                            title = "RAW",
-                                            isSelected = editTab == EDIT_TAB_RAW,
-                                            onClick = { editTab = EDIT_TAB_RAW }
-                                        )
-                                    }
-                                    if (!currentPhoto.isVideo) {
-                                        TabItem(
-                                        title = stringResource(R.string.crop),
-                                        isSelected = editTab == EDIT_TAB_CROP,
-                                        onClick = {
-                                            cropPreviewBitmap = null
-                                            editTab = EDIT_TAB_CROP
-                                        }
-                                        )
-                                    }
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .heightIn(max = 550.dp)
-                                        .padding(
-                                            horizontal = if (editTab == EDIT_TAB_ADJUSTMENTS) {
-                                                0.dp
-                                            } else {
-                                                16.dp
-                                            }
-                                        )
-                                        .verticalScroll(editPanelScrollState)
-                                ) {
-                                    when (editTab) {
-                                        EDIT_TAB_LUT -> {
-                                            Spacer(modifier = Modifier.height(16.dp))
-                                            if (currentPhoto.isVideo && videoSourceProfile != null) {
-                                                VideoSourceLogSelector(
-                                                    profile = videoSourceProfile,
-                                                    detectedFromFile = viewModel.editVideoProfileDetected,
-                                                    onProfileSelected = viewModel::selectEditVideoSourceProfile,
-                                                )
-                                            }
-                                            val effectiveRecipe =
-                                                editPhotoRecipeParams ?: editLutRecipeParams
-                                            LutSelector(
-                                                availableLuts = availableLuts,
-                                                currentLutId = editLutId,
-                                                thumbnail = thumbnailBitmap.takeUnless { videoSourceProfile?.isEnabled == true },
-                                                onLutSelected = { viewModel.setEditLut(it) },
-                                                onManageClick = { onFilterManagementClick(it) },
-                                                categoryOrder = categoryOrder,
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-
-                                            Spacer(modifier = Modifier.height(8.dp))
-                                            LutIntensitySlider(
-                                                intensity = effectiveRecipe.lutIntensity,
-                                                onIntensityChange = { intensity ->
-                                                    viewModel.setPhotoRecipeParams(
-                                                        RecipeParam.LUT_INTENSITY.setValue(
-                                                            effectiveRecipe,
-                                                            intensity
-                                                        )
-                                                    )
-                                                },
-                                                enabled = editLutId != null,
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
-                                        EDIT_TAB_FRAME -> {
-                                            Spacer(modifier = Modifier.height(16.dp))
-
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = stringResource(R.string.frame),
-                                                    color = Color.White,
-                                                    fontSize = 16.sp
-                                                )
-
-                                                val currentFrame = availableFrames.find {
-                                                    it.id == editFrameId
-                                                }
-                                                if (currentFrame?.isEditable == true) {
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .height(28.dp)
-                                                            .clip(RoundedCornerShape(14.dp))
-                                                            .background(Color.White.copy(alpha = 0.1f))
-                                                            .clickable {
-                                                                onOpenFrameEditor(currentFrame.id)
-                                                            }
-                                                            .padding(horizontal = 9.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = AppIcons.Tune,
-                                                            contentDescription = null,
-                                                            tint = AccentColor,
-                                                            modifier = Modifier.size(14.dp)
-                                                        )
-                                                        Text(
-                                                            text = stringResource(R.string.edit),
-                                                            color = Color.White,
-                                                            fontSize = 10.sp
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            Spacer(modifier = Modifier.height(8.dp))
-                                            LazyRow(
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                                state = frameScrollState
-                                            ) {
-                                                item {
-                                                    FrameOption(
-                                                        name = stringResource(R.string.none),
-                                                        isSelected = editFrameId == null,
-                                                        onClick = { viewModel.setEditFrame(null) }
-                                                    )
-                                                }
-                                                items(availableFrames) { frame ->
-                                                    FrameOption(
-                                                        name = frame.name,
-                                                        isSelected = editFrameId == frame.id,
-                                                        isCustom = !frame.isBuiltIn,
-                                                        isEditable = frame.isEditable,
-                                                        onClick = {
-                                                            if (editFrameId == frame.id) {
-                                                                if (frame.isEditable) {
-                                                                    onOpenFrameEditor(frame.id)
-                                                                }
-                                                            } else {
-                                                                viewModel.setEditFrame(frame.id)
-                                                            }
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-                                EDIT_TAB_ADJUSTMENTS -> {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    val effectiveRecipe = editPhotoRecipeParams ?: editLutRecipeParams
-                                    val applyEffectsToVideo by viewModel.editApplyEffectsToVideo.collectAsState()
-
-                                    ColorRecipePanel(
-                                        currentParams = effectiveRecipe,
-                                        onParamChange = { param, value ->
-                                            viewModel.setPhotoRecipeParams(
-                                                param.setValue(effectiveRecipe, value)
-                                            )
-                                        },
-                                        onParamsChange = { params ->
-                                            viewModel.setPhotoRecipeParams(
-                                                params
-                                            )
-                                        },
-                                        onRemarksChange = { remarks ->
-                                            viewModel.setPhotoRecipeParams(
-                                                effectiveRecipe.copy(remarks = remarks)
-                                            )
-                                        },
-                                        onCurveChange = { channel, points ->
-                                            val updated = when (channel) {
-                                                CurveChannel.MASTER -> effectiveRecipe.copy(masterCurvePoints = points)
-                                                CurveChannel.RED -> effectiveRecipe.copy(redCurvePoints = points)
-                                                CurveChannel.GREEN -> effectiveRecipe.copy(greenCurvePoints = points)
-                                                CurveChannel.BLUE -> effectiveRecipe.copy(blueCurvePoints = points)
-                                            }
-                                            viewModel.setPhotoRecipeParams(
-                                                updated
-                                            )
-                                        },
-                                        imageHistogram = imageHistogram,
-                                        currentEffects = effectiveRecipe.toEffectParams(),
-                                        onEffectsChange = { effects ->
-                                            val latestRecipe = viewModel.editPhotoRecipeParams.value
-                                                ?: viewModel.editLutRecipeParams.value
-                                            viewModel.setPhotoRecipeParams(
-                                                effects.applyTo(latestRecipe)
-                                            )
-                                        },
-                                        headerControls = if (
-                                            editLutId != null || currentPhoto.isMotionPhoto
-                                        ) {
-                                            {
-                                                Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    if (editLutId != null) {
-                                                        CompactToggleChip(
-                                                            title = stringResource(
-                                                                R.string.edit_sync_lut_recipe
-                                                            ),
-                                                            checked = syncAdjustmentsToLut,
-                                                            onCheckedChange = viewModel::setSyncAdjustmentsToLut
-                                                        )
-                                                    }
-
-                                                    if (currentPhoto.isMotionPhoto) {
-                                                        CompactToggleChip(
-                                                            title = stringResource(
-                                                                R.string.settings_use_live_photo
-                                                            ),
-                                                            checked = applyEffectsToVideo,
-                                                            onCheckedChange = {
-                                                                viewModel.setApplyEffectsToVideo(it)
-                                                            }
-                                                        )
-                                                    }
-                                                }
-                                            }
+                            Column(
+                                modifier = Modifier
+                                    .padding(
+                                        horizontal = if (editTab == EDIT_TAB_ADJUSTMENTS) {
+                                            0.dp
                                         } else {
-                                            null
-                                        },
-                                        modifier = Modifier.fillMaxWidth()
+                                            16.dp
+                                        }
                                     )
-                                }
-                                EDIT_TAB_DETAIL -> {
-                                    Spacer(modifier = Modifier.height(16.dp))
-                                    if (!currentPhoto.isVideo) {
-                                        val isDnCNNDenoising by viewModel.isAiDenoising.collectAsState()
-                                        val dnCNNProgress by viewModel.aiDenoiseProgress.collectAsState()
+                                    .verticalScroll(editPanelScrollState)
+                            ) {
+                                when (editTab) {
+                                    EDIT_TAB_LUT -> {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        if (currentPhoto.isVideo && videoSourceProfile != null) {
+                                            VideoSourceLogSelector(
+                                                profile = videoSourceProfile,
+                                                detectedFromFile = viewModel.editVideoProfileDetected,
+                                                onProfileSelected = viewModel::selectEditVideoSourceProfile,
+                                            )
+                                        }
+                                        LutSelector(
+                                            availableLuts = availableLuts,
+                                            currentLutId = editLutId ?: "none",
+                                            thumbnail = thumbnailBitmap.takeUnless { videoSourceProfile?.isEnabled == true },
+                                            onLutSelected = { viewModel.setEditLut(it) },
+                                            onManageClick = { onFilterManagementClick(it) },
+                                            categoryOrder = categoryOrder,
+                                            showHorizontalHeader = false,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        if (!currentPhoto.isVideo) {
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            AiColorMatchRow(
+                                                active = PhotoColorMatch.isId(editLutId),
+                                                activeReferenceId = activeColorMatchReferenceId
+                                                    .takeIf { PhotoColorMatch.isId(editLutId) },
+                                                references = colorMatchReferences,
+                                                enabled = !isAiColorMatching,
+                                                onAddReference = {
+                                                    if (viewModel.requireEditPurchase()) {
+                                                        colorMatchReferenceLauncher.launch(
+                                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                        )
+                                                    }
+                                                },
+                                                onReuseReference = {
+                                                    if (viewModel.requireEditPurchase()) {
+                                                        pendingColorMatchReference =
+                                                            ColorMatchReferenceStore.Source.Saved(it)
+                                                    }
+                                                },
+                                                onDeleteReference = { colorMatchReferenceToDelete = it },
+                                                onRemove = { viewModel.setEditLut(null) },
+                                            )
+                                        }
 
-                                        SliderSettingItem(
-                                            title = stringResource(R.string.ai_denoise_title),
-                                            description = if (isDnCNNDenoising) stringResource(
-                                                R.string.ai_denoise_processing,
-                                                dnCNNProgress * 100
-                                            ) else stringResource(R.string.ai_denoise_description),
-                                            value = editAiDenoiseStrength,
-                                            valueRange = 0f..1f,
-                                            onValueChange = { viewModel.setAiDenoiseStrength(it) },
-                                            onValueChangeFinished = {
-                                                if (isDnCNNDenoising) return@SliderSettingItem
-                                                if (editAiDenoiseStrength > 0.01f) {
-                                                    viewModel.applyDnCNNDenoise(
-                                                        photo = currentEditSourcePhoto,
-                                                        strength = editAiDenoiseStrength,
-                                                        onComplete = { success ->
-                                                            if (!success) {
-                                                                Toast.makeText(
-                                                                    context,
-                                                                    context.getString(R.string.ai_denoise_failed),
-                                                                    Toast.LENGTH_SHORT
-                                                                ).show()
-                                                            }
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        LutIntensitySlider(
+                                            intensity = effectiveRecipe.lutIntensity,
+                                            onIntensityChange = { intensity ->
+                                                viewModel.updatePhotoRecipeParams { current ->
+                                                    RecipeParam.LUT_INTENSITY.setValue(current, intensity)
+                                                }
+                                            },
+                                            enabled = editLutId != null,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    EDIT_TAB_FRAME -> {
+                                        Spacer(modifier = Modifier.height(16.dp))
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.frame),
+                                                color = Color.White,
+                                                fontSize = 16.sp
+                                            )
+
+                                            val currentFrame = availableFrames.find {
+                                                it.id == editFrameId
+                                            }
+                                            if (currentFrame?.isEditable == true) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .height(28.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(Color.White.copy(alpha = 0.1f))
+                                                        .clickable {
+                                                            onOpenFrameEditor(currentFrame.id)
                                                         }
+                                                        .padding(horizontal = 9.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = AppIcons.Tune,
+                                                        contentDescription = null,
+                                                        tint = AccentColor,
+                                                        modifier = Modifier.size(14.dp)
                                                     )
-                                                } else {
-                                                    viewModel.resetDnCNNDenoise(
-                                                        photo = currentEditSourcePhoto,
-                                                        onComplete = { success ->
-                                                            if (!success) {
-                                                                Toast.makeText(
-                                                                    context,
-                                                                    context.getString(R.string.ai_denoise_failed),
-                                                                    Toast.LENGTH_SHORT
-                                                                ).show()
-                                                            }
-                                                        }
+                                                    Text(
+                                                        text = stringResource(R.string.edit),
+                                                        color = Color.White,
+                                                        fontSize = 10.sp
                                                     )
                                                 }
                                             }
-                                        )
+                                        }
+
                                         Spacer(modifier = Modifier.height(8.dp))
-                                        // 细节处理调整 (锐化, 降噪, 杂色降噪)
-                                        val aperture = editComputationalAperture
-                                        ApertureScaleSettingItem(
-                                            title = stringResource(
-                                                R.string.gallery_large_aperture_blur_title
-                                            ),
-                                            description = stringResource(
-                                                R.string.gallery_large_aperture_blur_description
-                                            ),
-                                            value = editComputationalAperture
-                                                ?: DEFAULT_COMPUTATIONAL_APERTURE,
-                                            onValueChange = { viewModel.setComputationalAperture(it) },
-                                            toggleValue = isDepthModelInstalled &&
-                                                aperture != null &&
-                                                aperture > 0f,
-                                            enabled = isDepthModelInstalled &&
-                                                aperture != null &&
-                                                aperture > 0f,
-                                            onToggleChange = { checked ->
-                                                if (checked) {
-                                                    val requestedAperture = aperture
-                                                        ?.takeIf { it > 0f }
-                                                        ?: DEFAULT_COMPUTATIONAL_APERTURE
-                                                    if (isDepthModelInstalled) {
-                                                        viewModel.setComputationalAperture(requestedAperture)
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            state = frameScrollState
+                                        ) {
+                                            item {
+                                                FrameOption(
+                                                    name = stringResource(R.string.none),
+                                                    isSelected = editFrameId == null,
+                                                    onClick = { viewModel.setEditFrame(null) }
+                                                )
+                                            }
+                                            items(availableFrames) { frame ->
+                                                FrameOption(
+                                                    name = frame.name,
+                                                    isSelected = editFrameId == frame.id,
+                                                    isCustom = !frame.isBuiltIn,
+                                                    isEditable = frame.isEditable,
+                                                    onClick = {
+                                                        if (editFrameId == frame.id) {
+                                                            if (frame.isEditable) {
+                                                                onOpenFrameEditor(frame.id)
+                                                            }
+                                                        } else {
+                                                            viewModel.setEditFrame(frame.id)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    EDIT_TAB_ADJUSTMENTS -> {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        val applyEffectsToVideo by viewModel.editApplyEffectsToVideo.collectAsState()
+                                        val canSyncAdjustmentsToLut = editLutId != null && !PhotoColorMatch.isId(editLutId)
+
+                                        ColorRecipePanel(
+                                            currentParams = effectiveRecipe,
+                                            onParamChange = { param, value ->
+                                                viewModel.updatePhotoRecipeParams { current ->
+                                                    param.setValue(current, value)
+                                                }
+                                            },
+                                            onParamsChange = { params ->
+                                                viewModel.updatePhotoRecipeParams(displayed = effectiveRecipe, params = params)
+                                            },
+                                            onRemarksChange = { remarks ->
+                                                viewModel.updatePhotoRecipeParams { current ->
+                                                    current.copy(remarks = remarks)
+                                                }
+                                            },
+                                            onCurveChange = { channel, points ->
+                                                viewModel.updatePhotoRecipeParams { current ->
+                                                    when (channel) {
+                                                        CurveChannel.MASTER -> current.copy(masterCurvePoints = points)
+                                                        CurveChannel.RED -> current.copy(redCurvePoints = points)
+                                                        CurveChannel.GREEN -> current.copy(greenCurvePoints = points)
+                                                        CurveChannel.BLUE -> current.copy(blueCurvePoints = points)
+                                                    }
+                                                }
+                                            },
+                                            onResetAll = viewModel::resetPhotoRecipeParams,
+                                            imageHistogram = imageHistogram,
+                                            currentEffects = effectiveRecipe.toEffectParams(),
+                                            onEffectsChange = { effects ->
+                                                viewModel.updatePhotoRecipeParams(
+                                                    displayed = effectiveRecipe,
+                                                    params = effects.applyTo(effectiveRecipe)
+                                                )
+                                            },
+                                            headerControls = if (
+                                                canSyncAdjustmentsToLut || currentPhoto.isMotionPhoto
+                                            ) {
+                                                {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        if (canSyncAdjustmentsToLut) {
+                                                            CompactToggleChip(
+                                                                title = stringResource(
+                                                                    R.string.edit_sync_lut_recipe
+                                                                ),
+                                                                checked = syncAdjustmentsToLut,
+                                                                onCheckedChange = viewModel::setSyncAdjustmentsToLut
+                                                            )
+                                                        }
+
+                                                        if (currentPhoto.isMotionPhoto) {
+                                                            CompactToggleChip(
+                                                                title = stringResource(
+                                                                    R.string.settings_use_live_photo
+                                                                ),
+                                                                checked = applyEffectsToVideo,
+                                                                onCheckedChange = {
+                                                                    viewModel.setApplyEffectsToVideo(it)
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            containerColor = Color.Transparent,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    EDIT_TAB_DETAIL -> {
+                                        Spacer(modifier = Modifier.height(16.dp))
+                                        if (!currentPhoto.isVideo) {
+                                            val isAiDenoising by viewModel.isAiDenoising.collectAsState()
+                                            val aiDenoiseProgress by viewModel.aiDenoiseProgress.collectAsState()
+
+                                            SwitchSettingItem(
+                                                title = stringResource(R.string.ai_denoise_title),
+                                                description = if (isAiDenoising) stringResource(
+                                                    R.string.ai_denoise_processing,
+                                                    aiDenoiseProgress * 100
+                                                ) else stringResource(R.string.ai_denoise_description),
+                                                checked = editAiDenoiseEnabled,
+                                                isVip = true,
+                                                onCheckedChange = { enabled ->
+                                                    if (isAiDenoising) return@SwitchSettingItem
+                                                    if (enabled && !viewModel.requireEditPurchase()) {
+                                                        return@SwitchSettingItem
+                                                    }
+                                                    viewModel.setAiDenoiseEnabled(enabled)
+                                                    if (enabled) {
+                                                        if (AiDenoiseModelManager.isInstalled(context)) {
+                                                            startAiDenoise()
+                                                        } else {
+                                                            pendingAiDenoise = true
+                                                        }
                                                     } else {
-                                                        pendingVirtualAperture = requestedAperture
-                                                        showDepthModelDownloadDialog = true
+                                                        viewModel.resetAiDenoise(photo = currentEditSourcePhoto) { success ->
+                                                            if (!success) {
+                                                                viewModel.revertAiDenoiseEnabled()
+                                                                showAiDenoiseFailure()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            // 细节处理调整 (锐化, 降噪, 杂色降噪)
+                                            val aperture = editComputationalAperture
+                                            val bokehEnabled = aperture != null && aperture > 0f
+                                            val canAdjustBokeh = isPurchased && isDepthModelInstalled && bokehEnabled
+                                            ApertureScaleSettingItem(
+                                                title = stringResource(
+                                                    R.string.gallery_large_aperture_blur_title
+                                                ),
+                                                description = stringResource(
+                                                    R.string.gallery_large_aperture_blur_description
+                                                ),
+                                                value = aperture ?: DEFAULT_COMPUTATIONAL_APERTURE,
+                                                onValueChange = viewModel::setComputationalAperture,
+                                                toggleValue = bokehEnabled,
+                                                enabled = canAdjustBokeh,
+                                                isVip = true,
+                                                onToggleChange = { checked ->
+                                                    if (checked) {
+                                                        if (!viewModel.requireEditPurchase()) {
+                                                            return@ApertureScaleSettingItem
+                                                        }
+                                                        val requestedAperture = aperture
+                                                            ?.takeIf { it > 0f }
+                                                            ?: DEFAULT_COMPUTATIONAL_APERTURE
+                                                        if (isDepthModelInstalled) {
+                                                            viewModel.setComputationalAperture(requestedAperture)
+                                                        } else {
+                                                            pendingVirtualAperture = requestedAperture
+                                                        }
+                                                    } else {
+                                                        viewModel.setComputationalAperture(null)
+                                                    }
+                                                }
+                                            )
+                                            if (canAdjustBokeh) {
+                                                BokehStyleSelector(
+                                                    selectedStyle = editBokehStyle,
+                                                    onStyleSelected = viewModel::setBokehStyle,
+                                                )
+                                            }
+                                        }
+                                        SliderSettingItem(
+                                            title = stringResource(R.string.settings_noise_reduction),
+                                            value = editNoiseReduction,
+                                            valueRange = DenoiseStrength.valueRange,
+                                            resetValue = 0f,
+                                            onValueChange = { viewModel.setNoiseReduction(it) },
+                                            onValueChangeFinished = {
+                                                if (viewModel.hasAppliedAiDenoise()) {
+                                                    // Luma noise reduction runs on the AI output.
+                                                    if (isRaw) {
+                                                        viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) { success ->
+                                                            if (success) viewModel.refreshPhotonDenoiseBase(currentEditSourcePhoto)
+                                                        }
+                                                    } else {
+                                                        viewModel.refreshPhotonDenoiseBase(currentEditSourcePhoto)
+                                                    }
+                                                } else if (isRaw) {
+                                                    viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) { success ->
+                                                        if (success) requestRawPreviewRefresh()
                                                     }
                                                 } else {
-                                                    viewModel.setComputationalAperture(null)
+                                                    viewModel.refreshPhotonDenoiseBase(currentEditSourcePhoto)
                                                 }
                                             }
                                         )
-                                        if (
-                                            isDepthModelInstalled &&
-                                            aperture != null &&
-                                            aperture > 0f
-                                        ) {
-                                            BokehStyleSelector(
-                                                selectedStyle = editBokehStyle,
-                                                onStyleSelected = viewModel::setBokehStyle,
-                                            )
-                                        }
+                                        SliderSettingItem(
+                                            title = stringResource(R.string.settings_chroma_noise_reduction),
+                                            value = editChromaNoiseReduction,
+                                            valueRange = DenoiseStrength.valueRange,
+                                            resetValue = 0f,
+                                            enabled = isPurchased || !editAiDenoiseEnabled,
+                                            onValueChange = { viewModel.setChromaNoiseReduction(it) },
+                                            onValueChangeFinished = {
+                                                if (viewModel.hasAppliedAiDenoise()) {
+                                                    if (!viewModel.requireEditPurchase()) return@SliderSettingItem
+                                                    // Color noise is reduced before AI denoise: run AI denoise again.
+                                                    if (isRaw) {
+                                                        viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) { success ->
+                                                            if (success) startAiDenoise()
+                                                        }
+                                                    } else {
+                                                        startAiDenoise()
+                                                    }
+                                                } else if (isRaw) {
+                                                    viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) { success ->
+                                                        if (success) requestRawPreviewRefresh()
+                                                    }
+                                                } else {
+                                                    viewModel.refreshPhotonDenoiseBase(currentEditSourcePhoto)
+                                                }
+                                            }
+                                        )
                                     }
-                                    SliderSettingItem(
-                                        title = stringResource(R.string.settings_noise_reduction),
-                                        value = editNoiseReduction,
-                                        valueRange = DenoiseStrength.valueRange,
-                                        resetValue = 0f,
-                                        onValueChange = { viewModel.setNoiseReduction(it) },
-                                        onValueChangeFinished = {
-                                            if (isRaw) {
-                                                viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) { success ->
-                                                    if (success) requestRawPreviewRefresh()
+                                    EDIT_TAB_RAW -> {
+                                        RawEditPanel(
+                                            selectedDcpId = editRawDcpId,
+                                            availableDcps = availableDcps,
+                                            selectedBaselineLutId = editRawBaselineLutId,
+                                            onSelectBaselineLut = { lutId ->
+                                                viewModel.saveRawBaselineLutSelection(currentEditSourcePhoto, lutId) {
+                                                    requestRawPreviewRefresh()
                                                 }
-                                            }
-                                        }
-                                    )
-                                    SliderSettingItem(
-                                        title = stringResource(R.string.settings_chroma_noise_reduction),
-                                        value = editChromaNoiseReduction,
-                                        valueRange = DenoiseStrength.valueRange,
-                                        resetValue = 0f,
-                                        onValueChange = { viewModel.setChromaNoiseReduction(it) },
-                                        onValueChangeFinished = {
-                                            if (isRaw) {
-                                                viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) { success ->
-                                                    if (success) requestRawPreviewRefresh()
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-                                EDIT_TAB_RAW -> {
-                                    RawEditPanel(
-                                        selectedDcpId = editRawDcpId,
-                                        availableDcps = availableDcps,
-                                        selectedBaselineLutId = editRawBaselineLutId,
-                                        onSelectBaselineLut = { lutId ->
-                                            viewModel.saveRawBaselineLutSelection(currentEditSourcePhoto, lutId) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onEditBaselineRecipe = { lutId ->
-                                            baselineLutEditId = lutId
-                                            showBaselineLutEditSheet = true
-                                        },
-                                        availableLuts = availableLuts,
-                                        thumbnail = previewBitmap,
-                                        rawExposureCompensation = editRawExposureCompensation,
-                                        rawAdaptiveExposureMode = RawAdaptiveExposureMode.resolve(
-                                            usePhotonHdr =
-                                                editRawToneMappingParameters.usePhotonHdr,
-                                            useLegacyAutoExposure = editRawAutoExposure,
-                                        ),
-                                        rawHighlightsAdjustment = editRawHighlightsAdjustment,
-                                        rawShadowsAdjustment = editRawShadowsAdjustment,
-                                        rawBlackPointCorrection = editRawBlackPointCorrection,
-                                        rawWhitePointCorrection = editRawWhitePointCorrection,
-                                        rawBlackLevelMode = editRawBlackLevelMode,
-                                        rawCustomBlackLevel = editRawCustomBlackLevel,
-                                        rawWhiteLevelMode = editRawWhiteLevelMode,
-                                        rawCustomWhiteLevel = editRawCustomWhiteLevel,
-                                        rawCfaCorrectionMode = editRawCfaCorrectionMode,
-                                        rawRenderingEngine = editRawColorEngine,
-                                        rawToneMappingParameters = editRawToneMappingParameters,
-                                        spectralFilmSelection = editRawSpectralFilmStock?.let { stock ->
-                                            SpectralFilmSelection(
-                                                id = stock,
-                                                tuning = SpectralFilmTuning(
-                                                    cDensityGain = editRawSpectralFilmCDensityGain,
-                                                    mDensityGain = editRawSpectralFilmMDensityGain,
-                                                    yDensityGain = editRawSpectralFilmYDensityGain
+                                            },
+                                            onEditBaselineRecipe = { lutId ->
+                                                baselineLutEditId = lutId
+                                                showBaselineLutEditSheet = true
+                                            },
+                                            availableLuts = availableLuts,
+                                            thumbnail = previewBitmap,
+                                            rawExposureCompensation = editRawExposureCompensation,
+                                            rawAdaptiveExposureMode = RawAdaptiveExposureMode.resolve(
+                                                usePhotonHdr =
+                                                    editRawToneMappingParameters.usePhotonHdr,
+                                                useQualcommAdrc =
+                                                    editRawToneMappingParameters.useQualcommAdrc,
+                                            ),
+                                            rawHighlightsAdjustment = editRawHighlightsAdjustment,
+                                            rawShadowsAdjustment = editRawShadowsAdjustment,
+                                            rawBlackPointCorrection = editRawBlackPointCorrection,
+                                            rawWhitePointCorrection = editRawWhitePointCorrection,
+                                            rawBlackLevelMode = editRawBlackLevelMode,
+                                            rawCustomBlackLevel = editRawCustomBlackLevel,
+                                            rawWhiteLevelMode = editRawWhiteLevelMode,
+                                            rawCustomWhiteLevel = editRawCustomWhiteLevel,
+                                            rawCfaCorrectionMode = editRawCfaCorrectionMode,
+                                            rawRenderingEngine = editRawColorEngine,
+                                            rawToneMappingParameters = editRawToneMappingParameters,
+                                            spectralFilmSelection = editRawSpectralFilmStock?.let { stock ->
+                                                SpectralFilmSelection(
+                                                    id = stock,
+                                                    tuning = editRawSpectralFilmTuning
                                                 )
-                                            )
-                                        },
-                                        spectralFilmPrint = editRawSpectralFilmPrint,
-                                        onSelectDcp = { dcpId ->
-                                            viewModel.saveRawDcpSelection(currentEditSourcePhoto, dcpId) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onImportDcp = {
-                                            rawDcpLauncher.launch(arrayOf("*/*"))
-                                        },
-                                        onDeleteDcp = { dcp ->
-                                            val isDeletingSelectedDcp = editRawDcpId == dcp.id
-                                            viewModel.deleteRawDcp(currentEditSourcePhoto, dcp.id) { success ->
-                                                Toast.makeText(
-                                                    context,
-                                                    if (success) R.string.raw_dcp_delete_success else R.string.raw_dcp_delete_failed,
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                                if (success && isDeletingSelectedDcp) {
+                                            },
+                                            spectralFilmPrint = editRawSpectralFilmPrint,
+                                            onSelectDcp = { dcpId ->
+                                                viewModel.saveRawDcpSelection(currentEditSourcePhoto, dcpId) {
                                                     requestRawPreviewRefresh()
                                                 }
-                                            }
-                                        },
-                                        hncsFilmCurveMode = editRawHncsFilmCurveMode,
-                                        onHncsFilmCurveModeChange = { mode ->
-                                            viewModel.saveRawHncsFilmCurveMode(
-                                                currentEditSourcePhoto,
-                                                mode
-                                            ) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawExposureCompensationChange = {
-                                            viewModel.saveRawExposureCompensationValue(currentEditSourcePhoto, it)
-                                        },
-                                        onRawExposureCompensationReset = {
-                                            viewModel.resetRawExposureCompensationValue(currentEditSourcePhoto) { success ->
-                                                if (success) requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawAdaptiveExposureModeChange = { mode ->
-                                            viewModel.selectRawAdaptiveExposureModeForEdit(mode)
-                                            viewModel.persistCurrentRawEditMetadata(
-                                                currentEditSourcePhoto
-                                            ) { success ->
-                                                if (success) {
+                                            },
+                                            onImportDcp = {
+                                                rawDcpLauncher.launch(arrayOf("*/*"))
+                                            },
+                                            onDeleteDcp = { dcp ->
+                                                val isDeletingSelectedDcp = editRawDcpId == dcp.id
+                                                viewModel.deleteRawDcp(currentEditSourcePhoto, dcp.id) { success ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (success) R.string.raw_dcp_delete_success else R.string.raw_dcp_delete_failed,
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    if (success && isDeletingSelectedDcp) {
+                                                        requestRawPreviewRefresh()
+                                                    }
+                                                }
+                                            },
+                                            hncsFilmCurveMode = editRawHncsFilmCurveMode,
+                                            onHncsFilmCurveModeChange = { mode ->
+                                                viewModel.saveRawHncsFilmCurveMode(
+                                                    currentEditSourcePhoto,
+                                                    mode
+                                                ) {
                                                     requestRawPreviewRefresh()
                                                 }
-                                            }
-                                        },
-                                        onRawHighlightsAdjustmentChange = {
-                                            viewModel.saveRawHighlightsAdjustmentValue(currentEditSourcePhoto, it)
-                                        },
-                                        onRawShadowsAdjustmentChange = {
-                                            viewModel.saveRawShadowsAdjustmentValue(currentEditSourcePhoto, it)
-                                        },
-                                        onRawBlackPointCorrectionChange = {
-                                            viewModel.saveRawBlackPointCorrectionValue(currentEditSourcePhoto, it)
-                                        },
-                                        onRawWhitePointCorrectionChange = {
-                                            viewModel.saveRawWhitePointCorrectionValue(currentEditSourcePhoto, it)
-                                        },
-                                        onRawBlackLevelModeChange = {
-                                            viewModel.saveRawBlackLevelMode(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawCustomBlackLevelChange = {
-                                            viewModel.saveRawCustomBlackLevel(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawWhiteLevelModeChange = {
-                                            viewModel.saveRawWhiteLevelMode(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawCustomWhiteLevelChange = {
-                                            viewModel.saveRawCustomWhiteLevel(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawCfaCorrectionModeChange = {
-                                            viewModel.saveRawCfaCorrectionMode(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawColorEngineChange = {
-                                            viewModel.saveRawColorEngine(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onRawToneMappingParametersChange = {
-                                            viewModel.saveRawToneMappingParameters(currentEditSourcePhoto, it)
-                                        },
-                                        embeddedDngProfiles = embeddedDngProfileUiState.options,
-                                        selectedEmbeddedDngProfileId = activeEmbeddedDngProfileId,
-                                        onSelectEmbeddedDngProfile = { profile ->
-                                            viewModel.selectRawEmbeddedDngProfileForEdit(
-                                                profileId = profile.id,
-                                                hasProfileGainTableMap =
-                                                    profile.hasProfileGainTableMap,
-                                            )
-                                        },
-                                        onSpectralFilmSelectionChange = {
-                                            viewModel.saveRawSpectralFilmSelection(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onSpectralFilmPrintChange = {
-                                            viewModel.saveRawSpectralFilmPrint(currentEditSourcePhoto, it) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        // The panel ends every Fotufilm change with onAdjustmentEnd, which persists it.
-                                        fotufilmDocument = editRawFotufilmDocument,
-                                        onFotufilmDocumentChange = { viewModel.editRawFotufilmDocument.value = it },
-                                        onAdjustmentStart = { },
-                                        onAdjustmentEnd = {
-                                            viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) {
-                                                requestRawPreviewRefresh()
-                                            }
-                                        },
-                                        onOpenBaselineLutSheet = {
-                                            showRawBaselineLutSelectorSheet = true
-                                        },
-                                        showAdaptiveExposureControl = isImportedRaw,
-                                        showDngMetadataControls = true,
-                                        contentMode = RawEditPanelContentMode.FULL,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    SwitchSettingItem(
-                                        title = stringResource(R.string.settings_raw_lens_shading_correction),
-                                        description = stringResource(R.string.settings_raw_lens_shading_correction_description),
-                                        checked = editRawLensShadingCorrectionEnabled,
-                                        onCheckedChange = { enabled ->
-                                            viewModel.saveRawLensShadingCorrectionEnabled(
-                                                currentEditSourcePhoto,
-                                                enabled
-                                            ) { success ->
-                                                if (success) requestRawPreviewRefresh()
-                                            }
-                                        }
-                                    )
-                                }
-                                EDIT_TAB_CROP -> {
-                                    if (!currentPhoto.isVideo) {
-                                        // 裁剪编辑
-                                        val availablePhotoAspectRatios by cameraViewModel.availablePhotoAspectRatios.collectAsState()
-                                        CropEditPanel(
-                                            selectedOption = editCropAspectOption,
-                                            onOptionSelected = { viewModel.setCropAspectOption(it) },
-                                            straightenDegrees = editStraightenDegrees,
-                                            onStraightenDegreesChanged = {
-                                                viewModel.setStraightenDegrees(it)
                                             },
-                                            isHorizontallyMirrored = editMirrorHorizontal,
-                                            onRotate = {
-                                                cropPreviewBitmap = null
-                                                viewModel.rotateEditClockwise()
+                                            onRawExposureCompensationChange = {
+                                                viewModel.saveRawExposureCompensationValue(currentEditSourcePhoto, it)
                                             },
-                                            onMirrorHorizontal = {
-                                                cropPreviewBitmap = null
-                                                viewModel.toggleEditHorizontalMirror()
+                                            onRawExposureCompensationReset = {
+                                                viewModel.resetRawExposureCompensationValue(currentEditSourcePhoto) { success ->
+                                                    if (success) requestRawPreviewRefresh()
+                                                }
                                             },
-                                            availableRatios = availablePhotoAspectRatios,
-                                            imageWidth = cropPreviewBitmap?.width ?: 1,
-                                            imageHeight = cropPreviewBitmap?.height ?: 1
+                                            onRawAdaptiveExposureModeChange = { mode ->
+                                                viewModel.selectRawAdaptiveExposureModeForEdit(mode)
+                                                viewModel.persistCurrentRawEditMetadata(
+                                                    currentEditSourcePhoto
+                                                ) { success ->
+                                                    if (success) {
+                                                        requestRawPreviewRefresh(
+                                                            forceRegeneratePhotonPgtm =
+                                                                mode.usesPhotonHdr || mode.usesQualcommAdrc,
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            onRawHighlightsAdjustmentChange = {
+                                                viewModel.saveRawHighlightsAdjustmentValue(currentEditSourcePhoto, it)
+                                            },
+                                            onRawShadowsAdjustmentChange = {
+                                                viewModel.saveRawShadowsAdjustmentValue(currentEditSourcePhoto, it)
+                                            },
+                                            onRawBlackPointCorrectionChange = {
+                                                viewModel.saveRawBlackPointCorrectionValue(currentEditSourcePhoto, it)
+                                            },
+                                            onRawWhitePointCorrectionChange = {
+                                                viewModel.saveRawWhitePointCorrectionValue(currentEditSourcePhoto, it)
+                                            },
+                                            onRawBlackLevelModeChange = {
+                                                viewModel.saveRawBlackLevelMode(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onRawCustomBlackLevelChange = {
+                                                viewModel.saveRawCustomBlackLevel(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onRawWhiteLevelModeChange = {
+                                                viewModel.saveRawWhiteLevelMode(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onRawCustomWhiteLevelChange = {
+                                                viewModel.saveRawCustomWhiteLevel(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onRawCfaCorrectionModeChange = {
+                                                viewModel.saveRawCfaCorrectionMode(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onRawColorEngineChange = {
+                                                viewModel.saveRawColorEngine(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onRawToneMappingParametersChange = {
+                                                viewModel.saveRawToneMappingParameters(currentEditSourcePhoto, it)
+                                            },
+                                            embeddedDngProfiles = embeddedDngProfileUiState.options,
+                                            selectedEmbeddedDngProfileId = activeEmbeddedDngProfileId,
+                                            onSelectEmbeddedDngProfile = { profile ->
+                                                viewModel.selectRawEmbeddedDngProfileForEdit(
+                                                    profileId = profile.id,
+                                                    hasProfileGainTableMap =
+                                                        profile.hasProfileGainTableMap,
+                                                )
+                                            },
+                                            onSpectralFilmSelectionChange = {
+                                                viewModel.saveRawSpectralFilmSelection(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onSpectralFilmPrintChange = {
+                                                viewModel.saveRawSpectralFilmPrint(currentEditSourcePhoto, it) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            // The panel ends every Fotufilm change with onAdjustmentEnd, which persists it.
+                                            fotufilmDocument = editRawFotufilmDocument,
+                                            onFotufilmDocumentChange = { viewModel.editRawFotufilmDocument.value = it },
+                                            onAdjustmentStart = { },
+                                            onAdjustmentEnd = {
+                                                viewModel.persistCurrentRawEditMetadata(currentEditSourcePhoto) {
+                                                    requestRawPreviewRefresh()
+                                                }
+                                            },
+                                            onOpenBaselineLutSheet = {
+                                                showRawBaselineLutSelectorSheet = true
+                                            },
+                                            showAdaptiveExposureControl = true,
+                                            showDngMetadataControls = true,
+                                            contentMode = RawEditPanelContentMode.FULL,
+                                            compactLayout = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        SwitchSettingItem(
+                                            title = stringResource(R.string.settings_raw_lens_shading_correction),
+                                            description = stringResource(R.string.settings_raw_lens_shading_correction_description),
+                                            checked = editRawLensShadingCorrectionEnabled,
+                                            onCheckedChange = { enabled ->
+                                                viewModel.saveRawLensShadingCorrectionEnabled(
+                                                    currentEditSourcePhoto,
+                                                    enabled
+                                                ) { success ->
+                                                    if (success) requestRawPreviewRefresh()
+                                                }
+                                            }
                                         )
                                     }
-                                }
+                                    EDIT_TAB_CROP -> {
+                                        if (!currentPhoto.isVideo) {
+                                            // 裁剪编辑
+                                            val availablePhotoAspectRatios by cameraViewModel.availablePhotoAspectRatios.collectAsState()
+                                            CropEditPanel(
+                                                selectedOption = editCropAspectOption,
+                                                onOptionSelected = { viewModel.setCropAspectOption(it) },
+                                                straightenDegrees = editStraightenDegrees,
+                                                onStraightenDegreesChanged = {
+                                                    viewModel.setStraightenDegrees(it)
+                                                },
+                                                isHorizontallyMirrored = editMirrorHorizontal,
+                                                onRotate = {
+                                                    cropPreviewBitmap = null
+                                                    viewModel.rotateEditClockwise()
+                                                },
+                                                onMirrorHorizontal = {
+                                                    cropPreviewBitmap = null
+                                                    viewModel.toggleEditHorizontalMirror()
+                                                },
+                                                availableRatios = availablePhotoAspectRatios,
+                                                imageWidth = cropPreviewBitmap?.width ?: 1,
+                                                imageHeight = cropPreviewBitmap?.height ?: 1
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2046,7 +2081,6 @@ fun GalleryEditScreen(
             selectedLutId = editRawBaselineLutId,
             availableLuts = availableLuts,
             thumbnail = thumbnailBitmap,
-            containerColor = Color(0x151A1A1A),
             onSelectLut = { lutId ->
                 viewModel.saveRawBaselineLutSelection(currentEditSourcePhoto, lutId)
             },
@@ -2074,15 +2108,93 @@ fun GalleryEditScreen(
         )
     }
 
-    if (showDepthModelDownloadDialog) {
-        DepthModelDownloadDialog(
-            state = depthModelState,
-            onDownload = { DepthModelManager.download(context) },
-            onImport = { depthModelImportLauncher.launch(arrayOf("*/*")) },
-            onDismiss = {
-                showDepthModelDownloadDialog = false
-                pendingVirtualAperture = null
+    // AI color match: download the model first if needed, then run once it is Ready.
+    LaunchedEffect(isPurchased, pendingColorMatchReference, colorFmModelState) {
+        val reference = pendingColorMatchReference ?: return@LaunchedEffect
+        if (!isPurchased) {
+            pendingColorMatchReference = null
+            return@LaunchedEffect
+        }
+        if (colorFmModelState !is HfModelState.Ready) return@LaunchedEffect
+        pendingColorMatchReference = null
+        val photo = editSourcePhoto ?: return@LaunchedEffect
+        viewModel.applyAiColorMatch(photo, reference) { success ->
+            if (!success) {
+                Toast.makeText(context, R.string.ai_color_match_failed, Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+    if (isPurchased && pendingColorMatchReference != null && colorFmModelState !is HfModelState.Ready) {
+        var colorFmModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
+        HfModelDownloadDialog(
+            title = stringResource(R.string.ai_color_match_model_title),
+            description = stringResource(R.string.ai_color_match_model_description),
+            state = colorFmModelState,
+            source = colorFmModelSource,
+            onSourceChange = { colorFmModelSource = it },
+            onDownload = { ColorFmModelManager.download(context, colorFmModelSource) },
+            onDismiss = { pendingColorMatchReference = null }
+        )
+    }
+    colorMatchReferenceToDelete?.let { reference ->
+        AlertDialog(
+            onDismissRequest = { colorMatchReferenceToDelete = null },
+            title = { Text(stringResource(R.string.ai_color_match_delete_reference_title)) },
+            text = { Text(stringResource(R.string.ai_color_match_delete_reference_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteColorMatchReference(reference.id)
+                    colorMatchReferenceToDelete = null
+                }) {
+                    Text(stringResource(R.string.delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { colorMatchReferenceToDelete = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+    if (isAiColorMatching) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.ai_color_match_action)) },
+            text = {
+                Column {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(stringResource(R.string.ai_color_match_progress))
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    if (isPurchased && pendingAiDenoise) {
+        var aiDenoiseModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
+        HfModelDownloadDialog(
+            title = stringResource(R.string.ai_denoise_model_title),
+            description = stringResource(R.string.ai_denoise_model_description),
+            state = aiDenoiseModelState,
+            source = aiDenoiseModelSource,
+            onSourceChange = { aiDenoiseModelSource = it },
+            onDownload = { AiDenoiseModelManager.download(context, aiDenoiseModelSource) },
+            onDismiss = {
+                pendingAiDenoise = false
+                viewModel.revertAiDenoiseEnabled()
+            }
+        )
+    }
+
+    if (isPurchased && pendingVirtualAperture != null) {
+        var depthModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
+        DepthModelDownloadDialog(
+            source = depthModelSource,
+            onSourceChange = { depthModelSource = it },
+            state = depthModelState,
+            onDownload = { DepthModelManager.download(context, depthModelSource) },
+            onDismiss = { pendingVirtualAperture = null }
         )
     }
 }
@@ -2239,6 +2351,83 @@ private fun CompactToggleChip(
     }
 }
 
+@Composable
+private fun EditPanelHeader(
+    collapsed: Boolean,
+    selectedTab: Int,
+    isVideo: Boolean,
+    isRaw: Boolean,
+    scrollState: ScrollState,
+    onTabSelected: (Int) -> Unit,
+    onToggle: () -> Unit,
+) {
+    val headerModifier = Modifier.fillMaxWidth().height(48.dp)
+    val iconColor = Color.White.copy(alpha = 0.82f)
+    if (collapsed) {
+        Row(
+            modifier = headerModifier
+                .clickable(
+                    onClickLabel = stringResource(R.string.edit_panel_expand),
+                    role = Role.Button,
+                    onClick = onToggle,
+                )
+                .padding(start = 20.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.edit_panel_title),
+                color = iconColor,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(AppIcons.ExpandLess, contentDescription = null, tint = iconColor)
+        }
+    } else {
+        Row(modifier = headerModifier, verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(scrollState)
+                    .padding(start = 16.dp, end = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TabItem(stringResource(R.string.filter), selectedTab == EDIT_TAB_LUT) {
+                    onTabSelected(EDIT_TAB_LUT)
+                }
+                if (!isVideo) {
+                    TabItem(stringResource(R.string.frame), selectedTab == EDIT_TAB_FRAME) {
+                        onTabSelected(EDIT_TAB_FRAME)
+                    }
+                }
+                TabItem(stringResource(R.string.edit), selectedTab == EDIT_TAB_ADJUSTMENTS) {
+                    onTabSelected(EDIT_TAB_ADJUSTMENTS)
+                }
+                TabItem(stringResource(R.string.recipe_tab_post), selectedTab == EDIT_TAB_DETAIL) {
+                    onTabSelected(EDIT_TAB_DETAIL)
+                }
+                if (isRaw) {
+                    TabItem(stringResource(R.string.gallery_raw_badge), selectedTab == EDIT_TAB_RAW) {
+                        onTabSelected(EDIT_TAB_RAW)
+                    }
+                }
+                if (!isVideo) {
+                    TabItem(stringResource(R.string.crop), selectedTab == EDIT_TAB_CROP) {
+                        onTabSelected(EDIT_TAB_CROP)
+                    }
+                }
+            }
+            IconButton(onClick = onToggle) {
+                Icon(
+                    AppIcons.ExpandMore,
+                    contentDescription = stringResource(R.string.edit_panel_minimize),
+                    tint = iconColor,
+                )
+            }
+        }
+    }
+}
+
 /**
  * 标签页项
  */
@@ -2343,7 +2532,7 @@ private fun FrameOption(
                 }
             }
 
-            if (isVip) {
+            if (showVipBadges && isVip) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -2407,23 +2596,41 @@ private fun FrameOption(
 private fun ZoomableEditImage(
     previewBitmap: Bitmap?,
     isLutEditing: Boolean,
+    allowZoomOutBelowFit: Boolean,
     contentDescription: String,
-    onZoomChange: (isZoomed: Boolean) -> Unit = {},
+    onZoomChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val maxZoom = previewBitmap?.let { max(it.width, it.height) / 500f } ?: 1f
-    val zoomableState = rememberZoomableImageState(
-        zoomableState = rememberZoomableState(zoomSpec = ZoomSpec(maxZoomFactor = maxZoom))
+    val maxZoom = previewBitmap?.let { (max(it.width, it.height) / 500f).coerceAtLeast(1f) } ?: 1f
+    val zoomState = rememberZoomableState(
+        zoomSpec = ZoomSpec(
+            maxZoomFactor = maxZoom,
+            minZoomFactor = if (allowZoomOutBelowFit) EDIT_PREVIEW_MIN_ZOOM else 1f,
+        )
     )
+    val imageState = rememberZoomableImageState(zoomableState = zoomState)
+    val currentOnZoomChange by rememberUpdatedState(onZoomChange)
 
-    LaunchedEffect(zoomableState.zoomableState.zoomFraction) {
-        onZoomChange((zoomableState.zoomableState.zoomFraction ?: 0f) > 0.01f)
+    LaunchedEffect(zoomState) {
+        snapshotFlow {
+            val transformation = zoomState.contentTransformation
+            if (transformation.isSpecified) transformation.scaleMetadata.userZoom else 1f
+        }.collect { currentOnZoomChange(it) }
     }
 
-    LaunchedEffect(isLutEditing) {
+    LaunchedEffect(zoomState, isLutEditing) {
         if (isLutEditing) {
-            zoomableState.zoomableState.resetZoom()
+            zoomState.zoomTo(zoomState.awaitContentTransformation().scaleMetadata.initialScale.scaleX)
+        }
+    }
+
+    LaunchedEffect(zoomState, allowZoomOutBelowFit) {
+        if (!allowZoomOutBelowFit) {
+            val scale = zoomState.awaitContentTransformation().scaleMetadata
+            if (scale.userZoom < 1f) {
+                zoomState.zoomTo(scale.initialScale.scaleX, animationSpec = snap())
+            }
         }
     }
 
@@ -2440,10 +2647,27 @@ private fun ZoomableEditImage(
             model = model,
             contentDescription = contentDescription,
             contentScale = ContentScale.Fit,
-            state = zoomableState,
-            onDoubleClick = DoubleClickToZoomListener.cycle(maxZoomFactor = 3f),
+            state = imageState,
+            onDoubleClick = EditPreviewDoubleClick,
             modifier = Modifier.fillMaxSize()
         )
+    }
+}
+
+private suspend fun ZoomableState.awaitContentTransformation(): ZoomableContentTransformation =
+    snapshotFlow { contentTransformation }.first { it.isSpecified }
+
+private val EditPreviewDoubleClick = DoubleClickToZoomListener { state, centroid ->
+    val transformation = state.contentTransformation
+    if (transformation.isSpecified) {
+        val scale = transformation.scaleMetadata
+        val fitScale = scale.initialScale.scaleX
+        val zoomedScale = minOf(EDIT_PREVIEW_DOUBLE_TAP_ZOOM, state.zoomSpec.maximum.factor).coerceAtLeast(fitScale)
+        if (scale.userZoom < 1f || transformation.scale.scaleX >= zoomedScale - 0.05f) {
+            state.zoomTo(fitScale)
+        } else {
+            state.zoomTo(zoomedScale, centroid)
+        }
     }
 }
 
@@ -2499,6 +2723,7 @@ private fun VideoEditPlayer(
     photo: MediaData,
     lutConfig: LutConfig?,
     recipeParams: ColorRecipeParams?,
+    updateLook: Boolean,
     sourceLogProfile: VideoLogProfile,
     modifier: Modifier = Modifier
 ) {
@@ -2509,24 +2734,26 @@ private fun VideoEditPlayer(
     
     PLog.d("VideoEditPlayer", "VideoEditPlayer composable recomposing/initializing. photoId: ${photo.id}, mediaUri: $mediaUri")
 
-    var isPlayerActive by remember { mutableStateOf(false) }
-    LaunchedEffect(photo.id) {
+    var isPlayerActive by remember(photo.id, mediaUri, sourceLogProfile) { mutableStateOf(false) }
+    LaunchedEffect(photo.id, mediaUri, sourceLogProfile, updateLook) {
+        if (isPlayerActive || !updateLook) return@LaunchedEffect
         delay(150) // Wait for the transitions to complete and EGL context release
         isPlayerActive = true
     }
 
-    val videoLutEffect = remember(photo.id, mediaUri, sourceLogProfile) {
+    val videoLutEffect = remember(photo.id, mediaUri, sourceLogProfile, isPlayerActive) {
+        if (!isPlayerActive) return@remember null
         PLog.d("VideoEditPlayer", "Instantiating new VideoLutEffect.")
         VideoLutEffect(lutConfig, recipeParams, sourceLogProfile)
     }
     
-    val exoPlayer = remember(photo.id, mediaUri, isPlayerActive, videoLutEffect) {
-        if (!isPlayerActive) return@remember null
+    val exoPlayer = remember(videoLutEffect) {
+        val effect = videoLutEffect ?: return@remember null
         PLog.d("VideoEditPlayer", "Re-creating loopable ExoPlayer instance for video preview.")
         ExoPlayer.Builder(context, VideoEditRenderersFactory(context, sourceLogProfile.isEnabled)).build().apply {
             setMediaItem(MediaItem.fromUri(mediaUri))
             repeatMode = Player.REPEAT_MODE_ONE
-            setVideoEffects(listOf(videoLutEffect))
+            setVideoEffects(listOf(effect))
             prepare()
             playWhenReady = true
             
@@ -2541,7 +2768,8 @@ private fun VideoEditPlayer(
         }
     }
 
-    LaunchedEffect(lutConfig, recipeParams, exoPlayer) {
+    LaunchedEffect(lutConfig, recipeParams, updateLook, exoPlayer) {
+        if (!updateLook || videoLutEffect == null) return@LaunchedEffect
         PLog.d("VideoEditPlayer", "Updating VideoLutEffect with lutConfig: ${lutConfig?.title}, recipeParams: ${recipeParams != null}")
         videoLutEffect.update(lutConfig, recipeParams)
 
@@ -2582,3 +2810,118 @@ private fun VideoEditPlayer(
         Spacer(modifier = modifier.fillMaxSize())
     }
 }
+
+/**
+ * AI color match for the photo being edited. The match is this photo's own filter (not in the
+ * filter library). Saved [references] can be tapped to match again; the add tile picks a new
+ * image, which becomes a new record. [activeReferenceId] marks the reference of the current match.
+ */
+@Composable
+private fun AiColorMatchRow(
+    active: Boolean,
+    activeReferenceId: String?,
+    references: List<ColorMatchReferenceStore.Reference>,
+    enabled: Boolean,
+    onAddReference: () -> Unit,
+    onReuseReference: (ColorMatchReferenceStore.Reference) -> Unit,
+    onDeleteReference: (ColorMatchReferenceStore.Reference) -> Unit,
+    onRemove: () -> Unit,
+) {
+    val tileShape = RoundedCornerShape(8.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = if (active) 0.12f else 0.06f))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(if (active) R.string.ai_color_match_active else R.string.ai_color_match_action),
+                    modifier = Modifier.weight(1f, fill = false),
+                    color = if (active) AccentColor else Color.White,
+                    style = MaterialTheme.typography.titleSmall
+                )
+                VipBadge(Modifier.padding(start = 8.dp))
+            }
+            if (active) {
+                TextButton(
+                    onClick = onRemove,
+                    enabled = enabled,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 32.dp)
+                ) {
+                    Text(stringResource(R.string.ai_color_match_remove), color = Color.White)
+                }
+            }
+        }
+        Text(
+            text = stringResource(R.string.ai_color_match_hint),
+            color = Color.White.copy(alpha = 0.6f),
+            style = MaterialTheme.typography.bodySmall
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item(key = "add") {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(tileShape)
+                        .border(1.dp, Color.White.copy(alpha = 0.3f), tileShape)
+                        .clickable(enabled = enabled, onClick = onAddReference),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = stringResource(R.string.ai_color_match_add),
+                        tint = Color.White.copy(alpha = if (enabled) 0.8f else 0.3f)
+                    )
+                }
+            }
+            items(references, key = { it.id }) { reference ->
+                val selected = reference.id == activeReferenceId
+                Box(modifier = Modifier.size(64.dp)) {
+                    coil.compose.AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(reference.file)
+                            .size(256)
+                            .build(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(tileShape)
+                            .border(
+                                width = if (selected) 2.dp else 0.dp,
+                                color = if (selected) AccentColor else Color.Transparent,
+                                shape = tileShape
+                            )
+                            .clickable(enabled = enabled) { onReuseReference(reference) }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(3.dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.6f))
+                            .clickable(enabled = enabled) { onDeleteReference(reference) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = stringResource(R.string.delete),
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

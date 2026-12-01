@@ -107,8 +107,6 @@ class CircularSampleRecorder(
         return samples.peekLast()?.info?.presentationTimeUs
     }
 
-    fun getOldestTimestamp(): Long? = samples.peekFirst()?.info?.presentationTimeUs
-
     /**
      * 获取当前所有缓存的样本副本
      */

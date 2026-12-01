@@ -4,18 +4,20 @@ import android.hardware.camera2.CameraMetadata
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -30,6 +32,7 @@ import com.hinnka.mycamera.R
 import com.hinnka.mycamera.camera.CameraState
 import com.hinnka.mycamera.camera.CameraUtils
 import com.hinnka.mycamera.video.CaptureMode
+import java.text.NumberFormat
 import kotlin.math.roundToLong
 
 
@@ -38,6 +41,7 @@ fun CameraParameterBar(
     state: CameraState,
     selectedParameter: CameraParameter?,
     onParameterClick: (CameraParameter) -> Unit,
+    onWhiteBalanceLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -49,6 +53,7 @@ fun CameraParameterBar(
                 item = item,
                 isSelected = selectedParameter == item.parameter,
                 onClick = { onParameterClick(item.parameter) },
+                onWhiteBalanceLongClick = onWhiteBalanceLongClick,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -65,10 +70,8 @@ internal data class CameraParameterItem(
 
 @Composable
 internal fun cameraParameterItems(state: CameraState): List<CameraParameterItem> {
-    // Match the mode switcher: PHOTO capture also backs the RAW professional mode.
-    val showValues = state.captureMode == CaptureMode.VIDEO ||
-        (state.useRaw && state.isRawSupported)
-    return listOf(
+    val showValues = state.captureMode == CaptureMode.VIDEO || state.isRawCaptureEnabled
+    return listOfNotNull(
         CameraParameterItem(
             CameraParameter.EXPOSURE_COMPENSATION,
             stringResource(R.string.camera_parameter_exposure),
@@ -83,6 +86,13 @@ internal fun cameraParameterItems(state: CameraState): List<CameraParameterItem>
             if (showValues) formatShutterSpeedValue(state.shutterSpeed) else null,
             isWarning = showValues && state.isPreviewExposureLimited()
         ),
+        if (state.isApertureAdjustable) {
+            CameraParameterItem(
+                CameraParameter.APERTURE,
+                stringResource(R.string.camera_parameter_aperture),
+                if (showValues) state.physicalAperture?.let { formatPhysicalAperture(it) } else null
+            )
+        } else null,
         CameraParameterItem(
             CameraParameter.ISO,
             stringResource(R.string.camera_parameter_iso),
@@ -108,10 +118,12 @@ internal fun ParameterItem(
     item: CameraParameterItem,
     isSelected: Boolean,
     onClick: () -> Unit,
+    onWhiteBalanceLongClick: () -> Unit,
     vertical: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val titleOnly = item.value == null
+    val onLongClick = onWhiteBalanceLongClick.takeIf { item.parameter == CameraParameter.WHITE_BALANCE }
     val valueColor by animateColorAsState(
         targetValue = when {
             item.isWarning -> Color(0xFFFF6666)
@@ -138,7 +150,13 @@ internal fun ParameterItem(
             )
             .then(if (titleOnly) Modifier.clip(RoundedCornerShape(8.dp)) else Modifier)
             .semantics { selected = isSelected }
-            .clickable(enabled = item.isEnabled, role = Role.Button, onClick = onClick),
+            .combinedClickable(
+                enabled = item.isEnabled,
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onLongClick,
+                onLongClickLabel = onLongClick?.let { stringResource(R.string.camera_white_balance_auto) }
+            ),
         contentAlignment = Alignment.Center
     ) {
         Box(
@@ -247,6 +265,15 @@ internal fun formatShutterSpeedValue(value: Long): String {
     }
 }
 
+@Composable
+internal fun formatPhysicalAperture(value: Float): String {
+    val locale = LocalConfiguration.current.locales[0]
+    val formatter = remember(locale) {
+        NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 2 }
+    }
+    return stringResource(R.string.camera_aperture_f_number, formatter.format(value.toDouble()))
+}
+
 internal fun formatFocusDistance(value: Float): String {
     return if (value <= 0.01f) "∞"
     else {
@@ -258,10 +285,15 @@ internal fun formatFocusDistance(value: Float): String {
 
 @Composable
 private fun formatWhiteBalanceValue(state: CameraState): String {
-    val measuredValue = state.actualAwbTemperature?.let { "${it}K" }
-    return when (state.awbMode) {
-        CameraMetadata.CONTROL_AWB_MODE_OFF -> "${state.awbTemperature}K"
-        CameraMetadata.CONTROL_AWB_MODE_AUTO -> measuredValue ?: stringResource(R.string.camera_focus_auto)
-        else -> measuredValue ?: stringResource(R.string.unknown)
+    val temperature = if (state.awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF) {
+        state.awbTemperature
+    } else {
+        state.actualAwbTemperature
     }
+    return temperature?.let { stringResource(R.string.camera_white_balance_kelvin, it) }
+        ?: if (state.awbMode == CameraMetadata.CONTROL_AWB_MODE_AUTO) {
+            stringResource(R.string.camera_white_balance_auto)
+        } else {
+            stringResource(R.string.unknown)
+        }
 }

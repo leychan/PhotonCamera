@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.ui.camera
 
+import com.hinnka.mycamera.ui.prefs.preferenceValue
 import androidx.compose.animation.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -7,7 +8,6 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -16,13 +16,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -38,6 +35,7 @@ import com.hinnka.mycamera.ui.theme.AccentColor
 import com.hinnka.mycamera.R
 import com.hinnka.mycamera.camera.CameraInfo
 import com.hinnka.mycamera.camera.LensType
+import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.viewmodel.CameraViewModel
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -73,8 +71,7 @@ fun ZoomControlBar(
     onZoomChange: (Float) -> Unit,
     onZoomStopClick: (Float) -> Unit,
     onLensSwitch: (String) -> Unit,
-    onFilterClick: () -> Unit,
-    onFilterButtonBoundsChanged: (Rect) -> Unit = {},
+    onMeteringModeChange: (MeteringMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val displayMode by viewModel.zoomDisplayMode.collectAsState()
@@ -89,8 +86,8 @@ fun ZoomControlBar(
         availableCameras.find { it.lensType == if (currentCamera?.lensType == LensType.FRONT) LensType.FRONT else LensType.BACK_MAIN }
 
     // 根据可用相机计算变焦档位
-    val customFocalLengths by viewModel.customFocalLengths.collectAsState(initial = emptyList())
-    val hiddenFocalLengths by viewModel.hiddenFocalLengths.collectAsState(initial = emptyList())
+    val customFocalLengths by preferenceValue { it.customFocalLengths }
+    val hiddenFocalLengths by preferenceValue { it.hiddenFocalLengths }
     val lensZoomStops = viewModel.calculateLensZoomStops(availableCameras, currentCamera)
     val zoomStops = viewModel.allZoomStops(lensZoomStops, mainCamera, currentCamera, customFocalLengths, hiddenFocalLengths)
 
@@ -254,24 +251,12 @@ fun ZoomControlBar(
             exit = fadeOut() + shrinkHorizontally(),
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
-            // 右侧滤镜按钮
-            IconButton(
-                onClick = onFilterClick,
-                modifier = Modifier
-                    .size(32.dp)
-                    .onGloballyPositioned { coordinates ->
-                        onFilterButtonBoundsChanged(coordinates.boundsInRoot())
-                    }
-            ) {
-                Icon(
-                    imageVector = AppIcons.AutoAwesome,
-                    contentDescription = stringResource(R.string.filters_panel),
-                    modifier = Modifier
-                        .size(32.dp)
-                        .padding(8.dp),
-                    tint = AccentColor
-                )
-            }
+            MeteringModeButton(
+                mode = cameraState.meteringMode,
+                onModeChange = onMeteringModeChange,
+                enabled = !cameraState.videoRecordingState.isRecording &&
+                    !cameraState.videoRecordingState.isProcessing
+            )
         }
 
         // Zoom Ruler (Center)

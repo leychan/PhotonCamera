@@ -7,16 +7,6 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val localProperties = Properties().apply {
-    val localPropertiesFile = rootProject.file("local.properties")
-    if (localPropertiesFile.exists()) {
-        localPropertiesFile.inputStream().use { load(it) }
-    }
-}
-
-fun String.toBuildConfigString(): String =
-    "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
-
 android {
     namespace = "com.hinnka.mycamera"
     compileSdk = 36
@@ -26,8 +16,8 @@ android {
         applicationId = "com.hinnka.mycamera"
         minSdk = 30
         targetSdk = 36
-        versionCode = 168
-        versionName = "1.28.6"
+        versionCode = 172
+        versionName = "1.29.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
@@ -42,17 +32,6 @@ android {
                 targets += "my-native-lib"
             }
         }
-
-        buildConfigField(
-            "String",
-            "BUILT_IN_API_URL",
-            "https://camera-api.hinnka.me/v1".toBuildConfigString()
-        )
-        buildConfigField(
-            "String",
-            "BUILT_IN_API_KEY",
-            localProperties.getProperty("BUILT_IN_API_KEY_GOOGLE", "").toBuildConfigString()
-        )
     }
 
     signingConfigs {

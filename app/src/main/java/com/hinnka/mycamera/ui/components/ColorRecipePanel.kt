@@ -1,5 +1,6 @@
 package com.hinnka.mycamera.ui.components
 
+import com.hinnka.mycamera.ui.prefs.preferenceValue
 import com.hinnka.mycamera.ui.theme.AccentColor
 
 import androidx.compose.animation.animateColorAsState
@@ -48,10 +49,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hinnka.mycamera.R
-import com.hinnka.mycamera.data.UserPreferencesRepository
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.distinctUntilChanged
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.model.EffectParams
 import com.hinnka.mycamera.model.RecipeParam
@@ -113,6 +112,8 @@ private val exposureSteps = listOf(
     0.3f, 0.7f, 1.0f, 1.3f, 1.7f, 2.0f
 )
 
+internal val DefaultColorRecipePanelContainerColor = Color(0xF2121316)
+
 /**
  * 色彩配方控制面板
  *
@@ -133,6 +134,8 @@ fun ColorRecipePanel(
     onEffectsChange: ((EffectParams) -> Unit)? = null,
     headerControls: (@Composable () -> Unit)? = null,
     containerShape: Shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+    containerColor: Color = DefaultColorRecipePanelContainerColor,
+    onResetAll: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isBakeable: (RecipeParam) -> Boolean = { param ->
@@ -150,11 +153,7 @@ fun ColorRecipePanel(
         param != RecipeParam.LOW_RES
     }
 
-    val context = LocalContext.current.applicationContext
-    val preferencesRepository = remember(context) { UserPreferencesRepository(context) }
-    val paletteEnabled by remember(preferencesRepository) {
-        preferencesRepository.userPreferences.map { it.colorPaletteEnabled }.distinctUntilChanged()
-    }.collectAsState(initial = false)
+    val paletteEnabled by preferenceValue { it.colorPaletteEnabled }
     var activeMode by remember(paletteEnabled) {
         mutableStateOf(if (paletteEnabled) RecipePanelMode.PALETTE else RecipePanelMode.BASIC)
     }
@@ -389,13 +388,10 @@ fun ColorRecipePanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(containerShape)
-                .background(
-                    if (isCurveDragging) Color.Transparent
-                    else Color(0xF9121316).copy(alpha = 0.95f)
-                )
+                .background(if (isCurveDragging) Color.Transparent else containerColor)
                 .border(
                     0.5.dp,
-                    Color.White.copy(alpha = if (isCurveDragging) 0f else 0.08f),
+                    Color.White.copy(alpha = if (isCurveDragging || containerColor == Color.Transparent) 0f else 0.08f),
                     containerShape
                 )
                 .padding(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 12.dp),
@@ -435,7 +431,7 @@ fun ColorRecipePanel(
                         .height(30.dp)
                         .clip(CircleShape)
                         .background(Color.White.copy(alpha = 0.08f))
-                        .clickable { resetAllParams() }
+                        .clickable(onClick = onResetAll ?: ::resetAllParams)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -508,8 +504,6 @@ fun ColorRecipePanel(
                     onTabReset = ::resetTab,
                 )
 
-                Spacer(modifier = Modifier.height(4.dp))
-
                 when (selectedTab) {
                     RecipePanelTab.CURVE -> {
                         CurveEditorPanel(
@@ -527,7 +521,6 @@ fun ColorRecipePanel(
                             selectedSection = selectedColorSection,
                             onSectionSelected = { selectedColorSection = it }
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
                         when (selectedColorSection) {
                             ColorPanelSection.CALIBRATION -> {
                                 ColorRingTabs(
@@ -543,7 +536,6 @@ fun ColorRecipePanel(
                                         }
                                     }
                                 )
-                                Spacer(modifier = Modifier.height(4.dp))
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     calibrationGroups[selectedCalibrationTabIndex].second.forEach { param ->
                                         RecipeIntegerParamItem(
@@ -568,7 +560,6 @@ fun ColorRecipePanel(
                                     onTabSelected = { selectedLchTabIndex = it },
                                     getColor = { getLchTabColor(it) }
                                 )
-                                Spacer(modifier = Modifier.height(4.dp))
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     lchGroups[selectedLchTabIndex].second.forEach { param ->
                                         RecipeIntegerParamItem(

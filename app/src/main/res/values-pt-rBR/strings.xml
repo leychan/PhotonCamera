@@ -6,6 +6,9 @@
     <string name="settings">Configurações</string>
     <string name="flash">Flash</string>
     <string name="timer">Temporizador</string>
+    <string name="capture_mode_ultra_high_resolution">Ultra HD</string>
+    <string name="camera_ultra_high_resolution_retry">A captura em Ultra HD não foi concluída. Pressione o obturador novamente.</string>
+    <string name="camera_ultra_high_resolution_unavailable">Ultra HD está indisponível para esta lente. A câmera voltou à resolução padrão.</string>
     <string name="histogram">Histograma</string>
     <string name="back">Voltar</string>
     
@@ -26,6 +29,12 @@
     <string name="share">Compartilhar</string>
     <string name="delete">Excluir</string>
     <string name="export">Exportar</string>
+    <string name="film_lut_generate">Salvar como filtro fotográfico</string>
+    <string name="film_lut_generate_description">Salva as cores e os tons atuais de %1$s como filtro fotográfico. Granulação, halos, difusão e outros efeitos espaciais são omitidos.</string>
+    <string name="film_lut_generate_action_description">Adicionar o visual de filme atual à biblioteca de filtros</string>
+    <string name="film_lut_generate_progress">Gerando filtro…</string>
+    <string name="film_lut_generate_success">Filtro adicionado à biblioteca</string>
+    <string name="film_lut_generate_failed">Não foi possível gerar o filtro</string>
     <string name="export_video_select_resolution">Selecionar resolução de exportação</string>
     <string name="export_video_resolution_original">Resolução original</string>
     <string name="export_video_resolution_8k">8K</string>
@@ -67,6 +76,8 @@
     <string name="none">Nenhuma</string>
     <string name="show_app_branding">Mostrar Marca do App</string>
     <string name="import_photo">Importar</string>
+    <string name="import_from_photo_library">Fototeca</string>
+    <string name="import_from_files">Arquivos</string>
     <string name="watermark_adjustment">Ajuste da Marca d\'água</string>
     <string name="logo">LOGO</string>
     <string name="text_content">Conteúdo do Texto</string>
@@ -89,7 +100,10 @@
     <string name="settings_level_description">Mostrar indicador de nível horizontal ao fotografar</string>
     <string name="settings_grid_lines">Linhas de Grade</string>
     <string name="settings_grid_description">Mostrar linhas de grade para composição</string>
+    <string name="settings_focus_magnifier">Lupa de Foco Manual</string>
+    <string name="settings_focus_magnifier_description">Sobrepõe uma imagem ampliada do centro do visor durante o foco manual</string>
     <string name="settings_grid_style">Estilo de Grade</string>
+    <string name="grid_style_off">Desativadas</string>
     <string name="grid_style_thirds">Regra dos Terços</string>
     <string name="grid_style_diagonals">Diagonais</string>
     <string name="grid_style_golden_ratio">Proporção Áurea</string>
@@ -250,6 +264,8 @@
     <string name="delete_category_title">Excluir Categoria</string>
     <string name="delete_category_message">Tem certeza de que deseja excluir a categoria \"%s\"? Os LUTs nesta categoria serão redefinidos para sem categoria.</string>
     <string name="built_in">Integrado</string>
+    <string name="lut_category_digital">Digital</string>
+    <string name="lut_category_film">Filme</string>
     <string name="custom">Personalizado</string>
     <string name="input_curve">Curva de Entrada</string>
     
@@ -277,6 +293,7 @@
     <string name="refresh_success">Visualização atualizada</string>
     <string name="refresh_failed">Falha ao atualizar a visualização</string>
     <string name="settings_dro_mode">Otimizador de Faixa Dinâmica RAW (DRO)</string>
+    <string name="settings_raw_adaptive_exposure_mode">Otimização da faixa dinâmica</string>
     <string name="settings_dro_off">Desativado</string>
     <string name="settings_dro_dr100">DR100</string>
     <string name="settings_dro_dr200">DR200</string>
@@ -284,8 +301,8 @@
     <string name="settings_use_p010">P010 (YUV de 10 bits)</string>
     <string name="settings_use_p010_description">Ativa a saída YUV de 10 bits para melhor precisão dos dados da imagem. Eficaz em dispositivos suportados quando o RAW está desativado.</string>
     <string name="settings_raw_color_engine_hncs_description">Hasselblad Natural Colour Solution: um sistema de gerenciamento de cores desenvolvido de forma independente pela Hasselblad</string>
-    <string name="settings_raw_max_default_sharpening">Nitidez HDR+ padrão</string>
-    <string name="settings_raw_max_default_sharpening_description">Nitidez aplicada por padrão ao revelar capturas HDR+.</string>
+    <string name="settings_raw_max_default_sharpening">Nitidez padrão</string>
+    <string name="settings_raw_max_default_sharpening_description">Define o nível de nitidez aplicado na revelação das fotos.</string>
     <string name="preset_import">Importar predefinição</string>
     <string name="preset_export">Exportar predefinição</string>
     <string name="preset_import_success">%1$d predefinições importadas</string>
@@ -353,15 +370,16 @@
     <string name="settings_raw_color_engine_fotufilm">Fotufilm</string>
     <string name="settings_raw_color_engine_fotufilm_description">Simulação de filme completa baseada em física: exposição espectral, revelação, grão, halação e ampliação, com controles completos de laboratório e ampliação.</string>
     <string name="settings_raw_canon_color_matrix">Matriz de cores</string>
-    <string name="settings_raw_canon_color_matrix_description">Escolha a matriz de cores do dispositivo de captura ou da EOS R5 para calibrar as cores RAW.</string>
+    <string name="settings_raw_canon_color_matrix_description">Escolha a matriz de cores do dispositivo ou da EOS R5 para a reprodução de cores.</string>
     <string name="settings_raw_canon_color_matrix_device">Padrão</string>
     <string name="settings_raw_canon_color_matrix_r5">EOS R5</string>
     <string name="settings_raw_leica_color_matrix">Matriz de cores</string>
-    <string name="settings_raw_leica_color_matrix_description">Escolha a matriz de cores do dispositivo de captura ou da M9 para calibrar as cores RAW.</string>
+    <string name="settings_raw_leica_color_matrix_description">Escolha a matriz de cores do dispositivo ou da M9 para a reprodução de cores.</string>
     <string name="settings_raw_leica_color_matrix_device">Padrão</string>
     <string name="settings_raw_leica_color_matrix_m9">M9</string>
     <string name="camera_focus_point_label">Foco</string>
     <string name="camera_metering_point_label">Medição</string>
+    <string name="spektrafilm_section_film">Exposição e revelação do filme</string>
     <!-- Fotufilm controls -->
     <string name="fotufilm_section_filmStock">Filme</string>
     <string name="fotufilm_section_filmGrain">Grão</string>
@@ -487,4 +505,12 @@
     <string name="fotufilm_value_minutes">%1$s min</string>
     <string name="fotufilm_value_years">%1$s anos</string>
     <!-- /Fotufilm controls -->
+    <string name="save_as_preset">Salvar como predefinição</string>
+    <string name="frequent_filters">Frequentes</string>
+    <string name="camera_looks_more">Mais</string>
+    <string name="camera_looks_collapse">Recolher</string>
+    <string name="preset_revert">Reverter</string>
+    <string name="camera_white_balance_auto">Auto</string>
+    <string name="settings_raw_preview_stream">Fluxo de visualização</string>
+    <string name="settings_raw_preview_stream_description">Fonte de imagem para o visor no modo profissional padrão. A captura de fotos RAW continua disponível com a visualização em YUV.</string>
 </resources>

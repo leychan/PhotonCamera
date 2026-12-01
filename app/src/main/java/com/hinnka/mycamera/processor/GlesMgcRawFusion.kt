@@ -1,6 +1,7 @@
 package com.hinnka.mycamera.processor
 
 import android.graphics.Rect
+import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.utils.PLog
 
 /**
@@ -37,6 +38,14 @@ internal class GlesMgcRawFusion(
 
     fun processFrames(frames: List<RawStackFrame>): RawStackResult? {
         if (frames.isEmpty()) return null
+        if (RawMetadata.isQuadBayer(cfaPattern)) {
+            if (mergeMethod != MgcMergeMethod.SABRE || outputMode != MgcSpatialOutputMode.RGB) {
+                PLog.e(TAG, "Quad Bayer burst capture requires Sabre linear RGB output")
+                frames.forEach { it.image.close() }
+                return null
+            }
+            return processSabre(frames)
+        }
         if (cfaPattern !in 0..3) {
             PLog.e(
                 TAG,
@@ -84,29 +93,13 @@ internal class GlesMgcRawFusion(
             frames.forEach { it.image.close() }
             return null
         }
-        val fastMomentsSubmission = baseFrameSelection.fastMomentsSubmission
-        return try {
-            processSelectedFrames(
-                frames = frames,
-                normalIndicesBeforeSelection = normalIndicesBeforeSelection,
-                baseFrameSelection = baseFrameSelection,
-                canReuseSpatialReferenceUpload = canReuseSpatialReferenceUpload,
-            )?.let { result ->
-                // Collected after the merge so the statistics never stall it.
-                fastMomentsSubmission?.let { submission ->
-                    result.copy(fastMomentsRawStats = submission.collect())
-                } ?: result
-            }
-        } finally {
-            fastMomentsSubmission?.release()
-        }
+        return processSelectedFrames(frames, normalIndicesBeforeSelection, baseFrameSelection)
     }
 
     private fun processSelectedFrames(
         frames: List<RawStackFrame>,
         normalIndicesBeforeSelection: List<Int>,
         baseFrameSelection: GlesMgcRawBaseFrameSelection,
-        canReuseSpatialReferenceUpload: Boolean,
     ): RawStackResult? {
         val selectedBaseIndex = baseFrameSelection.referenceIndex
         val referenceFirstFrames = if (selectedBaseIndex == 0) {
@@ -122,33 +115,15 @@ internal class GlesMgcRawFusion(
         PLog.i(
             TAG,
             "MGC Spatial ${outputMode.name} baseFrame=" +
-                "${frames[selectedBaseIndex].frameNumber} source=" +
+                "${frames[selectedBaseIndex].frameNumber} inputIndex=$selectedBaseIndex source=" +
                 if (normalIndicesBeforeSelection.size == 1) {
                     "single_normal"
                 } else {
                     "gles_raw_sharpness"
                 },
         )
-        val fastMomentsRawStats = baseFrameSelection.fastMomentsRawStats
         if (mergeMethod == MgcMergeMethod.SABRE) {
-            return GlesMgcRawSabreProcessor(
-                width = width,
-                height = height,
-                sourceBounds = sourceBounds,
-                cfaPattern = cfaPattern,
-                blackLevel = blackLevel,
-                whiteLevel = whiteLevel,
-                whiteBalanceGains = whiteBalanceGains,
-                noiseProfileSelection = noiseProfileSelection,
-                lensShading = lensShading,
-                lensShadingWidth = lensShadingWidth,
-                lensShadingHeight = lensShadingHeight,
-                useCurrentGlContext = useCurrentGlContext,
-                exportGpuLinearRgbSource = exportGpuLinearRgbSource,
-                gpuLinearRgbStorage = gpuLinearRgbStorage,
-            ).processFrames(referenceFirstFrames)?.copy(
-                fastMomentsRawStats = fastMomentsRawStats,
-            )
+            return processSabre(referenceFirstFrames)
         }
 
         val baseIndex = referenceFirstFrames.indexOfFirst { it.role == RawBurstFrameRole.NORMAL }
@@ -239,13 +214,26 @@ internal class GlesMgcRawFusion(
             useCurrentGlContext = useCurrentGlContext,
             exportGpuLinearRgbSource = exportGpuLinearRgbSource,
             gpuLinearRgbStorage = gpuLinearRgbStorage,
-            computeFastMomentsRawStats = canReuseSpatialReferenceUpload,
-        ).processFrames(scheduledFrames).let { result ->
-            fastMomentsRawStats?.let { stats ->
-                result?.copy(fastMomentsRawStats = stats)
-            } ?: result
-        }
+        ).processFrames(scheduledFrames)
     }
+
+    private fun processSabre(frames: List<RawStackFrame>): RawStackResult? =
+        GlesMgcRawSabreProcessor(
+            width = width,
+            height = height,
+            sourceBounds = sourceBounds,
+            cfaPattern = cfaPattern,
+            blackLevel = blackLevel,
+            whiteLevel = whiteLevel,
+            whiteBalanceGains = whiteBalanceGains,
+            noiseProfileSelection = noiseProfileSelection,
+            lensShading = lensShading,
+            lensShadingWidth = lensShadingWidth,
+            lensShadingHeight = lensShadingHeight,
+            useCurrentGlContext = useCurrentGlContext,
+            exportGpuLinearRgbSource = exportGpuLinearRgbSource,
+            gpuLinearRgbStorage = gpuLinearRgbStorage,
+        ).processFrames(frames)
 
     private fun strictExposureProduct(frame: RawStackFrame): Double? =
         frame.exposureProduct.takeIf { it.isFinite() && it > 0.0 }

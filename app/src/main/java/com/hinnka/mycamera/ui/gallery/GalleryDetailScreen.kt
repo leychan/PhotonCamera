@@ -1,5 +1,7 @@
 package com.hinnka.mycamera.ui.gallery
 
+import com.hinnka.mycamera.data.UserPreferences
+import com.hinnka.mycamera.ui.prefs.rememberPreference
 import com.hinnka.mycamera.ui.components.AppModalBottomSheet
 
 import android.app.Activity
@@ -17,8 +19,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -45,6 +45,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -76,8 +77,10 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import coil.request.ImageRequest
 import coil.compose.AsyncImage
 import com.hinnka.mycamera.hdr.HdrGainmapStrength
-import com.hinnka.mycamera.lut.creator.AiPhotoCriterion
-import com.hinnka.mycamera.lut.creator.AiPhotoEvaluation
+import com.hinnka.mycamera.ml.AestheticModelManager
+import com.hinnka.mycamera.ml.HfModelSource
+import com.hinnka.mycamera.ml.HfModelState
+import com.hinnka.mycamera.ui.components.HfModelDownloadDialog
 import com.hinnka.mycamera.lut.isVideoTransformerExportSupported
 import com.hinnka.mycamera.lut.VideoExportOption
 import com.hinnka.mycamera.lut.VideoExportResolution
@@ -92,9 +95,13 @@ import com.hinnka.mycamera.utils.DeviceUtil
 import com.hinnka.mycamera.utils.PLog
 import com.hinnka.mycamera.viewmodel.GalleryTab
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import me.saket.telephoto.ExperimentalTelephotoApi
+import me.saket.telephoto.zoomable.DynamicZoomSpec
+import me.saket.telephoto.zoomable.OverzoomEffect
+import me.saket.telephoto.zoomable.ZoomLimit
+import me.saket.telephoto.zoomable.ZoomableState
 import me.saket.telephoto.zoomable.ZoomSpec
-import me.saket.telephoto.zoomable.coil.ZoomableAsyncImage
-import me.saket.telephoto.zoomable.rememberZoomableImageState
 import me.saket.telephoto.zoomable.rememberZoomableState
 import kotlinx.coroutines.withContext
 import me.saket.telephoto.zoomable.DoubleClickToZoomListener
@@ -108,6 +115,7 @@ private val GalleryToolbarSurface = Color(0xFF0E0E0E)
 private val GalleryToolbarButton = Color(0xFF242424)
 private val GalleryToolbarContent = Color(0xFFF2F2F2)
 private val GallerySheetSurface = Color(0xFF171717)
+private const val GALLERY_MAX_NATIVE_ZOOM = 10f
 
 private class VideoPreviewHandle {
     private var activeLease: Lease? = null
@@ -195,8 +203,18 @@ fun GalleryDetailScreen(
     var isLoadingVideoExportOptions by remember { mutableStateOf(false) }
     val isSharing by viewModel.isSharing.collectAsState()
     val hasCopiedEditSettings by viewModel.hasCopiedEditSettings.collectAsState()
-    val isPurchased by viewModel.isPurchased.collectAsState()
-    var showAiScoreSheet by remember { mutableStateOf(false) }
+    var showAestheticSheet by remember { mutableStateOf(false) }
+    // The aesthetic score was requested while its model is missing; the sheet opens once it is installed.
+    var pendingAestheticSheet by remember { mutableStateOf(false) }
+    val aestheticModelState by remember(context.applicationContext) {
+        AestheticModelManager.observe(context)
+    }.collectAsState()
+    LaunchedEffect(aestheticModelState, pendingAestheticSheet) {
+        if (aestheticModelState is HfModelState.Ready && pendingAestheticSheet) {
+            pendingAestheticSheet = false
+            showAestheticSheet = true
+        }
+    }
     var showMoreSheet by remember { mutableStateOf(false) }
     var showHdrStrengthPanel by remember { mutableStateOf(false) }
     val videoPreviewHandle = remember { VideoPreviewHandle() }
@@ -326,19 +344,21 @@ fun GalleryDetailScreen(
     }
 
     val currentPhoto = photos.getOrNull(pagerState.currentPage)
-    val isCurrentPhotoProcessing = currentPhoto?.id?.let(processingPhotos::containsKey) == true
+    val currentProcessingPhoto = currentPhoto?.id?.let(processingPhotos::get)
+    val isCurrentPhotoProcessing = currentProcessingPhoto != null
+    val canViewCurrentPhoto = currentPhoto != null && currentProcessingPhoto?.isDisplayReady != false
 
-    LaunchedEffect(currentPhoto?.id, isCurrentPhotoProcessing) {
+    LaunchedEffect(currentPhoto?.id, isCurrentPhotoProcessing, canViewCurrentPhoto) {
         if (isCurrentPhotoProcessing) {
             isZoomed = false
             showDeleteDialog = false
-            showInfoDialog = false
             showExportDialog = false
             showVideoExportConfirmDialog = false
             showMoreSheet = false
-            showAiScoreSheet = false
+            showAestheticSheet = false
             showHdrStrengthPanel = false
         }
+        if (!canViewCurrentPhoto) showInfoDialog = false
     }
 
     LaunchedEffect(showVideoExportConfirmDialog, currentPhoto?.id) {
@@ -370,9 +390,9 @@ fun GalleryDetailScreen(
     } == true
     var displayPhotoSize by remember(currentPhoto?.id) { mutableLongStateOf(currentPhoto?.size ?: 0L) }
 
-    LaunchedEffect(currentPhoto?.id, currentPhoto?.size, currentPhoto?.uri, currentPhoto?.sourceUri, isCurrentPhotoProcessing) {
-        if (isCurrentPhotoProcessing) return@LaunchedEffect
-        val photo = currentPhoto ?: return@LaunchedEffect
+    LaunchedEffect(currentPhoto?.id, currentPhoto?.size, currentPhoto?.uri, currentPhoto?.sourceUri, canViewCurrentPhoto) {
+        if (!canViewCurrentPhoto) return@LaunchedEffect
+        val photo = currentPhoto
         displayPhotoSize = photo.size
         if (displayPhotoSize > 0L) return@LaunchedEffect
 
@@ -534,7 +554,7 @@ fun GalleryDetailScreen(
                             )
                         }
                     }
-                    IconButton(onClick = { showInfoDialog = true }, enabled = !isCurrentPhotoProcessing, modifier = Modifier.autoRotate()) {
+                    IconButton(onClick = { showInfoDialog = true }, enabled = canViewCurrentPhoto, modifier = Modifier.autoRotate()) {
                         Icon(
                             imageVector = Icons.Default.Info,
                             contentDescription = stringResource(if (currentPhoto?.isVideo == true) R.string.video_info else R.string.photo_info),
@@ -564,9 +584,15 @@ fun GalleryDetailScreen(
                     if (currentPhoto?.isImage == true) {
                         GalleryGroupedActionButton(
                             icon = AppIcons.AutoAwesome,
-                            contentDescription = stringResource(R.string.gallery_ai_analysis),
+                            contentDescription = stringResource(R.string.gallery_aesthetic_score),
                             enabled = !isCurrentPhotoProcessing,
-                            onClick = { showAiScoreSheet = true }
+                            onClick = {
+                                if (AestheticModelManager.isInstalled(context)) {
+                                    showAestheticSheet = true
+                                } else {
+                                    pendingAestheticSheet = true
+                                }
+                            }
                         )
                     }
 
@@ -714,14 +740,15 @@ fun GalleryDetailScreen(
                                     } else {
                                         val forceSystemOrigin = viewModel.selectedTab == GalleryTab.SYSTEM &&
                                             photo.relatedPhoto == null
-                                        ZoomableImage(
+                                        GalleryDetailImage(
                                             photo = photo,
                                             colorSpace = currentColorSpace,
                                             showOrigin = showOrigin || forceSystemOrigin,
                                             isActive = page == pagerState.currentPage,
                                             isScrollInProgress = pagerState.isScrollInProgress,
                                             viewModel = viewModel,
-                                            showRawBadge = photo.isImage && viewModel.isRawMedia(photo),
+                                            showRawBadge = photo.isImage &&
+                                                (processingPhoto?.isRawSource == true || viewModel.isRawMedia(photo)),
                                             onZoomChange = { zoomed ->
                                                 if (page == pagerState.currentPage) {
                                                     isZoomed = zoomed
@@ -777,7 +804,7 @@ fun GalleryDetailScreen(
         }
     }
 
-    val deleteExportedPref by viewModel.deleteExported.collectAsState()
+    var deleteExportedPref by rememberPreference(UserPreferences::deleteExported)
 
     // 删除确认对话框
     if (showDeleteDialog && !isCurrentPhotoProcessing) {
@@ -837,7 +864,7 @@ fun GalleryDetailScreen(
                         currentPhoto?.let { photo ->
                             val finalDeleteExported = if (viewModel.selectedTab == GalleryTab.PHOTON && exportedPhotosCount > 0) deleteExportedState else true
                             if (viewModel.selectedTab == GalleryTab.PHOTON && exportedPhotosCount > 0) {
-                                viewModel.setDeleteExported(deleteExportedState)
+                                deleteExportedPref = deleteExportedState
                             }
                             viewModel.requestDeletePhoto(photo, finalDeleteExported)
                         }
@@ -1019,7 +1046,7 @@ fun GalleryDetailScreen(
     }
 
     // 照片信息对话框
-    if (showInfoDialog && currentPhoto != null && !isCurrentPhotoProcessing) {
+    if (showInfoDialog && currentPhoto != null && canViewCurrentPhoto) {
         val infoPhoto = currentPhoto.relatedPhoto ?: currentPhoto
         val infoMetadata = infoPhoto.metadata ?: currentPhoto.metadata
         AlertDialog(
@@ -1068,14 +1095,24 @@ fun GalleryDetailScreen(
         )
     }
 
-    // AI 评分 BottomSheet
-    if (showAiScoreSheet && currentPhoto != null && currentPhoto.isImage && !isCurrentPhotoProcessing) {
-        AiScoreBottomSheet(
+    // 美学评分 BottomSheet
+    if (showAestheticSheet && currentPhoto != null && currentPhoto.isImage && !isCurrentPhotoProcessing) {
+        AestheticScoreSheet(
             photo = currentPhoto,
             viewModel = viewModel,
-            isPurchased = isPurchased,
-            onPurchase = { viewModel.showPaymentDialog = true },
-            onDismissRequest = { showAiScoreSheet = false }
+            onDismissRequest = { showAestheticSheet = false }
+        )
+    }
+    if (pendingAestheticSheet) {
+        var aestheticModelSource by remember { mutableStateOf(HfModelSource.preferred(context)) }
+        HfModelDownloadDialog(
+            title = stringResource(R.string.aesthetic_model_title),
+            description = stringResource(R.string.aesthetic_model_description),
+            state = aestheticModelState,
+            source = aestheticModelSource,
+            onSourceChange = { aestheticModelSource = it },
+            onDownload = { AestheticModelManager.download(context, aestheticModelSource) },
+            onDismiss = { pendingAestheticSheet = false }
         )
     }
 
@@ -1283,498 +1320,6 @@ fun GalleryDetailScreen(
             }
         }
     }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AiScoreBottomSheet(
-    photo: MediaData,
-    viewModel: GalleryViewModel,
-    isPurchased: Boolean,
-    onPurchase: () -> Unit,
-    onDismissRequest: () -> Unit
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var requestToken by remember(photo.id) { mutableIntStateOf(0) }
-    var uiState by remember(photo.id) { mutableStateOf<AiEvaluationUiState>(AiEvaluationUiState.Loading) }
-
-    val openAIKey by viewModel.openAIApiKey.collectAsState()
-    val canEvaluate = isPurchased || !openAIKey.isNullOrBlank()
-
-    LaunchedEffect(photo.id, requestToken, canEvaluate) {
-        if (!canEvaluate) return@LaunchedEffect
-        uiState = AiEvaluationUiState.Loading
-        uiState = viewModel.evaluatePhotoWithAi(photo).fold(
-            onSuccess = { AiEvaluationUiState.Success(it) },
-            onFailure = { AiEvaluationUiState.Error(it) }
-        )
-    }
-
-    AppModalBottomSheet(
-        containerColor = AiEditorialBackground,
-        onDismissRequest = onDismissRequest,
-        sheetState = sheetState,
-        dragHandle = {
-            BottomSheetDefaults.DragHandle(color = AiEditorialOnSurface.copy(alpha = 0.28f))
-        }
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 36.dp, start = 20.dp, end = 20.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 24.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.gallery_ai_quality_title),
-                        color = AiEditorialOnSurface,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(5.dp))
-                    Text(
-                        text = stringResource(R.string.gallery_ai_editorial_framework),
-                        color = AiEditorialAccent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.2.sp
-                    )
-                }
-                IconButton(onClick = onDismissRequest) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = stringResource(R.string.cancel),
-                        tint = AiEditorialOnSurface.copy(alpha = 0.62f)
-                    )
-                }
-            }
-
-            if (!canEvaluate) {
-                Text(
-                    text = stringResource(R.string.gallery_ai_premium_required),
-                    color = AiEditorialOnSurface.copy(alpha = 0.68f),
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(24.dp))
-                Button(
-                    onClick = onPurchase,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentColor,
-                        contentColor = OnAccentColor
-                    )
-                ) {
-                    Text(
-                        text = stringResource(R.string.billing_premium_get_access),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                return@Column
-            }
-
-            when (val state = uiState) {
-                AiEvaluationUiState.Loading -> {
-                    AiScoreLoading()
-                }
-
-                is AiEvaluationUiState.Error -> {
-                    AiScoreError(onRetry = { requestToken += 1 })
-                }
-
-                is AiEvaluationUiState.Success -> {
-                    AiScoreReview(evaluation = state.evaluation)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AiScoreLoading() {
-    Surface(
-        color = AiEditorialSurface,
-        shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, AiEditorialOnSurface.copy(alpha = 0.08f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(vertical = 44.dp, horizontal = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            CircularProgressIndicator(
-                color = AiEditorialAccent,
-                modifier = Modifier.size(30.dp),
-                strokeWidth = 3.dp
-            )
-            Spacer(modifier = Modifier.height(18.dp))
-            Text(
-                text = stringResource(R.string.gallery_ai_analyzing),
-                color = AiEditorialOnSurface,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.gallery_ai_analyzing_description),
-                color = AiEditorialOnSurface.copy(alpha = 0.5f),
-                fontSize = 13.sp,
-                lineHeight = 19.sp
-            )
-        }
-    }
-}
-
-@Composable
-private fun AiScoreError(onRetry: () -> Unit) {
-    Surface(
-        color = AiEditorialSurface,
-        shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, AiEditorialOnSurface.copy(alpha = 0.08f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Icon(
-                imageVector = Icons.Default.Info,
-                contentDescription = null,
-                tint = Color(0xFFD98270),
-                modifier = Modifier.size(30.dp)
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = stringResource(R.string.gallery_ai_analysis_failed),
-                color = AiEditorialOnSurface,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.gallery_ai_analysis_failed_description),
-                color = AiEditorialOnSurface.copy(alpha = 0.55f),
-                fontSize = 13.sp,
-                lineHeight = 19.sp
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            TextButton(onClick = onRetry) {
-                Text(
-                    text = stringResource(R.string.lut_creator_try_again),
-                    color = AiEditorialAccent,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AiScoreReview(evaluation: AiPhotoEvaluation) {
-    val score = evaluation.overallScore
-    val scoreColor = aiScoreColor(score)
-    val rankText = when {
-        score >= 90 -> stringResource(R.string.gallery_ai_rank_excellent_plus)
-        score >= 82 -> stringResource(R.string.gallery_ai_rank_excellent)
-        score >= 74 -> stringResource(R.string.gallery_ai_rank_good)
-        score >= 65 -> stringResource(R.string.gallery_ai_rank_pass)
-        else -> stringResource(R.string.gallery_ai_rank_needs_work)
-    }
-    val animatedProgress by animateFloatAsState(
-        targetValue = score / 100f,
-        animationSpec = tween(1200, easing = FastOutSlowInEasing),
-        label = "overallScoreProgress"
-    )
-    val animatedScore by animateIntAsState(
-        targetValue = score,
-        animationSpec = tween(1200, easing = FastOutSlowInEasing),
-        label = "overallScore"
-    )
-
-    Surface(
-        color = AiEditorialSurface,
-        shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, AiEditorialOnSurface.copy(alpha = 0.08f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(22.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.gallery_ai_score_label),
-                        color = AiEditorialOnSurface.copy(alpha = 0.48f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.1.sp
-                    )
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(
-                            text = animatedScore.toString(),
-                            color = scoreColor,
-                            fontSize = 56.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 58.sp
-                        )
-                        Text(
-                            text = stringResource(R.string.gallery_ai_score_out_of),
-                            color = AiEditorialOnSurface.copy(alpha = 0.42f),
-                            fontSize = 14.sp,
-                            modifier = Modifier.padding(bottom = 9.dp, start = 4.dp)
-                        )
-                    }
-                }
-                Surface(
-                    color = scoreColor.copy(alpha = 0.12f),
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, scoreColor.copy(alpha = 0.28f))
-                ) {
-                    Text(
-                        text = rankText,
-                        color = scoreColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-            LinearProgressIndicator(
-                progress = { animatedProgress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(CircleShape),
-                color = scoreColor,
-                trackColor = AiEditorialOnSurface.copy(alpha = 0.08f),
-                strokeCap = androidx.compose.ui.graphics.StrokeCap.Round
-            )
-            Spacer(modifier = Modifier.height(22.dp))
-            HorizontalDivider(color = AiEditorialOnSurface.copy(alpha = 0.08f))
-            Spacer(modifier = Modifier.height(18.dp))
-            Text(
-                text = evaluation.verdict,
-                color = AiEditorialOnSurface.copy(alpha = 0.88f),
-                fontSize = 16.sp,
-                lineHeight = 24.sp
-            )
-        }
-    }
-
-    Spacer(modifier = Modifier.height(12.dp))
-    AiEditorialCallout(
-        title = stringResource(R.string.gallery_ai_strength),
-        text = evaluation.strength,
-        icon = AppIcons.AutoAwesome,
-        accent = AiEditorialAccent
-    )
-    Spacer(modifier = Modifier.height(10.dp))
-    AiEditorialCallout(
-        title = stringResource(R.string.gallery_ai_next_step),
-        text = evaluation.improvement,
-        icon = AppIcons.AutoMirroredArrowRight,
-        accent = Color(0xFF8FAEA3)
-    )
-
-    Spacer(modifier = Modifier.height(28.dp))
-    Text(
-        text = stringResource(R.string.gallery_ai_criteria_title),
-        color = AiEditorialOnSurface,
-        fontSize = 17.sp,
-        fontWeight = FontWeight.SemiBold
-    )
-    Spacer(modifier = Modifier.height(5.dp))
-    Text(
-        text = stringResource(R.string.gallery_ai_criteria_description),
-        color = AiEditorialOnSurface.copy(alpha = 0.48f),
-        fontSize = 12.sp,
-        lineHeight = 18.sp
-    )
-    Spacer(modifier = Modifier.height(14.dp))
-
-    val criteria = listOf(
-        stringResource(R.string.gallery_ai_criterion_visual_impact) to
-            evaluation.scores.visualImpact,
-        stringResource(R.string.gallery_ai_criterion_originality_voice) to
-            evaluation.scores.originalityAndVoice,
-        stringResource(R.string.gallery_ai_criterion_narrative_meaning) to
-            evaluation.scores.narrativeAndMeaning,
-        stringResource(R.string.gallery_ai_criterion_intent_coherence) to
-            evaluation.scores.intentAndCoherence,
-        stringResource(R.string.gallery_ai_criterion_aesthetic_technical) to
-            evaluation.scores.aestheticAndTechnicalExecution
-    )
-    criteria.forEachIndexed { index, (label, criterion) ->
-        AiScoreCriterionCard(
-            index = index + 1,
-            label = label,
-            criterion = criterion
-        )
-        if (index != criteria.lastIndex) {
-            Spacer(modifier = Modifier.height(10.dp))
-        }
-    }
-
-    Spacer(modifier = Modifier.height(18.dp))
-    Text(
-        text = stringResource(R.string.gallery_ai_scale_note),
-        color = AiEditorialOnSurface.copy(alpha = 0.38f),
-        fontSize = 11.sp,
-        lineHeight = 16.sp,
-        modifier = Modifier.padding(horizontal = 4.dp)
-    )
-}
-
-@Composable
-private fun AiEditorialCallout(
-    title: String,
-    text: String,
-    icon: ImageVector,
-    accent: Color
-) {
-    Surface(
-        color = accent.copy(alpha = 0.08f),
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.18f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.padding(17.dp),
-            verticalAlignment = Alignment.Top
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier
-                    .padding(top = 1.dp)
-                    .size(19.dp)
-            )
-            Spacer(modifier = Modifier.width(13.dp))
-            Column {
-                Text(
-                    text = title,
-                    color = accent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-                Spacer(modifier = Modifier.height(5.dp))
-                Text(
-                    text = text,
-                    color = AiEditorialOnSurface.copy(alpha = 0.78f),
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AiScoreCriterionCard(
-    index: Int,
-    label: String,
-    criterion: AiPhotoCriterion
-) {
-    val color = aiScoreColor(criterion.score)
-    val animatedProgress by animateFloatAsState(
-        targetValue = criterion.score / 100f,
-        animationSpec = tween(
-            durationMillis = 900,
-            delayMillis = index * 90,
-            easing = FastOutSlowInEasing
-        ),
-        label = "criterionScore$index"
-    )
-
-    Surface(
-        color = AiEditorialSurface,
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, AiEditorialOnSurface.copy(alpha = 0.07f)),
-        modifier = Modifier
-            .fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(17.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = index.toString().padStart(2, '0'),
-                    color = AiEditorialAccent.copy(alpha = 0.72f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                    modifier = Modifier.width(30.dp)
-                )
-                Text(
-                    text = label,
-                    color = AiEditorialOnSurface.copy(alpha = 0.86f),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = criterion.score.toString(),
-                    color = color,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .background(AiEditorialOnSurface.copy(alpha = 0.08f), CircleShape)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(animatedProgress)
-                        .background(color, CircleShape)
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = criterion.feedback,
-                color = AiEditorialOnSurface.copy(alpha = 0.58f),
-                fontSize = 13.sp,
-                lineHeight = 19.sp
-            )
-        }
-    }
-}
-
-private val AiEditorialBackground = Color(0xFF11110F)
-private val AiEditorialSurface = Color(0xFF1A1A17)
-private val AiEditorialOnSurface = Color(0xFFF3EFE7)
-private val AiEditorialAccent = Color(0xFFE7904F)
-
-private fun aiScoreColor(score: Int): Color =
-    when {
-        score >= 90 -> Color(0xFFF0C96B)
-        score >= 82 -> AiEditorialAccent
-        score >= 74 -> Color(0xFFD7A36D)
-        score >= 65 -> Color(0xFFB8B2A7)
-        else -> Color(0xFFD98270)
-    }
-
-private sealed class AiEvaluationUiState {
-    object Loading : AiEvaluationUiState()
-    data class Success(val evaluation: AiPhotoEvaluation) : AiEvaluationUiState()
-    data class Error(val error: Throwable) : AiEvaluationUiState()
 }
 
 @Composable
@@ -2327,12 +1872,9 @@ private fun VideoDetailPlayer(
     }
 }
 
-/**
- * 可缩放的图片组件
- * 使用 Telephoto 库支持大尺寸图片查看
- */
+@OptIn(ExperimentalTelephotoApi::class)
 @Composable
-private fun ZoomableImage(
+private fun GalleryDetailImage(
     photo: MediaData,
     colorSpace: MutableState<ColorSpace?>,
     showOrigin: Boolean,
@@ -2344,109 +1886,115 @@ private fun ZoomableImage(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-
-    var isLoading by remember { mutableStateOf(true) }
-    val maxZoom = max(photo.width, photo.height) / 500f
-    val zoomableState = rememberZoomableImageState(
-        zoomableState = rememberZoomableState(zoomSpec = ZoomSpec(maxZoomFactor = maxZoom))
+    val displayPhoto = if (viewModel.selectedTab == GalleryTab.SYSTEM) photo.relatedPhoto ?: photo else photo
+    val metadata = displayPhoto.metadata ?: photo.metadata
+    val refreshKey = viewModel.photoRefreshKeys[displayPhoto.id] ?: 0L
+    val isSettledActive = isActive && !isScrollInProgress
+    val previewMaxEdge = if (isSettledActive) 4096 else 1024
+    val useHdrScreenMode by rememberPreference(UserPreferences::useHdrScreenMode)
+    val allowHdrWindow = useHdrScreenMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+        !DeviceUtil.isHarmonyOS && LocalConfiguration.current.isScreenHdr
+    val photoLongEdge = max(
+        metadata?.width?.takeIf { it > 0 } ?: displayPhoto.width,
+        metadata?.height?.takeIf { it > 0 } ?: displayPhoto.height,
     )
-
-    LaunchedEffect(zoomableState.zoomableState.zoomFraction) {
-        onZoomChange((zoomableState.zoomableState.zoomFraction ?: 0f) > 0.01f)
+    val zoomSpec = remember(photoLongEdge) {
+        DynamicZoomSpec { inputs ->
+            ZoomSpec(
+                maximum = ZoomLimit(photoLongEdge * GALLERY_MAX_NATIVE_ZOOM / inputs.unscaledContentSize.maxDimension, OverzoomEffect.Disabled),
+            )
+        }
+    }
+    val zoom = rememberZoomableState(zoomSpec, autoApplyTransformations = false)
+    val isZoomed by remember(zoom) { derivedStateOf { zoom.relativeImageZoom() > 1.01f } }
+    var touchInProgress by remember { mutableStateOf(false) }
+    val doubleTap = remember(zoom, photoLongEdge) {
+        DoubleClickToZoomListener { state, centroid ->
+            val transformation = state.contentTransformation
+            if (!transformation.isSpecified) return@DoubleClickToZoomListener
+            val fittedEdge = (state.detailImageBounds().size.maxDimension / state.relativeImageZoom())
+            if (fittedEdge <= 0f) return@DoubleClickToZoomListener
+            val initialScale = transformation.scaleMetadata.initialScale
+            val fitScale = max(initialScale.scaleX, initialScale.scaleY)
+            val tapZoom = max(3f, photoLongEdge / fittedEdge)
+            DoubleClickToZoomListener.cycle(tapZoom * fitScale).onDoubleClick(state, centroid)
+        }
     }
 
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        val displayPhoto = if (viewModel.selectedTab == GalleryTab.SYSTEM) {
-            photo.relatedPhoto ?: photo
-        } else {
-            photo
-        }
-        // 使用 hashCode() 代替 toJson() 序列化，避免 composition 时做 JSON 序列化
-        val metadataHash = remember(displayPhoto.metadata, photo.metadata) {
-            displayPhoto.metadata?.hashCode() ?: photo.metadata?.hashCode() ?: 0
-        }
+    LaunchedEffect(isActive, isZoomed) {
+        if (isActive) onZoomChange(isZoomed)
+    }
 
-        var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-        var hdrBitmap by remember { mutableStateOf<Bitmap?>(null) }
-        var showHdr by remember { mutableStateOf(false) }
-        val hdrAlpha by animateFloatAsState(
-            targetValue = if (showHdr) 1f else 0f,
-            animationSpec = tween(durationMillis = 750, easing = LinearOutSlowInEasing),
-            label = "hdrFadeIn"
+    val previewRequest = remember(displayPhoto.id, displayPhoto.uri, metadata, showOrigin, refreshKey, isSettledActive) {
+        Any()
+    }
+    var displayedBitmap by remember(displayPhoto.id) { mutableStateOf<Bitmap?>(null) }
+    var loadedPreview by remember(previewRequest) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(previewRequest) {
+        suspend fun loadPreview(): Bitmap? = viewModel.getPreviewBitmap(
+            displayPhoto,
+            showOrigin = showOrigin,
+            ignoreDenoise = !isSettledActive,
+            maxEdge = previewMaxEdge,
         )
-        val refreshKey = viewModel.photoRefreshKeys[displayPhoto.id] ?: 0L
-        val isSettledActive = isActive && !isScrollInProgress
-        val previewMaxEdge = if (isSettledActive) 4096 else 1024
 
-        LaunchedEffect(displayPhoto.id, metadataHash, showOrigin, refreshKey, isSettledActive) {
-            isLoading = bitmap == null
-            bitmap = viewModel.getPreviewBitmap(
-                displayPhoto,
-                showOrigin = showOrigin,
-                ignoreDenoise = !isSettledActive,
-                maxEdge = previewMaxEdge
-            )
-            if (bitmap == null && viewModel.awaitPreparedPhotoReady(displayPhoto)) {
-                bitmap = viewModel.getPreviewBitmap(
-                    displayPhoto,
-                    showOrigin = showOrigin,
-                    ignoreDenoise = !isSettledActive,
-                    maxEdge = previewMaxEdge
-                )
-            }
-            colorSpace.value = bitmap?.colorSpace
-            isLoading = bitmap == null
+        val base = (loadPreview() ?: if (viewModel.awaitPreparedPhotoReady(displayPhoto)) loadPreview() else null)
+            ?: return@LaunchedEffect
+        if (displayedBitmap == null) displayedBitmap = base
+        val hdr = if (isSettledActive && !showOrigin && metadata?.manualHdrEffectEnabled == true) {
+            viewModel.getDetailBitmap(displayPhoto, maxEdge = previewMaxEdge)
+        } else {
+            null
+        }
+        val displayed = hdr ?: base
+        displayedBitmap = displayed
+        loadedPreview = displayed
+    }
 
-            if (displayPhoto.metadata?.manualHdrEffectEnabled == true && isSettledActive) {
-                hdrBitmap = viewModel.getDetailBitmap(displayPhoto, maxEdge = previewMaxEdge)
-                hdrBitmap?.let {
-                    colorSpace.value = it.colorSpace
-                }
-            } else {
-                hdrBitmap = null
+    LaunchedEffect(isActive, displayedBitmap) {
+        if (isActive) colorSpace.value = displayedBitmap?.colorSpace
+    }
+
+    var tileSource by remember(previewRequest, allowHdrWindow) { mutableStateOf<GalleryDetailTiles?>(null) }
+    LaunchedEffect(previewRequest, loadedPreview, allowHdrWindow) {
+        val preview = loadedPreview ?: return@LaunchedEffect
+        if (!isSettledActive) return@LaunchedEffect
+
+        suspend fun displayTiles(allowRender: Boolean) {
+            val source = viewModel.getDetailTileSource(displayPhoto, showOrigin, allowRender) ?: return
+            source.displayInGallery(context, preview, allowHdrWindow) {
+                if (!showOrigin) snapshotFlow { !touchInProgress && !zoom.isAnimationRunning }.first { it }
+                tileSource = it
             }
         }
+        displayTiles(allowRender = false)
+        if (showOrigin) return@LaunchedEffect
+        val previewEdge = max(preview.width, preview.height)
+        snapshotFlow { zoom.relativeImageZoom() > 1.01f && zoom.detailImageBounds().size.maxDimension >= previewEdge * 0.9f }
+            .first { it }
+        displayTiles(allowRender = true)
+    }
 
-        LaunchedEffect(hdrBitmap, showOrigin, isActive) {
-            delay(300)
-            showHdr = hdrBitmap != null && !showOrigin && isActive
-        }
-
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val bitmap = displayedBitmap
         if (bitmap != null) {
-            val imageModel = remember(displayPhoto.id, metadataHash, bitmap) {
-                ImageRequest.Builder(context)
-                    .data(bitmap)
-                    .crossfade(false) // 禁用交叉淡入淡出，避免滑动时同时渲染两张大图
-                    .build()
-            }
-
-            ZoomableAsyncImage(
-                model = imageModel,
-                contentDescription = displayPhoto.displayName,
-                contentScale = ContentScale.Fit,
-                state = zoomableState,
-                onDoubleClick = DoubleClickToZoomListener.cycle(maxZoomFactor = 3f),
-                modifier = Modifier.fillMaxSize().autoRotate(matchParentSize = true)
-            )
-        }
-
-        if (showHdr && hdrBitmap != null) {
-            val imageModel = remember(displayPhoto.id, metadataHash, hdrBitmap) {
-                ImageRequest.Builder(context)
-                    .data(hdrBitmap)
-                    .crossfade(false) // 禁用交叉淡入淡出，避免滑动时同时渲染两张大图
-                    .build()
-            }
-
-            ZoomableAsyncImage(
-                model = imageModel,
-                contentDescription = displayPhoto.displayName,
-                contentScale = ContentScale.Fit,
-                state = zoomableState,
-                modifier = Modifier.fillMaxSize().alpha(hdrAlpha).autoRotate(matchParentSize = true)
+            GalleryDetailImageViewport(
+                bitmap = bitmap,
+                tiles = tileSource,
+                zoom = zoom,
+                description = displayPhoto.displayName,
+                onDoubleClick = doubleTap,
+                modifier = Modifier.fillMaxSize().autoRotate(matchParentSize = true).pointerInput(Unit) {
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                touchInProgress = awaitPointerEvent(PointerEventPass.Initial).changes.any { it.pressed }
+                            }
+                        }
+                    } finally {
+                        touchInProgress = false
+                    }
+                },
             )
         }
 
@@ -2468,13 +2016,18 @@ private fun ZoomableImage(
             }
         }
 
-        if (isLoading) {
+        if (bitmap == null) {
             CircularProgressIndicator(
                 color = AccentColor,
                 modifier = Modifier.size(48.dp)
             )
         }
     }
+}
+
+private fun ZoomableState.relativeImageZoom(): Float {
+    val transformation = contentTransformation
+    return if (transformation.isSpecified) transformation.scaleMetadata.userZoom else 1f
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)

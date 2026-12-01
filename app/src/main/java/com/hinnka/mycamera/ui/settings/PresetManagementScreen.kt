@@ -1,5 +1,7 @@
 package com.hinnka.mycamera.ui.settings
 
+import com.hinnka.mycamera.ui.components.presetDisplayName
+import com.hinnka.mycamera.ui.prefs.preferenceValue
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -44,6 +46,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,11 +99,14 @@ fun PresetManagementScreen(
     modifier: Modifier = Modifier
 ) {
     val allPresets by viewModel.allPresets.collectAsState()
-    val activePresetId by viewModel.activePresetId.collectAsState()
+    val cameraState by viewModel.state.collectAsState()
+    val isProfessionalMode by remember(viewModel) { derivedStateOf { cameraState.isProfessionalMode } }
+    val activePresetId by preferenceValue { it.activePresetId }
     val activePresetModified by viewModel.isActivePresetModified.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var localPresets by remember { mutableStateOf(allPresets) }
+    var presetOrderChanged by remember { mutableStateOf(false) }
     var deletingPreset by remember { mutableStateOf<CameraPreset?>(null) }
     var showRestoreDefaultsDialog by remember { mutableStateOf(false) }
     var isImporting by remember { mutableStateOf(false) }
@@ -167,20 +173,18 @@ fun PresetManagementScreen(
         }
     }
 
-    LaunchedEffect(allPresets) {
-        val localIds = localPresets.map { it.id }
-        val incomingIds = allPresets.map { it.id }
-        if (localIds.toSet() != incomingIds.toSet()) {
+    LaunchedEffect(allPresets, presetOrderChanged) {
+        localPresets = if (presetOrderChanged) {
+            val localIds = localPresets.map { it.id }.toSet()
             val byId = allPresets.associateBy { it.id }
-            localPresets = localIds.mapNotNull { byId[it] } + allPresets.filter { it.id !in localIds }
+            localPresets.mapNotNull { byId[it.id] } + allPresets.filter { it.id !in localIds }
         } else {
-            val byId = allPresets.associateBy { it.id }
-            localPresets = localPresets.mapNotNull { byId[it.id] }
+            allPresets
         }
     }
 
     fun saveOrderAndBack() {
-        viewModel.savePresetOrder(localPresets)
+        if (presetOrderChanged) viewModel.savePresetOrder(localPresets.map { it.id })
         onBack()
     }
 
@@ -193,7 +197,8 @@ fun PresetManagementScreen(
         val toId = to.key as? String ?: return@rememberReorderableLazyListState
         val fromIndex = localPresets.indexOfFirst { it.id == fromId }
         val toIndex = localPresets.indexOfFirst { it.id == toId }
-        if (fromIndex != -1 && toIndex != -1) {
+        if (fromIndex != -1 && toIndex != -1 && fromIndex != toIndex) {
+            presetOrderChanged = true
             localPresets = localPresets.toMutableList().apply {
                 add(toIndex, removeAt(fromIndex))
             }
@@ -275,12 +280,15 @@ fun PresetManagementScreen(
         ) {
             itemsIndexed(localPresets, key = { _, preset -> preset.id }) { _, preset ->
                 val displayName = presetDisplayName(preset)
+                val selectable = preset.isAvailableInMode(isProfessionalMode)
+                val isActive = selectable && activePresetId == preset.id
                 ReorderableItem(reorderableLazyListState, key = preset.id) { isDragging ->
                     PresetManagementItem(
                         preset = preset,
                         displayName = displayName,
-                        isActive = activePresetId == preset.id,
-                        isModified = activePresetModified && activePresetId == preset.id,
+                        selectable = selectable,
+                        isActive = isActive,
+                        isModified = isActive && activePresetModified,
                         isDragging = isDragging,
                         isExporting = exportingPresetId == preset.id,
                         dragModifier = Modifier.draggableHandle(),
@@ -346,6 +354,7 @@ fun PresetManagementScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        presetOrderChanged = false
                         viewModel.resetToDefaultPresets()
                         showRestoreDefaultsDialog = false
                     }
@@ -366,6 +375,7 @@ fun PresetManagementScreen(
 private fun PresetManagementItem(
     preset: CameraPreset,
     displayName: String,
+    selectable: Boolean,
     isActive: Boolean,
     isModified: Boolean,
     isDragging: Boolean,
@@ -386,7 +396,7 @@ private fun PresetManagementItem(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onSelect)
+            .clickable(enabled = selectable, onClick = onSelect)
             .border(1.dp, borderColor, RoundedCornerShape(10.dp)),
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(containerColor = cardColor)
@@ -429,6 +439,7 @@ private fun PresetManagementItem(
 
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     val rawRenderingEngine = RawRenderingEngine.fromPersistedName(preset.rawRenderingEngine)
+                    if (preset.professionalModeOnly) PresetFeatureText(stringResource(R.string.preset_professional_mode_only))
                     PresetFeatureText(preset.aspectRatio.removePrefix("RATIO_").replace("_", ":"))
                     if (rawRenderingEngine == RawRenderingEngine.Spektrafilm ||
                         rawRenderingEngine == RawRenderingEngine.Fotufilm
@@ -479,20 +490,6 @@ private fun PresetManagementItem(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun presetDisplayName(preset: CameraPreset): String {
-    return when (preset.id) {
-        "builtin_default" -> stringResource(R.string.default_text)
-        "builtin_hasselblad_natural" -> stringResource(R.string.preset_builtin_hasselblad_natural)
-        "builtin_portrait" -> stringResource(R.string.preset_builtin_portrait)
-        "builtin_classic_film" -> stringResource(R.string.preset_builtin_classic_film)
-        "builtin_monochrome" -> stringResource(R.string.preset_builtin_monochrome)
-        "builtin_cinematic" -> stringResource(R.string.preset_builtin_cinematic)
-        "builtin_leica_m9_moment" -> stringResource(R.string.preset_builtin_leica_m9_moment)
-        else -> preset.name
     }
 }
 

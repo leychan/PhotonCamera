@@ -76,7 +76,7 @@ class ScreenCapturePipActivity : AppCompatActivity() {
         override fun onReceive(context: android.content.Context?, intent: Intent?) {
             if (intent?.action == PhantomPipPreviewCoordinator.ACTION_STOP_PHANTOM_PIP_PREVIEW) {
                 lifecycleScope.launch {
-                    userPreferencesRepository.savePhantomMode(false)
+                    userPreferencesRepository.update { phantomMode = false }
                 }
                 controller.stopCapture()
                 finish()
@@ -173,7 +173,7 @@ class ScreenCapturePipActivity : AppCompatActivity() {
         PLog.d(TAG, "handleCaptureClosed")
         hasReleasedCapture = true
         lifecycleScope.launch {
-            userPreferencesRepository.savePhantomMode(false)
+            userPreferencesRepository.update { phantomMode = false }
         }
         controller.release()
         ScreenCapturePipState.setInPipMode(false)
@@ -320,13 +320,10 @@ private fun ScreenCapturePipContent(
                 glSurfaceView.setLensFacing(1)
                 glSurfaceView.setDeviceRotation(0)
                 glSurfaceView.setCalibrationOffset(0)
-                glSurfaceView.setLut(renderConfig.creativeLutConfig)
-                glSurfaceView.setLutEnabled(renderConfig.creativeLutConfig != null)
-                glSurfaceView.setColorRecipeEnabled(!renderConfig.creativeColorRecipeParams.isDefault())
+                glSurfaceView.setCreativeLook(renderConfig.creativeLutConfig, renderConfig.creativeColorRecipeParams)
                 // MediaProjection feeds the SurfaceTexture with a vertically flipped source space.
                 // Map the user-selected crop from display coordinates into projection coordinates here.
                 glSurfaceView.setSourceCrop(renderConfig.crop.flipVertically())
-                glSurfaceView.setParams(renderConfig.creativeColorRecipeParams)
                 glSurfaceView.getRenderSurface()?.let { surface ->
                     controller.attachPreviewSurface(
                         surface = surface,
