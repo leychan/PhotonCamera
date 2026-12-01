@@ -39,6 +39,31 @@ class HardwareLutVideoRenderer(
 ) {
     companion object {
         private const val TAG = "HardwareLutVideoRenderer"
+
+        private val VERTEX_SHADER_HOMOGRAPHY = """
+            #version 300 es
+            in vec4 aPosition;
+            in vec2 aTexCoord;
+            out vec2 vNdcCoord;
+            void main() {
+                gl_Position = aPosition;
+                vNdcCoord = aTexCoord * 2.0 - 1.0;
+            }
+        """.trimIndent()
+
+        private val FRAGMENT_SHADER_HOMOGRAPHY_2D = """
+            #version 300 es
+            precision highp float;
+            in vec2 vNdcCoord;
+            out vec4 fragColor;
+            uniform highp sampler2D uCameraTexture;
+            uniform highp mat3 uHomography;
+            void main() {
+                vec3 projected = uHomography * vec3(vNdcCoord, 1.0);
+                vec2 uv = (projected.xy / projected.z) * 0.5 + 0.5;
+                fragColor = texture(uCameraTexture, uv);
+            }
+        """.trimIndent()
     }
 
     // EGL
@@ -55,19 +80,12 @@ class HardwareLutVideoRenderer(
     private var indexBuffer: ShortBuffer? = null
 
     // Cached locations
-    private var uMVPMatrixLoc = -1
-    private var uSTMatrixLoc = -1
-    private var uCropRectLoc = -1
+    private var uHomographyLoc = -1
     private var uCameraTextureLoc = -1
     private var aPositionLoc = -1
     private var aTexCoordLoc = -1
 
     private var isInitialized = false
-
-    private val fullCropRect = floatArrayOf(0f, 0f, 1f, 1f)
-    private val identityMatrix = FloatArray(16).apply {
-        Matrix.setIdentityM(this, 0)
-    }
 
     // 空实现，不再需要
     fun updateConfig(lutConfig: LutConfig?, colorRecipeParams: ColorRecipeParams?) {
@@ -193,11 +211,11 @@ class HardwareLutVideoRenderer(
     }
 
     private fun initGL() {
-        // 使用 COPY_2D Shader
-        val vs = compileShader(GLES30.GL_VERTEX_SHADER, Shaders.VERTEX_SHADER)
-        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, Shaders.FRAGMENT_SHADER_COPY_2D)
+        // 使用透视单应性 2D 采样 Shader（零额外 Pass 支持 3 轴 EIS 透视防抖）
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER_HOMOGRAPHY)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_HOMOGRAPHY_2D)
         if (vs == 0 || fs == 0) {
-            PLog.e(TAG, "Failed to compile video copy shaders")
+            PLog.e(TAG, "Failed to compile video homography shaders")
             return
         }
 
@@ -205,13 +223,11 @@ class HardwareLutVideoRenderer(
         GLES30.glDeleteShader(vs)
         GLES30.glDeleteShader(fs)
         if (shaderProgram == 0) {
-            PLog.e(TAG, "Failed to link video copy program")
+            PLog.e(TAG, "Failed to link video homography program")
             return
         }
 
-        uMVPMatrixLoc = GLES30.glGetUniformLocation(shaderProgram, "uMVPMatrix")
-        uSTMatrixLoc = GLES30.glGetUniformLocation(shaderProgram, "uSTMatrix")
-        uCropRectLoc = GLES30.glGetUniformLocation(shaderProgram, "uCropRect")
+        uHomographyLoc = GLES30.glGetUniformLocation(shaderProgram, "uHomography")
         uCameraTextureLoc = GLES30.glGetUniformLocation(shaderProgram, "uCameraTexture")
         aPositionLoc = GLES30.glGetAttribLocation(shaderProgram, "aPosition")
         aTexCoordLoc = GLES30.glGetAttribLocation(shaderProgram, "aTexCoord")
@@ -244,6 +260,7 @@ class HardwareLutVideoRenderer(
         timestampUs: Long,
         mirrorHorizontally: Boolean = false,
         mirrorVertically: Boolean = false,
+        homography: FloatArray = LivePhotoGyroStabilizer.IDENTITY_HOMOGRAPHY,
         fenceSync: EGLSync? = null,
     ) {
         if (!isInitialized || textureId == 0 || shaderProgram == 0) return
@@ -266,22 +283,15 @@ class HardwareLutVideoRenderer(
             }
         }
 
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glViewport(0, 0, width, height)
-        GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(shaderProgram)
 
-        // 录制链路复用 LutRenderer 的顶点着色器，因此必须显式提供完整纹理裁剪区域。
-        if (uSTMatrixLoc != -1) GLES30.glUniformMatrix4fv(uSTMatrixLoc, 1, false, stMatrix, 0)
-        if (uMVPMatrixLoc != -1) GLES30.glUniformMatrix4fv(uMVPMatrixLoc, 1, false, identityMatrix, 0)
-        if (uCropRectLoc != -1) {
-            GLES30.glUniform4f(
-                uCropRectLoc,
-                fullCropRect[0],
-                fullCropRect[1],
-                fullCropRect[2],
-                fullCropRect[3]
-            )
+        if (uHomographyLoc != -1) {
+            val safeHomography = if (homography.size == 9) homography else LivePhotoGyroStabilizer.IDENTITY_HOMOGRAPHY
+            GLES30.glUniformMatrix3fv(uHomographyLoc, 1, false, safeHomography, 0)
         }
 
         // 绑定 2D 纹理

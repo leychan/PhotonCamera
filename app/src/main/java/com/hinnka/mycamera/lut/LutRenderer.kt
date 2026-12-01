@@ -873,7 +873,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             livePhotoSlotHeight = height
             nextLivePhotoSlotIndex = 0
             val ids = IntArray(1)
-            for (i in 0 until 3) {
+            for (i in 0 until 10) {
                 GLES30.glGenFramebuffers(1, ids, 0)
                 val slotFboId = ids[0]
                 GLES30.glGenTextures(1, ids, 0)
@@ -919,8 +919,15 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 return slot
             }
         }
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastLivePhotoSlotDropLogMs >= 500L) {
+            lastLivePhotoSlotDropLogMs = nowMs
+            PLog.w(TAG, "Live Photo frame dropped: all $count slots busy")
+        }
         return null
     }
+
+    private var lastLivePhotoSlotDropLogMs: Long = 0L
 
     private fun retireLivePhotoSlots(forceEnqueueAll: Boolean = false) {
         for (slot in livePhotoSlots) {
@@ -1472,8 +1479,9 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             }
 
             var postProcessMaterialized = false
+            val needsMaterializedPostProcess = filmGrainEnabled || (liveRecorder != null && liveRecorder.isRecording())
             if (
-                filmGrainEnabled &&
+                needsMaterializedPostProcess &&
                 postProcessEffectEnabled &&
                 setupFilmGrainSourceFramebuffer(currentWidth, currentHeight)
             ) {
@@ -1542,26 +1550,17 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                     lastLivePhotoFrameTimestampNs = currentFrameTimestampNs
 
                     val applyRotation = getApplyRotation()
-                    val isSwapped = applyRotation % 180 != 0
-                    val targetWidth = if (isSwapped) viewportHeight else viewportWidth
-                    val targetHeight = if (isSwapped) viewportWidth else viewportHeight
-                    val rotationMatrix = FloatArray(16)
-                    Matrix.setIdentityM(rotationMatrix, 0)
-                    if (applyRotation != 0) {
-                        Matrix.translateM(rotationMatrix, 0, 0.5f, 0.5f, 0f)
-                        Matrix.rotateM(rotationMatrix, 0, applyRotation.toFloat(), 0f, 0f, 1f)
-                        Matrix.translateM(rotationMatrix, 0, -0.5f, -0.5f, 0f)
-                    }
                     liveRecorder.onPreviewFrame(
                         textureId = slot.textureId,
-                        transformMatrix = rotationMatrix,
-                        width = targetWidth,
-                        height = targetHeight,
+                        transformMatrix = identityMatrix,
+                        width = currentWidth,
+                        height = currentHeight,
                         timestampNs = currentFrameTimestampNs,
                         lutConfig = currentLutConfig,
                         params = getCurrentRecipeParams(),
                         sharedContext = sharedContext,
                         sharedDisplay = sharedDisplay,
+                        orientationDegrees = applyRotation,
                         fenceSync = fenceSync,
                         onFrameConsumed = {
                             slot.inUse.set(false)

@@ -449,18 +449,33 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         }
     }
 
-    /** Capture both representations from the same rendered frame, with callbacks on the main thread. */
+    /** Capture preview representations from the same rendered frame, with callbacks on the main thread. */
     fun capturePhotoPreviewFrames(
+        displayMaxLongEdge: Int? = 720,
+        originalMaxLongEdge: Int? = 256,
+        includeOriginal: Boolean = true,
         onDisplayCaptured: (Bitmap) -> Unit,
-        onOriginalCaptured: (Bitmap) -> Unit,
+        onOriginalCaptured: (Bitmap) -> Unit = {},
     ) {
         queueEvent {
             // Read the final display before the original pass can reuse intermediate render targets.
-            renderer.capturePreviewFrame(source = PreviewCaptureSource.FinalDisplay) { bitmap ->
+            val displayCallback: (Bitmap) -> Unit = { bitmap ->
                 post { onDisplayCaptured(bitmap) }
             }
-            renderer.capturePreviewFrame(source = PreviewCaptureSource.Original) { bitmap ->
-                post { onOriginalCaptured(bitmap) }
+            if (displayMaxLongEdge != null) {
+                renderer.capturePreviewFrame(displayMaxLongEdge, PreviewCaptureSource.FinalDisplay, displayCallback)
+            } else {
+                renderer.capturePreviewFrame(source = PreviewCaptureSource.FinalDisplay, onCaptured = displayCallback)
+            }
+            if (includeOriginal) {
+                val originalCallback: (Bitmap) -> Unit = { bitmap ->
+                    post { onOriginalCaptured(bitmap) }
+                }
+                if (originalMaxLongEdge != null) {
+                    renderer.capturePreviewFrame(originalMaxLongEdge, PreviewCaptureSource.Original, originalCallback)
+                } else {
+                    renderer.capturePreviewFrame(source = PreviewCaptureSource.Original, onCaptured = originalCallback)
+                }
             }
             requestRender()
         }

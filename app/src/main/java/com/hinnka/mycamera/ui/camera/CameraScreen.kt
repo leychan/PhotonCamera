@@ -1840,19 +1840,22 @@ fun CameraScreen(
                         }
                     }
 
-                    if (enableDevelopAnimation && state.captureMode == CaptureMode.PHOTO) {
-                        viewModel.glSurfaceView?.capturePreviewFrame(maxLongEdge = 1440) { bitmap ->
-                            if (scope.isActive && enableDevelopAnimation &&
-                                currentCaptureModeForEffects == CaptureMode.PHOTO
-                            ) {
-                                pendingCaptureAnimationBitmap?.recycleIfAlive()
-                                pendingCaptureAnimationBitmap = bitmap
-                            } else {
-                                bitmap.recycleIfAlive()
+                    val developPreviewCallback: ((Bitmap) -> Unit)? =
+                        if (enableDevelopAnimation && state.captureMode == CaptureMode.PHOTO) {
+                            { bitmap ->
+                                if (scope.isActive && enableDevelopAnimation &&
+                                    currentCaptureModeForEffects == CaptureMode.PHOTO
+                                ) {
+                                    pendingCaptureAnimationBitmap?.recycleIfAlive()
+                                    pendingCaptureAnimationBitmap = bitmap
+                                } else {
+                                    bitmap.recycleIfAlive()
+                                }
                             }
+                        } else {
+                            null
                         }
-                    }
-                    viewModel.capture()
+                    viewModel.capture(onDevelopPreviewCaptured = developPreviewCallback)
                 },
                 onGalleryClick = {
                     onGalleryClick()
@@ -2307,6 +2310,7 @@ private fun Controls(
                     isVideoProcessing = state.videoRecordingState.isProcessing,
                     isPaused = state.videoRecordingState.isPaused,
                     allowLongPress = state.captureMode == CaptureMode.PHOTO &&
+                        !state.isRawCaptureEnabled && !state.isLivePhotoEnabled &&
                         !useMultipleExposure && !state.ultraHighResolutionEnabled,
                     multipleExposureEnabled = useMultipleExposure && state.captureMode == CaptureMode.PHOTO,
                     multipleExposureProgress = multipleExposureState.capturedCount.toFloat() /
@@ -2577,40 +2581,58 @@ fun CaptureButton(
             isVideoProcessing ||
             (captureMode == CaptureMode.VIDEO && isVideoRecording)
     )
+    val currentCanTriggerTap by rememberUpdatedState(!isCapturing && !isVideoProcessing)
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnLongPressStart by rememberUpdatedState(onLongPressStart)
+    val currentOnLongPressEnd by rememberUpdatedState(onLongPressEnd)
 
     PhysicalButton(
         modifier = modifier
             .size(CameraControlsLayoutDefaults.CaptureButtonSize)
             .scale(scale)
             .pointerInput(allowLongPress) {
-                var isLongPressStarted = false
-                detectTapGestures(
-                    onTap = {
-                        if (!isCapturing && !isVideoProcessing) {
-                            onTap()
-                        }
-                    },
-                    onLongPress = if (allowLongPress) {
-                        {
-                            if (!currentDisabled) {
-                                isLongPressStarted = true
-                                onLongPressStart()
-                            }
-                        }
-                    } else null,
-                    onPress = {
+                if (!allowLongPress) {
+                    // 非长按连拍模式（专业 RAW、实况、视频等）：按下瞬间即触发快门，消除抬手延迟
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
                         isPressed = true
-                        isLongPressStarted = false
+                        if (currentCanTriggerTap) {
+                            currentOnTap()
+                        }
                         try {
-                            tryAwaitRelease()
+                            waitForUpOrCancellation()
                         } finally {
                             isPressed = false
-                            if (isLongPressStarted) {
-                                onLongPressEnd()
-                            }
                         }
                     }
-                )
+                } else {
+                    var isLongPressStarted = false
+                    detectTapGestures(
+                        onTap = {
+                            if (currentCanTriggerTap) {
+                                currentOnTap()
+                            }
+                        },
+                        onLongPress = {
+                            if (!currentDisabled) {
+                                isLongPressStarted = true
+                                currentOnLongPressStart()
+                            }
+                        },
+                        onPress = {
+                            isPressed = true
+                            isLongPressStarted = false
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                isPressed = false
+                                if (isLongPressStarted) {
+                                    currentOnLongPressEnd()
+                                }
+                            }
+                        }
+                    )
+                }
             },
         shape = CircleShape,
         contentAlignment = Alignment.Center

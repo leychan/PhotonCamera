@@ -159,6 +159,7 @@ private data class CaptureSettingsSnapshot(
     // Exposure matching needs the unfiltered source; UI placeholders need the displayed look.
     @Volatile var originalThumbnail: Bitmap? = null,
     @Volatile var displayThumbnail: Bitmap? = null,
+    val onDevelopPreviewCaptured: ((Bitmap) -> Unit)? = null,
     var livePhotoVideo: CompletableDeferred<Pair<File, Long>?>? = null,
     var captureId: Long = 0L,
     @Volatile var captureCompleted: Boolean = false,
@@ -1752,6 +1753,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 CaptureProcessingQueue.enqueue(photo.frames.map { it.image }) {
                     try {
                         shotSettings.galleryRegistration.await()
+                        if (photo.state.isLivePhotoEnabled && shotSettings.livePhotoVideo != null) {
+                            cameraController.livePhotoRecorder.awaitPostRollComplete()
+                        }
                         processCapturedPhoto(photo, shotSettings)
                     } finally {
                         GalleryManager.finishProcessingPhoto(
@@ -2596,7 +2600,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val activityManager = context.getSystemService(ActivityManager::class.java)
         val powerManager = context.getSystemService(PowerManager::class.java)
         val constrainedMemory = activityManager?.let {
-            it.isLowRamDevice || it.memoryClass < MIN_PREWARM_MEMORY_CLASS_MB
+            it.isLowRamDevice || it.largeMemoryClass < MIN_PREWARM_MEMORY_CLASS_MB
         } ?: true
         val powerSave = powerManager?.isPowerSaveMode ?: true
         val thermalStatus = powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
@@ -3044,7 +3048,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun capture() {
+    fun capture(onDevelopPreviewCaptured: ((Bitmap) -> Unit)? = null) {
         if (state.value.captureMode == CaptureMode.VIDEO) {
             if (state.value.videoRecordingState.isProcessing) {
                 return
@@ -3096,14 +3100,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 // 倒计时结束，拍照
                 cameraController.setCountdownValue(0)
-                submitPhotoCapture()
+                submitPhotoCapture(onDevelopPreviewCaptured)
             }
         } else {
-            submitPhotoCapture()
+            submitPhotoCapture(onDevelopPreviewCaptured)
         }
     }
 
-    private fun snapshotCaptureSettings(): CaptureSettingsSnapshot {
+    private fun snapshotCaptureSettings(
+        onDevelopPreviewCaptured: ((Bitmap) -> Unit)? = null,
+    ): CaptureSettingsSnapshot {
         val look = currentLutLook.value
         return CaptureSettingsSnapshot(
             state = state.value,
@@ -3118,11 +3124,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             deviceRotation = OrientationObserver.captureRotationDegrees.toInt(),
             blackBorderCrop = currentRawBlackBorderCrop(),
             multipleExposure = multipleExposureState.enabled && !state.value.ultraHighResolutionEnabled,
+            onDevelopPreviewCaptured = onDevelopPreviewCaptured,
         )
     }
 
-    private fun submitPhotoCapture() {
-        val settings = snapshotCaptureSettings()
+    private fun submitPhotoCapture(onDevelopPreviewCaptured: ((Bitmap) -> Unit)? = null) {
+        val settings = snapshotCaptureSettings(onDevelopPreviewCaptured)
         cameraController.capture { id ->
             settings.captureId = id
             pendingCaptureSettings[id] = settings
@@ -4175,15 +4182,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val rotation = capturePreviewThumbnailRotation()
+        // Only RAW exposure matching needs the unfiltered original preview; 256px is sufficient.
+        val needsOriginalForRawExposureMatch = settings.state.isRawCaptureEnabled
         glView.capturePhotoPreviewFrames(
+            displayMaxLongEdge = 720,
+            originalMaxLongEdge = 256,
+            includeOriginal = needsOriginalForRawExposureMatch,
             onDisplayCaptured = { bitmap ->
+                val developCallback = settings.onDevelopPreviewCaptured
                 val thumbnail = rotatePreviewBitmapForCapture(bitmap, rotation)
+                if (developCallback != null) {
+                    val developBitmap = if (thumbnail === bitmap) {
+                        bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, false)
+                    } else {
+                        bitmap
+                    }
+                    if (developBitmap != null) {
+                        developCallback(developBitmap)
+                    }
+                } else if (thumbnail !== bitmap && !bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
                 settings.displayThumbnail = thumbnail
                 GalleryManager.updateProcessingThumbnail(settings.photoId, thumbnail)
                 publishCapturedThumbnail(settings)
             },
             onOriginalCaptured = { bitmap ->
                 val thumbnail = rotatePreviewBitmapForCapture(bitmap, rotation)
+                if (thumbnail !== bitmap && !bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
                 settings.originalThumbnail = thumbnail
                 previewThumbnail = thumbnail
             },
@@ -5375,30 +5403,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             withContext(Dispatchers.IO) {
-                GalleryManager.saveVideo(context, photoId, livePhotoVideoDeferred)
-
-                GalleryManager.savePhoto(
-                    context,
-                    photoId,
-                    image,
-                    settings.originalThumbnail,
-                    rotation,
-                    aspectRatio,
-                    resolvedCharacteristics,
-                    captureResult,
-                    shouldAutoSave,
-                    contentRepository.photoProcessor,
-                    sharpeningValue,
-                    noiseReductionValue,
-                    chromaNoiseReductionValue,
-                    photoQualityValue,
-                    exposureBias = captureExposureBias,
-                    captureExposureCompensationEv = captureExposureCompensationEv,
-                    exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
-                    useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
-                )
+                coroutineScope {
+                    val videoSaveJob = livePhotoVideoDeferred?.let { deferred ->
+                        async { GalleryManager.saveVideo(context, photoId, deferred) }.also {
+                            GalleryManager.registerPendingVideoSave(photoId, it)
+                        }
+                    }
+                    try {
+                        GalleryManager.savePhoto(
+                            context,
+                            photoId,
+                            image,
+                            settings.originalThumbnail,
+                            rotation,
+                            aspectRatio,
+                            resolvedCharacteristics,
+                            captureResult,
+                            shouldAutoSave,
+                            contentRepository.photoProcessor,
+                            sharpeningValue,
+                            noiseReductionValue,
+                            chromaNoiseReductionValue,
+                            photoQualityValue,
+                            exposureBias = captureExposureBias,
+                            captureExposureCompensationEv = captureExposureCompensationEv,
+                            exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
+                            useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                        )
+                    } finally {
+                        GalleryManager.clearPendingVideoSave(photoId)
+                        videoSaveJob?.await()
+                    }
+                }
             }
-            if (isRawCapture && GalleryManager.getPhotoFile(context, photoId).length() == 0L) return
+            val rawPublished = !isRawCapture ||
+                GalleryManager.loadMetadata(context, photoId)?.isFinalizedCapture == true ||
+                GalleryManager.getPhotoFile(context, photoId).length() > 0L
+            if (!rawPublished) return
             PLog.d(TAG, "Image saved: $photoId, LUT: $lutIdToSave, Frame: $frameIdToSave")
             if (markCapturedThumbnailSaved(settings, photoId)) {
                 _imageSavedEvent.emit(photoId)
@@ -5795,36 +5836,49 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             withContext(Dispatchers.IO) {
-                GalleryManager.saveVideo(context, photoId, livePhotoVideoDeferred)
-
-                GalleryManager.saveStackedPhoto(
-                    context,
-                    photoId,
-                    images,
-                    rotation,
-                    aspectRatio,
-                    characteristics,
-                    captureResult,
-                    shouldAutoSave,
-                    contentRepository.photoProcessor,
-                    sharpeningValue,
-                    noiseReductionValue,
-                    chromaNoiseReductionValue,
-                    photoQualityValue,
-                    useSuperResolution = useSuperRes,
-                    superResolutionScale = superResScale,
-                    exposureBias = captureExposureBias,
-                    captureExposureCompensationEv = captureExposureCompensationEv,
-                    exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
-                    capturePreviewThumbnail = settings.originalThumbnail,
-                    rawStackFrames = frames,
-                    rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
-                    rawMaxSpatialOutputMode = rawSpatialOutputMode,
-                    rawMaxMergeMethod = rawMaxMergeMethod,
-                    useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
-                )
+                coroutineScope {
+                    val videoSaveJob = livePhotoVideoDeferred?.let { deferred ->
+                        async { GalleryManager.saveVideo(context, photoId, deferred) }.also {
+                            GalleryManager.registerPendingVideoSave(photoId, it)
+                        }
+                    }
+                    try {
+                        GalleryManager.saveStackedPhoto(
+                            context,
+                            photoId,
+                            images,
+                            rotation,
+                            aspectRatio,
+                            characteristics,
+                            captureResult,
+                            shouldAutoSave,
+                            contentRepository.photoProcessor,
+                            sharpeningValue,
+                            noiseReductionValue,
+                            chromaNoiseReductionValue,
+                            photoQualityValue,
+                            useSuperResolution = useSuperRes,
+                            superResolutionScale = superResScale,
+                            exposureBias = captureExposureBias,
+                            captureExposureCompensationEv = captureExposureCompensationEv,
+                            exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
+                            capturePreviewThumbnail = settings.originalThumbnail,
+                            rawStackFrames = frames,
+                            rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
+                            rawMaxSpatialOutputMode = rawSpatialOutputMode,
+                            rawMaxMergeMethod = rawMaxMergeMethod,
+                            useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                        )
+                    } finally {
+                        GalleryManager.clearPendingVideoSave(photoId)
+                        videoSaveJob?.await()
+                    }
+                }
             }
-            if (isRawStack && GalleryManager.getPhotoFile(context, photoId).length() == 0L) {
+            val rawStackPublished = !isRawStack ||
+                GalleryManager.loadMetadata(context, photoId)?.isFinalizedCapture == true ||
+                GalleryManager.getPhotoFile(context, photoId).length() > 0L
+            if (!rawStackPublished) {
                 if (captureInfo.isUltraHighResolutionRaw) {
                     PLog.e(TAG, "Ultra-high-resolution RAW burst did not publish a JPEG: $photoId")
                     GalleryManager.deletePhotoOnly(context, photoId)
