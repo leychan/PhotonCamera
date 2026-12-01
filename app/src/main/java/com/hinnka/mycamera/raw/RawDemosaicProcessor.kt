@@ -36,6 +36,7 @@ import com.hinnka.mycamera.processor.GpuBayerSource
 import com.hinnka.mycamera.processor.GpuLinearRgbSource
 import com.hinnka.mycamera.processor.GpuLinearRgbStorage
 import com.hinnka.mycamera.processor.GpuStackCompletionTimeline
+import com.hinnka.mycamera.processor.MgcGlesProgramCache
 import com.hinnka.mycamera.processor.RawNoiseModel
 import com.hinnka.mycamera.processor.RawStackResult
 import com.hinnka.mycamera.processor.RawStackRuntimeDebug
@@ -372,6 +373,12 @@ class RawDemosaicProcessor {
             }.onFailure { error ->
                 PLog.w(TAG, "RAW render engine prewarm failed", error)
             }.getOrDefault(false)
+            currentCoroutineContext().ensureActive()
+            runCatching {
+                MgcGlesProgramCache.prewarmMgcShaders()
+            }.onFailure { error ->
+                PLog.w(TAG, "MGC/Sabre shader prewarm failed", error)
+            }
             currentCoroutineContext().ensureActive()
             GlesGpuCompletion.awaitSubmittedWork(
                 label = "RAW capture prewarm",
@@ -1479,6 +1486,8 @@ class RawDemosaicProcessor {
     /** Final SDR/HDR pixels keep the RGBA16F layout all the way into the Bitmap. */
     private val outputTransfer = RawFloatTextureTransfer(RawFloatTextureTransfer.Layout.HALF)
     private var outputTransferAvailable = false
+    private val sdr8OutputTransfer = RawFloatTextureTransfer(RawFloatTextureTransfer.Layout.UBYTE)
+    private var sdr8OutputTransferAvailable = false
     /** RAISR reads the finalized tile as float RGBA, so it needs its own transfer layout. */
     private val raisrTransfer = RawFloatTextureTransfer(RawFloatTextureTransfer.Layout.FLOAT)
     /** Lifted MGC RAISR finish-stage magnification; only used at the 2x output scale. */
@@ -4953,6 +4962,8 @@ class RawDemosaicProcessor {
         outputFramebufferId = 0
         outputTransfer.releaseBuffers()
         outputTransferAvailable = false
+        sdr8OutputTransfer.releaseBuffers()
+        sdr8OutputTransferAvailable = false
         checkGlError("releaseTiledRenderFramebuffers")
     }
 
@@ -5145,6 +5156,8 @@ class RawDemosaicProcessor {
             if (!logGlResourceLimits()) {
                 return false
             }
+
+            MgcGlesProgramCache.registerPersistentContext(eglContext)
 
             // 创建静默遮挡图
             dummyShadingTextureId = createDummyShadingTexture()
@@ -6686,14 +6699,15 @@ class RawDemosaicProcessor {
         checkGlError("setupOutputFramebuffer")
         // Allocate/compile before rendering; SDR, HDR and smaller edge tiles reuse this storage.
         val transferPrepareStartNs = System.nanoTime()
-        outputTransferAvailable = try {
-            outputTransfer.prepare(width, height)
+        sdr8OutputTransferAvailable = try {
+            sdr8OutputTransfer.prepare(width, height)
             true
         } catch (error: RawFloatTextureTransfer.BufferUnavailableException) {
-            outputTransfer.releaseBuffers()
-            PLog.w(TAG, "RAW output transfer allocation unavailable; using direct readback: ${error.message}")
+            sdr8OutputTransfer.releaseBuffers()
+            PLog.w(TAG, "RAW 8-bit SDR transfer unavailable; falling back to HALF: ${error.message}")
             false
         }
+        outputTransferAvailable = true
         PLog.i(
             TAG,
             "RAW output transfer preparation size=${width}x$height " +
@@ -8216,14 +8230,16 @@ class RawDemosaicProcessor {
         colorSpace: android.graphics.ColorSpace,
         label: String = "SDR",
     ): Bitmap? {
+        val srgbColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+        val preferSdr8Bit = label != "HDR" && colorSpace == srgbColorSpace && sdr8OutputTransferAvailable
         var bitmap: Bitmap? = null
         var completed = false
         var bitmapAllocationMs = 0.0
         var bitmapCopyMs = 0.0
-        fun allocateBitmap() {
+        fun allocateBitmap(config: Bitmap.Config) {
             if (bitmap != null) return
             val startNs = System.nanoTime()
-            bitmap = createBitmap(width, height, Bitmap.Config.RGBA_F16, colorSpace = colorSpace)
+            bitmap = createBitmap(width, height, config, colorSpace = colorSpace)
             bitmapAllocationMs = (System.nanoTime() - startNs) / 1_000_000.0
         }
         fun copyPixels(pixels: ByteBuffer) {
@@ -8232,7 +8248,29 @@ class RawDemosaicProcessor {
             bitmapCopyMs = (System.nanoTime() - startNs) / 1_000_000.0
         }
         try {
-            if (outputTransferAvailable) {
+            var readComplete = false
+            if (preferSdr8Bit) {
+                try {
+                    sdr8OutputTransfer.read(
+                        texture = outputTextureId,
+                        width = width,
+                        height = height,
+                        label = "RAW output $label",
+                        writable = false,
+                        beforeMap = { allocateBitmap(Bitmap.Config.ARGB_8888) },
+                        logTag = TAG,
+                        consume = ::copyPixels,
+                    )
+                    readComplete = true
+                } catch (error: RawFloatTextureTransfer.BufferUnavailableException) {
+                    sdr8OutputTransfer.releaseBuffers()
+                    sdr8OutputTransferAvailable = false
+                    bitmap?.recycle()
+                    bitmap = null
+                    PLog.w(TAG, "RAW output $label 8-bit transfer unavailable; falling back to HALF: ${error.message}")
+                }
+            }
+            if (!readComplete && outputTransferAvailable) {
                 try {
                     outputTransfer.read(
                         texture = outputTextureId,
@@ -8241,17 +8279,20 @@ class RawDemosaicProcessor {
                         label = "RAW output $label",
                         writable = false,
                         // Packing is submitted before CPU Bitmap allocation starts.
-                        beforeMap = ::allocateBitmap,
+                        beforeMap = { allocateBitmap(Bitmap.Config.RGBA_F16) },
                         logTag = TAG,
                         consume = ::copyPixels,
                     )
+                    readComplete = true
                 } catch (error: RawFloatTextureTransfer.BufferUnavailableException) {
                     outputTransfer.releaseBuffers()
                     outputTransferAvailable = false
+                    bitmap?.recycle()
+                    bitmap = null
                     PLog.w(TAG, "RAW output $label transfer unavailable; using direct readback: ${error.message}")
                 }
             }
-            if (!outputTransferAvailable) {
+            if (!readComplete) {
                 // Preserve the existing native-memory fallback specifically for buffer exhaustion.
                 // Shader, dispatch and unmap errors still propagate instead of being hidden.
                 val startNs = System.nanoTime()
@@ -8269,7 +8310,7 @@ class RawDemosaicProcessor {
                     checkGlError("RAW output $label direct readback")
                     PLog.i(TAG, "RAW output $label transfer=DIRECT allocationAndReadMs=" +
                         (System.nanoTime() - startNs) / 1_000_000.0)
-                    allocateBitmap()
+                    allocateBitmap(Bitmap.Config.RGBA_F16)
                     pixels.position(0)
                     copyPixels(pixels)
                 } finally {
@@ -8467,6 +8508,7 @@ class RawDemosaicProcessor {
             0
         )
         outputTransfer.release()
+        sdr8OutputTransfer.release()
 
         if (lensShadingTextureId != 0) GLES30.glDeleteTextures(
             1,
@@ -8478,6 +8520,8 @@ class RawDemosaicProcessor {
             intArrayOf(dummyShadingTextureId),
             0
         )
+
+        MgcGlesProgramCache.clearContext(eglContext)
 
         EGL14.eglMakeCurrent(
             eglDisplay,

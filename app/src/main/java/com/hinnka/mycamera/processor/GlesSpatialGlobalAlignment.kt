@@ -14,6 +14,7 @@ internal class GlesSpatialGlobalAlignment(private val cpuCompatibleMean: Boolean
     private var histogramProgram = 0
     private var clearProgram = 0
     private var reduceProgram = 0
+    private val ownedPrograms = ArrayList<Int>(3)
     private var histogramBuffer = 0
     private var outputTexture = 0
     private var initialized = false
@@ -126,9 +127,10 @@ internal class GlesSpatialGlobalAlignment(private val cpuCompatibleMean: Boolean
     }
 
     fun release() {
-        if (histogramProgram != 0) GLES31.glDeleteProgram(histogramProgram)
-        if (clearProgram != 0) GLES31.glDeleteProgram(clearProgram)
-        if (reduceProgram != 0) GLES31.glDeleteProgram(reduceProgram)
+        for (program in ownedPrograms) {
+            if (program != 0) GLES31.glDeleteProgram(program)
+        }
+        ownedPrograms.clear()
         if (histogramBuffer != 0) GLES31.glDeleteBuffers(1, intArrayOf(histogramBuffer), 0)
         if (outputTexture != 0) GLES31.glDeleteTextures(1, intArrayOf(outputTexture), 0)
         histogramProgram = 0
@@ -177,27 +179,33 @@ internal class GlesSpatialGlobalAlignment(private val cpuCompatibleMean: Boolean
 
     private fun linkCompute(source: String, name: String): Int {
         require(source.startsWith("#version 310 es")) { "$name shader must start with #version" }
-        val shader = GLES31.glCreateShader(GLES31.GL_COMPUTE_SHADER)
-        GLES31.glShaderSource(shader, source)
-        GLES31.glCompileShader(shader)
-        val status = IntArray(1)
-        GLES31.glGetShaderiv(shader, GLES31.GL_COMPILE_STATUS, status, 0)
-        if (status[0] == 0) {
-            val log = GLES31.glGetShaderInfoLog(shader)
+        val cached = MgcGlesProgramCache.getOrCreateCompute(source, name) {
+            val shader = GLES31.glCreateShader(GLES31.GL_COMPUTE_SHADER)
+            GLES31.glShaderSource(shader, source)
+            GLES31.glCompileShader(shader)
+            val status = IntArray(1)
+            GLES31.glGetShaderiv(shader, GLES31.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                val log = GLES31.glGetShaderInfoLog(shader)
+                GLES31.glDeleteShader(shader)
+                error("$name compile failed: $log")
+            }
+            val program = GLES31.glCreateProgram()
+            GLES31.glAttachShader(program, shader)
+            GLES31.glLinkProgram(program)
             GLES31.glDeleteShader(shader)
-            error("$name compile failed: $log")
+            GLES31.glGetProgramiv(program, GLES31.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                val log = GLES31.glGetProgramInfoLog(program)
+                GLES31.glDeleteProgram(program)
+                error("$name link failed: $log")
+            }
+            program
         }
-        val program = GLES31.glCreateProgram()
-        GLES31.glAttachShader(program, shader)
-        GLES31.glLinkProgram(program)
-        GLES31.glDeleteShader(shader)
-        GLES31.glGetProgramiv(program, GLES31.GL_LINK_STATUS, status, 0)
-        if (status[0] == 0) {
-            val log = GLES31.glGetProgramInfoLog(program)
-            GLES31.glDeleteProgram(program)
-            error("$name link failed: $log")
+        if (!cached.isCached) {
+            ownedPrograms += cached.program
         }
-        return program
+        return cached.program
     }
 
     private fun checkGl(label: String) {
@@ -210,6 +218,14 @@ internal class GlesSpatialGlobalAlignment(private val cpuCompatibleMean: Boolean
         private const val BIN_SIDE = 129
         private const val BIN_COUNT = BIN_SIDE * BIN_SIDE
         private const val MAX_ABS_BIN = 64
+
+        internal fun prewarmShaders(): Int {
+            var count = 0
+            if (MgcGlesProgramCache.prewarmComputeProgram(CLEAR_SHADER, "Spatial global alignment clear")) count++
+            if (MgcGlesProgramCache.prewarmComputeProgram(HISTOGRAM_SHADER, "Spatial global alignment histogram")) count++
+            if (MgcGlesProgramCache.prewarmComputeProgram(REDUCE_SHADER, "Spatial global alignment reduction")) count++
+            return count
+        }
 
         private val CLEAR_SHADER = """#version 310 es
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;

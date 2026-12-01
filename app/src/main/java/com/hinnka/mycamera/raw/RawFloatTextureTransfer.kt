@@ -13,6 +13,7 @@ internal class RawFloatTextureTransfer(private val layout: Layout = Layout.FLOAT
     enum class Layout(val bytesPerPixel: Int, val pixelType: Int) {
         FLOAT(16, GLES30.GL_FLOAT),
         HALF(8, GLES30.GL_HALF_FLOAT),
+        UBYTE(4, GLES30.GL_UNSIGNED_BYTE),
     }
 
     data class ReadTiming(val submitMs: Double, val mapMs: Double)
@@ -81,6 +82,9 @@ internal class RawFloatTextureTransfer(private val layout: Layout = Layout.FLOAT
             RawFloatTransferLayout.stripeRows(width, height, maxSsboBytes, ssboOffsetAlignment,
                 layout.bytesPerPixel)
         } else 0
+        if (layout == Layout.UBYTE && stripeRows == 0) {
+            throw BufferUnavailableException("UBYTE readback requires compute SSBO stripes")
+        }
         // Compute packing stays in the producer's queue; map is the only required CPU wait.
         // Retain the separate upstream timing only for the synchronous framebuffer fallback.
         val upstreamWaitMs = if (stripeRows == 0) {
@@ -201,6 +205,7 @@ internal class RawFloatTextureTransfer(private val layout: Layout = Layout.FLOAT
             val uploaded = when (layout) {
                 Layout.FLOAT -> nativeUpload(buffer, texture, width, height)
                 Layout.HALF -> GlesPixelBufferTransfer.uploadRgba16fPboToTexture(buffer, texture, width, height)
+                Layout.UBYTE -> error("UBYTE texture upload is unsupported")
             }
             check(uploaded) { "Float PBO upload failed" }
         }
@@ -317,15 +322,23 @@ internal class RawFloatTextureTransfer(private val layout: Layout = Layout.FLOAT
             check(alignment[0] > 0) { "Invalid SSBO offset alignment: ${alignment[0]}" }
             ssboOffsetAlignment = alignment[0]
             program = RawGlesProgram.compileCompute(
-                if (layout == Layout.HALF) PACK_HALF else PACK, "Mgc${layout}Transfer")
-            val imageUnits = IntArray(1)
-            val computeImages = IntArray(1)
-            GLES31.glGetIntegerv(GLES31.GL_MAX_IMAGE_UNITS, imageUnits, 0)
-            GLES31.glGetIntegerv(GLES31.GL_MAX_COMPUTE_IMAGE_UNIFORMS, computeImages, 0)
-            if (imageUnits[0] > 0 && computeImages[0] > 0) {
-                uploadProgram = RawGlesProgram.compileCompute(
-                    if (layout == Layout.HALF) UNPACK_HALF else UNPACK, "Mgc${layout}Upload")
-                uploadU12Program = RawGlesProgram.compileCompute(UNPACK_U12_RGB, "MgcU12RgbUpload")
+                when (layout) {
+                    Layout.HALF -> PACK_HALF
+                    Layout.UBYTE -> PACK_UBYTE
+                    Layout.FLOAT -> PACK
+                },
+                "Mgc${layout}Transfer",
+            )
+            if (layout != Layout.UBYTE) {
+                val imageUnits = IntArray(1)
+                val computeImages = IntArray(1)
+                GLES31.glGetIntegerv(GLES31.GL_MAX_IMAGE_UNITS, imageUnits, 0)
+                GLES31.glGetIntegerv(GLES31.GL_MAX_COMPUTE_IMAGE_UNIFORMS, computeImages, 0)
+                if (imageUnits[0] > 0 && computeImages[0] > 0) {
+                    uploadProgram = RawGlesProgram.compileCompute(
+                        if (layout == Layout.HALF) UNPACK_HALF else UNPACK, "Mgc${layout}Upload")
+                    uploadU12Program = RawGlesProgram.compileCompute(UNPACK_U12_RGB, "MgcU12RgbUpload")
+                }
             }
         }
     }
@@ -398,6 +411,37 @@ internal class RawFloatTextureTransfer(private val layout: Layout = Layout.FLOAT
                 uint base = uint(p.y * uSize.x + p.x) * 3u;
                 uvec3 rgb = min(uvec3(sample16(base), sample16(base + 1u), sample16(base + 2u)), uvec3(4095u));
                 imageStore(uOutput, p + ivec2(0, uRowOffset), vec4(vec3(rgb) / 4095.0, 1.0));
+            }
+        """.trimIndent()
+
+        // One little-endian word per pixel matches Android ARGB_8888 copyPixelsFromBuffer layout.
+        // Uses ±1 LSB triangular-distribution Interleaved Gradient Noise (TPDF IGN) dithering on
+        // interior RGB values to eliminate 8-bit sky/shadow banding while preserving pure 0 and 1.
+        internal val PACK_UBYTE = """
+            #version 310 es
+            precision highp float;
+            precision highp int;
+            layout(local_size_x = 8, local_size_y = 8) in;
+            uniform highp sampler2D uInput;
+            uniform ivec2 uSize;
+            uniform int uRowOffset;
+            uniform int uRows;
+            layout(std430, binding = 0) writeonly buffer Pixels { uint pixels[]; };
+            float ign(vec2 coord) {
+                return fract(52.9829189 * fract(dot(coord, vec2(0.06711056, 0.00583715))));
+            }
+            void main() {
+                ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+                if (p.x >= uSize.x || p.y >= uRows) return;
+                ivec2 fullCoord = p + ivec2(0, uRowOffset);
+                vec4 value = clamp(texelFetch(uInput, fullCoord, 0), 0.0, 1.0);
+                vec2 fc = vec2(fullCoord);
+                float n1 = ign(fc);
+                float n2 = ign(fc + vec2(5.588238, 17.131942));
+                float tpdf = (n1 + n2 - 1.0) / 255.0;
+                vec3 interiorMask = step(vec3(1e-5), value.rgb) * step(value.rgb, vec3(1.0 - 1e-5));
+                value.rgb = clamp(value.rgb + vec3(tpdf) * interiorMask, 0.0, 1.0);
+                pixels[p.y * uSize.x + p.x] = packUnorm4x8(value);
             }
         """.trimIndent()
 

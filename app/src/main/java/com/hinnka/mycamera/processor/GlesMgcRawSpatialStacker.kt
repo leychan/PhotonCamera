@@ -8252,46 +8252,56 @@ internal class GlesMgcRawSpatialStacker(
 
     private fun linkProgram(fragmentSource: String, name: String): Int {
         val vertexSource = GlesGraphicsShaderSources.fullscreenVertexFor(fragmentSource)
-        val vertex = compileShader(GLES30.GL_VERTEX_SHADER, vertexSource, "$name vertex")
-        val fragment = try {
-            compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource, "$name fragment")
-        } catch (error: Throwable) {
+        val cached = MgcGlesProgramCache.getOrCreateGraphics(vertexSource, fragmentSource, name) {
+            val vertex = compileShader(GLES30.GL_VERTEX_SHADER, vertexSource, "$name vertex")
+            val fragment = try {
+                compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSource, "$name fragment")
+            } catch (error: Throwable) {
+                GLES30.glDeleteShader(vertex)
+                throw error
+            }
+            val program = GLES30.glCreateProgram()
+            GLES30.glAttachShader(program, vertex)
+            GLES30.glAttachShader(program, fragment)
+            GLES30.glLinkProgram(program)
             GLES30.glDeleteShader(vertex)
-            throw error
+            GLES30.glDeleteShader(fragment)
+            val status = IntArray(1)
+            GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                val log = GLES30.glGetProgramInfoLog(program)
+                GLES30.glDeleteProgram(program)
+                throw IllegalStateException("$name link failed: $log")
+            }
+            program
         }
-        val program = GLES30.glCreateProgram()
-        GLES30.glAttachShader(program, vertex)
-        GLES30.glAttachShader(program, fragment)
-        GLES30.glLinkProgram(program)
-        GLES30.glDeleteShader(vertex)
-        GLES30.glDeleteShader(fragment)
-        val status = IntArray(1)
-        GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, status, 0)
-        if (status[0] == 0) {
-            val log = GLES30.glGetProgramInfoLog(program)
-            GLES30.glDeleteProgram(program)
-            throw IllegalStateException("$name link failed: $log")
+        if (!cached.isCached) {
+            programs += cached.program
         }
-        programs += program
-        return program
+        return cached.program
     }
 
     private fun linkComputeProgram(source: String, name: String): Int {
         GlesComputeWorkGroup.requireBaselineCompatible(source, name)
-        val shader = compileShader(GLES31.GL_COMPUTE_SHADER, source, "$name compute")
-        val program = GLES31.glCreateProgram()
-        GLES31.glAttachShader(program, shader)
-        GLES31.glLinkProgram(program)
-        GLES31.glDeleteShader(shader)
-        val status = IntArray(1)
-        GLES31.glGetProgramiv(program, GLES31.GL_LINK_STATUS, status, 0)
-        if (status[0] == 0) {
-            val log = GLES31.glGetProgramInfoLog(program)
-            GLES31.glDeleteProgram(program)
-            throw IllegalStateException("$name link failed: $log")
+        val cached = MgcGlesProgramCache.getOrCreateCompute(source, name) {
+            val shader = compileShader(GLES31.GL_COMPUTE_SHADER, source, "$name compute")
+            val program = GLES31.glCreateProgram()
+            GLES31.glAttachShader(program, shader)
+            GLES31.glLinkProgram(program)
+            GLES31.glDeleteShader(shader)
+            val status = IntArray(1)
+            GLES31.glGetProgramiv(program, GLES31.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                val log = GLES31.glGetProgramInfoLog(program)
+                GLES31.glDeleteProgram(program)
+                throw IllegalStateException("$name link failed: $log")
+            }
+            program
         }
-        programs += program
-        return program
+        if (!cached.isCached) {
+            programs += cached.program
+        }
+        return cached.program
     }
 
     private fun compileShader(type: Int, source: String, name: String): Int {

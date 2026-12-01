@@ -92,11 +92,15 @@ internal class GlesMgcRawBaseFrameSelector(
                 )
             } else {
                 val measurements = measureFrames(frames, referenceIndices)
+                val gyroStabilityWeights = DoubleArray(frames.size) { index ->
+                    gyroStabilityWeight(frames[index])
+                }
                 selectFromMeasurements(
                     normalIndices = referenceIndices.toIntArray(),
                     timestampsNs = LongArray(frames.size) { frames[it].sensorTimestampNs },
                     measurements = measurements,
                     preferNewest = cachedIndices.isNotEmpty(),
+                    stabilityWeights = gyroStabilityWeights,
                 ) ?: return null
             }
             if (referenceIndices.size > 1) logSelection(frames, referenceIndices, selection)
@@ -516,29 +520,34 @@ internal class GlesMgcRawBaseFrameSelector(
 
     private fun linkComputeProgram(source: String, name: String): Int {
         GlesComputeWorkGroup.requireBaselineCompatible(source, name)
-        val shader = GLES31.glCreateShader(GLES31.GL_COMPUTE_SHADER)
-        GLES31.glShaderSource(shader, source)
-        GLES31.glCompileShader(shader)
-        val compileStatus = IntArray(1)
-        GLES31.glGetShaderiv(shader, GLES31.GL_COMPILE_STATUS, compileStatus, 0)
-        if (compileStatus[0] == 0) {
-            val log = GLES31.glGetShaderInfoLog(shader)
+        val cached = MgcGlesProgramCache.getOrCreateCompute(source, name) {
+            val shader = GLES31.glCreateShader(GLES31.GL_COMPUTE_SHADER)
+            GLES31.glShaderSource(shader, source)
+            GLES31.glCompileShader(shader)
+            val compileStatus = IntArray(1)
+            GLES31.glGetShaderiv(shader, GLES31.GL_COMPILE_STATUS, compileStatus, 0)
+            if (compileStatus[0] == 0) {
+                val log = GLES31.glGetShaderInfoLog(shader)
+                GLES31.glDeleteShader(shader)
+                error("$name compile failed: $log")
+            }
+            val program = GLES31.glCreateProgram()
+            GLES31.glAttachShader(program, shader)
+            GLES31.glLinkProgram(program)
             GLES31.glDeleteShader(shader)
-            error("$name compile failed: $log")
+            val linkStatus = IntArray(1)
+            GLES31.glGetProgramiv(program, GLES31.GL_LINK_STATUS, linkStatus, 0)
+            if (linkStatus[0] == 0) {
+                val log = GLES31.glGetProgramInfoLog(program)
+                GLES31.glDeleteProgram(program)
+                error("$name link failed: $log")
+            }
+            program
         }
-        val program = GLES31.glCreateProgram()
-        GLES31.glAttachShader(program, shader)
-        GLES31.glLinkProgram(program)
-        GLES31.glDeleteShader(shader)
-        val linkStatus = IntArray(1)
-        GLES31.glGetProgramiv(program, GLES31.GL_LINK_STATUS, linkStatus, 0)
-        if (linkStatus[0] == 0) {
-            val log = GLES31.glGetProgramInfoLog(program)
-            GLES31.glDeleteProgram(program)
-            error("$name link failed: $log")
+        if (!cached.isCached) {
+            programs += cached.program
         }
-        programs += program
-        return program
+        return cached.program
     }
 
     private fun canonicalBlackLevelForFrame(frame: RawStackFrame): FloatArray {
@@ -800,12 +809,37 @@ internal class GlesMgcRawBaseFrameSelector(
         private const val RAW_TEXTURE_RING_SIZE = 2
         private const val PRUNE_AT_CANDIDATE_COUNT = 8
         private const val NO_MOTION_NOISE_CORRECTION_SCALE = 0.95
+        private const val GYRO_MIN_COVERAGE = 0.5f
+        private const val GYRO_DEADBAND_RAD = 0.0005
+        private const val GYRO_FALLOFF_RAD = 0.0015
+        private const val GYRO_MIN_STABILITY_WEIGHT = 0.35
+
+        internal fun gyroStabilityWeight(frame: RawStackFrame): Double {
+            val gyro = frame.gyroWindow ?: return 1.0
+            if (gyro.sampleCount < 2 || gyro.coverageRatio < GYRO_MIN_COVERAGE) return 1.0
+            val rot = gyro.integratedRotationRad
+            val rx = rot.getOrElse(0) { 0f }.toDouble()
+            val ry = rot.getOrElse(1) { 0f }.toDouble()
+            val rz = rot.getOrElse(2) { 0f }.toDouble()
+            val integratedMagRad = kotlin.math.sqrt(rx * rx + ry * ry + rz * rz)
+            val durationS = ((gyro.endTimestampNs - gyro.startTimestampNs).coerceAtLeast(0L)) * 1e-9
+            val rmsRad = if (durationS > 0.0 && gyro.angularEnergy > 0f) {
+                kotlin.math.sqrt(gyro.angularEnergy.toDouble() * durationS)
+            } else {
+                0.0
+            }
+            val blurRad = maxOf(integratedMagRad, rmsRad)
+            if (!blurRad.isFinite() || blurRad <= GYRO_DEADBAND_RAD) return 1.0
+            val ratio = (blurRad - GYRO_DEADBAND_RAD) / GYRO_FALLOFF_RAD
+            return (1.0 / (1.0 + ratio * ratio)).coerceIn(GYRO_MIN_STABILITY_WEIGHT, 1.0)
+        }
 
         internal fun selectFromMeasurements(
             normalIndices: IntArray,
             timestampsNs: LongArray,
             measurements: Map<Int, GlesMgcRawSharpnessMeasurement>,
             preferNewest: Boolean = false,
+            stabilityWeights: DoubleArray? = null,
         ): GlesMgcRawBaseFrameSelection? {
             if (normalIndices.isEmpty()) return null
             val missingTimestamp = if (preferNewest) Long.MIN_VALUE else Long.MAX_VALUE
@@ -821,7 +855,11 @@ internal class GlesMgcRawBaseFrameSelector(
             var referenceIndex = -1
             var bestScore = Double.NEGATIVE_INFINITY
             candidateIndices.forEach { index ->
-                val score = measurements[index]?.sharpnessScore ?: return@forEach
+                val rawScore = measurements[index]?.sharpnessScore ?: return@forEach
+                val weight = stabilityWeights?.getOrElse(index) { 1.0 }
+                    ?.takeIf { it.isFinite() && it > 0.0 }
+                    ?: 1.0
+                val score = if (rawScore >= 0.0) rawScore * weight else rawScore / weight
                 if (score.isFinite() && score > bestScore) {
                     bestScore = score
                     referenceIndex = index
