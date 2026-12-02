@@ -134,7 +134,9 @@ import com.hinnka.mycamera.camera.LensType
 import com.hinnka.mycamera.camera.MultiFrameConfig
 import com.hinnka.mycamera.camera.NoiseReductionLevel
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
+import com.hinnka.mycamera.camera.RawCaptureFormat
 import com.hinnka.mycamera.camera.RawPreviewStream
+import com.hinnka.mycamera.camera.UltraHighResolutionProfiles
 import com.hinnka.mycamera.camera.VendorCaptureKey
 import com.hinnka.mycamera.camera.VendorCaptureSettings
 import com.hinnka.mycamera.camera.VendorCaptureSettingsByLens
@@ -197,6 +199,7 @@ private enum class SettingsPage {
     VIDEO,
     PHOTO_MODE,
     PROFESSIONAL_MODE,
+    ULTRA_HIGH_RESOLUTION_MODE,
     PHANTOM,
     INTERFACE,
     CONTENT_MANAGEMENT,
@@ -1015,6 +1018,8 @@ fun SettingsScreen(
         SettingsPage.VIDEO -> stringResource(R.string.settings_section_video)
         SettingsPage.PHOTO_MODE -> stringResource(R.string.settings_section_photo_mode)
         SettingsPage.PROFESSIONAL_MODE -> stringResource(R.string.settings_section_professional_mode)
+        SettingsPage.ULTRA_HIGH_RESOLUTION_MODE ->
+            stringResource(R.string.settings_section_ultra_high_resolution_mode)
         SettingsPage.PHANTOM -> stringResource(R.string.phantom)
         SettingsPage.INTERFACE -> stringResource(R.string.settings_section_interface)
         SettingsPage.CONTENT_MANAGEMENT -> stringResource(R.string.settings_section_management)
@@ -2074,6 +2079,24 @@ fun SettingsScreen(
                             currentLevel = userPreferences.rawPreviewStream,
                             onLevelSelected = viewModel::setRawPreviewStream,
                         )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+
+                        QualityLevelSetting(
+                            title = stringResource(R.string.settings_raw_capture_format),
+                            description = stringResource(R.string.settings_raw_capture_format_description),
+                            levels = listOf(
+                                RawCaptureFormat.AUTO to stringResource(R.string.settings_raw_capture_format_auto),
+                                RawCaptureFormat.RAW12 to stringResource(R.string.settings_raw_capture_format_raw12),
+                                RawCaptureFormat.RAW10 to stringResource(R.string.settings_raw_capture_format_raw10),
+                                RawCaptureFormat.RAW_SENSOR to stringResource(R.string.settings_raw_capture_format_raw_sensor),
+                            ),
+                            currentLevel = userPreferences.rawCaptureFormat,
+                            onLevelSelected = viewModel::setRawCaptureFormat,
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(24.dp))
@@ -2547,6 +2570,10 @@ fun SettingsScreen(
                             onCorrectionsChange = viewModel::setRawDngMetadataCorrections
                         )
                     }
+                }
+
+                SettingsPage.ULTRA_HIGH_RESOLUTION_MODE -> {
+                    UltraHighResolutionSettings()
                 }
 
                 SettingsPage.PHANTOM -> {
@@ -3278,6 +3305,21 @@ private fun SettingsCategoryOverview(
             ).joinToString(" · "),
             onClick = { onPageSelected(SettingsPage.PROFESSIONAL_MODE) }
         )
+
+        if (UltraHighResolutionProfiles.isSupportedDevice()) {
+            SettingsCategoryDivider()
+
+            NavigationSettingItem(
+                title = stringResource(R.string.settings_section_ultra_high_resolution_mode),
+                description = listOf(
+                    stringResource(R.string.settings_hdr_plus_frame_count),
+                    stringResource(R.string.settings_raw_max_default_luma_denoise),
+                    stringResource(R.string.settings_raw_max_default_chroma_denoise),
+                    stringResource(R.string.settings_sharpening),
+                ).joinToString(" · "),
+                onClick = { onPageSelected(SettingsPage.ULTRA_HIGH_RESOLUTION_MODE) }
+            )
+        }
 
         if (DeviceUtil.canShowPhantom) {
             SettingsCategoryDivider()

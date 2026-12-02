@@ -4,13 +4,13 @@ import android.content.Context
 import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.net.Uri
-import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
+import com.hinnka.mycamera.gallery.GalleryPhotoDirectories
 import com.hinnka.mycamera.gallery.MediaData
 import com.hinnka.mycamera.gallery.MediaMetadata
 import com.hinnka.mycamera.gallery.MediaType
@@ -40,7 +40,6 @@ object GalleryMediaStore {
     private const val TAG = "GalleryMediaStore"
     private const val PREFS_NAME = "gallery_media_store"
     private const val KEY_FILE_INDEXED = "file_indexed_v2"
-    private const val PHOTOS_DIR = "photos"
     private const val BURST_DIR = "burst"
     private const val PHOTO_FILE = "original.jpg"
     private const val HIGH_QUALITY_PHOTO_FILE = "original.heic"
@@ -63,13 +62,9 @@ object GalleryMediaStore {
                 val dao = GalleryDatabase.getInstance(appContext).galleryMediaDao()
                 val shouldIndex = !prefs.getBoolean(KEY_FILE_INDEXED, false) || dao.count() == 0
                 if (shouldIndex) {
-                    val entities = getPhotosBaseDir(appContext)
-                        .listFiles()
-                        ?.asSequence()
-                        ?.filter { it.isDirectory }
-                        ?.mapNotNull { buildMigrateEntity(appContext, it) }
-                        ?.toList()
-                        ?: emptyList()
+                    val entities = GalleryPhotoDirectories.list(appContext)
+                        .mapNotNull { buildMigrateEntity(appContext, it) }
+                        .toList()
                     if (entities.isNotEmpty()) dao.upsertAll(entities)
                     prefs.edit().putBoolean(KEY_FILE_INDEXED, true).apply()
                     PLog.d(TAG, "File gallery index complete: ${entities.size} records")
@@ -110,7 +105,7 @@ object GalleryMediaStore {
                 }
                 if (!exportsDeleted) continue
 
-                val photoDir = getPhotoDir(context, entity.id)
+                val photoDir = GalleryPhotoDirectories.resolve(context, entity.id)
                 if (photoDir.exists() && !photoDir.deleteRecursively()) {
                     PLog.e(TAG, "清理未完成拍摄的私有素材失败，保留草稿以便重试: ${entity.id}")
                     continue
@@ -223,16 +218,16 @@ object GalleryMediaStore {
         if (!metadataFile.exists()) return null
         val content = metadataFile.readText()
         val metadata = MediaMetadata.fromLegacyJson(content) ?: return null
-        return buildEntity(context, photoDir.name, metadata)
+        return buildEntity(context, photoDir.name, metadata, photoDir = photoDir)
     }
 
     private fun buildEntity(
         context: Context,
         photoId: String,
         metadata: MediaMetadata,
-        existingDateAdded: Long? = null
+        existingDateAdded: Long? = null,
+        photoDir: File = GalleryPhotoDirectories.resolve(context, photoId),
     ): GalleryMediaEntity {
-        val photoDir = getPhotoDir(context, photoId)
         val photoFile = File(photoDir, PHOTO_FILE)
         val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
         val videoFile = File(photoDir, VIDEO_FILE)
@@ -474,7 +469,7 @@ object GalleryMediaStore {
                 metadata = metadata.copy(width = finalWidth, height = finalHeight, mimeType = finalMimeType)
             )
         }
-        val photoDir = getPhotoDir(context, id)
+        val photoDir = GalleryPhotoDirectories.resolve(context, id)
         val photoFile = File(photoDir, PHOTO_FILE)
         val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
         val videoFile = File(photoDir, VIDEO_FILE)
@@ -675,14 +670,6 @@ object GalleryMediaStore {
     private fun rectOrNull(left: Int?, top: Int?, right: Int?, bottom: Int?): Rect? {
         if (left == null || top == null || right == null || bottom == null) return null
         return Rect(left, top, right, bottom)
-    }
-
-    private fun getPhotosBaseDir(context: Context): File {
-        return File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), PHOTOS_DIR)
-    }
-
-    private fun getPhotoDir(context: Context, photoId: String): File {
-        return File(getPhotosBaseDir(context), photoId)
     }
 
     private fun hasBurstPhotos(photoDir: File): Boolean {

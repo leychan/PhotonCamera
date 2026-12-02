@@ -19,6 +19,7 @@ import com.hinnka.mycamera.camera.IszRawDngMetadataCorrections
 import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.camera.MultiFrameConfig
 import com.hinnka.mycamera.camera.NoiseReductionLevel
+import com.hinnka.mycamera.camera.RawCaptureFormat
 import com.hinnka.mycamera.camera.RawPreviewStream
 import com.hinnka.mycamera.camera.VendorCaptureSettingsByLens
 import com.hinnka.mycamera.color.TransferCurve
@@ -149,6 +150,7 @@ class UserPreferences internal constructor(
     var videoBitrate by enum("video_bitrate", VideoBitratePreset.P1)
     var oppoSuperStabilizationEnabled by bool("oppo_super_stabilization_enabled", false)
     var photoPreviewStabilizationEnabled by bool("photo_preview_stabilization_enabled", false)
+    var rawCaptureFormat by enum("raw_capture_format", RawCaptureFormat.AUTO)
     var rawPreviewStream by enum("raw_preview_stream", RawPreviewStream.deviceDefault)
     var videoCodec by enum("video_codec", com.hinnka.mycamera.video.VideoCodec.H264)
     var ultraHdrGainMapEnabled by bool("auto_enable_hdr_for_hdr_capture", false)
@@ -330,6 +332,24 @@ class UserPreferences internal constructor(
     var rawMaxChromaNoiseReduction: Float by stored({ p ->
         RawDenoiseDefaults.normalize(p[K.RAW_MAX_CHROMA_NOISE_REDUCTION_KEY] ?: RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH)
     }) { p, v -> p[K.RAW_MAX_CHROMA_NOISE_REDUCTION_KEY] = RawDenoiseDefaults.normalize(v) }
+    var ultraHighResolutionSharpening: Float by KeyField(
+        K.ULTRA_HIGH_RESOLUTION_SHARPENING,
+        RawSharpeningDefaults.DEFAULT_STRENGTH,
+        RawSharpeningDefaults::normalize,
+        RawSharpeningDefaults::normalize,
+    )
+    var ultraHighResolutionNoiseReduction: Float by KeyField(
+        K.ULTRA_HIGH_RESOLUTION_NOISE_REDUCTION,
+        RawDenoiseDefaults.RAW_MAX_LUMA_STRENGTH,
+        RawDenoiseDefaults::normalize,
+        RawDenoiseDefaults::normalize,
+    )
+    var ultraHighResolutionChromaNoiseReduction: Float by KeyField(
+        K.ULTRA_HIGH_RESOLUTION_CHROMA_NOISE_REDUCTION,
+        RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH,
+        RawDenoiseDefaults::normalize,
+        RawDenoiseDefaults::normalize,
+    )
     var gridStyle: GridStyle by stored({ p -> GridStyle.fromPersistedName(p[K.GRID_STYLE]) }) { p, v -> p[K.GRID_STYLE] = v.name }
     /** Activity 窗口屏幕亮度，null 表示使用系统默认。 */
     var windowScreenBrightness: Float? by stored({ p -> p[K.WINDOW_SCREEN_BRIGHTNESS]?.coerceIn(0f, 1f) }) { p, v ->
@@ -452,6 +472,12 @@ class UserPreferences internal constructor(
         p[K.HDR_PLUS_FRAME_COUNT] =
             MultiFrameConfig.normalizeHdrPlusFrameCount(v, bracketExposureEnabled = hdrPlusBracketExposureEnabled)
     }
+    var ultraHighResolutionFrameCount: Int by KeyField(
+        K.ULTRA_HIGH_RESOLUTION_FRAME_COUNT,
+        MultiFrameConfig.DEFAULT_ULTRA_HIGH_RESOLUTION_FRAME_COUNT,
+        MultiFrameConfig::normalizeUltraHighResolutionFrameCount,
+        MultiFrameConfig::normalizeUltraHighResolutionFrameCount,
+    )
     var hdrPlusLongFrameExposureEv: Float by stored({ p ->
         MultiFrameConfig.normalizeLongFrameExposureEv(
             p[K.HDR_PLUS_LONG_FRAME_EXPOSURE_EV] ?: MultiFrameConfig.LONG_FRAME_EXPOSURE_EV.toFloat(),
@@ -851,6 +877,9 @@ internal object PreferenceKeys {
     val RAW_MAX_SHARPENING_KEY = floatPreferencesKey("raw_sharpening_curve_amount")
     val RAW_MAX_NOISE_REDUCTION_KEY = floatPreferencesKey("raw_max_noise_reduction")
     val RAW_MAX_CHROMA_NOISE_REDUCTION_KEY = floatPreferencesKey("raw_max_chroma_noise_reduction")
+    val ULTRA_HIGH_RESOLUTION_SHARPENING = floatPreferencesKey("ultra_high_resolution_sharpening")
+    val ULTRA_HIGH_RESOLUTION_NOISE_REDUCTION = floatPreferencesKey("ultra_high_resolution_noise_reduction")
+    val ULTRA_HIGH_RESOLUTION_CHROMA_NOISE_REDUCTION = floatPreferencesKey("ultra_high_resolution_chroma_noise_reduction")
     val GRID_STYLE = stringPreferencesKey("grid_style")
     val WINDOW_SCREEN_BRIGHTNESS = floatPreferencesKey("window_screen_brightness")
     val PHOTO_SAVE_PATH = stringPreferencesKey("photo_save_path")
@@ -872,6 +901,7 @@ internal object PreferenceKeys {
     val JPG_MULTI_FRAME_DENOISE_FRAME_COUNT = intPreferencesKey("jpg_multi_frame_denoise_frame_count")
     val JPG_MULTI_FRAME_DENOISE_OUTPUT_SCALE = floatPreferencesKey("jpg_multi_frame_denoise_output_scale")
     val HDR_PLUS_FRAME_COUNT = intPreferencesKey("hdr_plus_frame_count")
+    val ULTRA_HIGH_RESOLUTION_FRAME_COUNT = intPreferencesKey("ultra_high_resolution_frame_count")
     val HDR_PLUS_MERGE_MODE = stringPreferencesKey("hdr_plus_merge_mode")
     val HDR_PLUS_BRACKET_EXPOSURE_ENABLED = booleanPreferencesKey("hdr_plus_bracket_exposure_enabled")
     val HDR_PLUS_LONG_FRAME_EXPOSURE_EV = floatPreferencesKey("hdr_plus_long_frame_exposure_ev")

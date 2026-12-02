@@ -1669,10 +1669,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             stabilizationInputWidth.toFloat() / stabilizationInputHeight
         } else null
         val source = rawPreviewDemosaic.render(
-            raw.image.image, raw.result, raw.characteristics, cfaPatternOverride = raw.cfaPatternOverride,
+            raw,
             streamAspectRatio = stabilizationAspect,
-            rawBlackBorderCrop = raw.rawBlackBorderCrop,
-            exposureCompensationEv = raw.exposureCompensationEv,
         ) ?: return
         currentRawPreview = RawPreview(source, raw.sessionGeneration, raw.cameraId, raw.timestampNs, matrix)
     }

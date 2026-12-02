@@ -228,10 +228,11 @@ private fun rawProcessingMetadataProperties(
 private fun resolveCaptureSharpening(
     isRawCapture: Boolean,
     userPrefs: UserPreferences?,
-): Float = if (isRawCapture) {
-    userPrefs?.rawMaxSharpening ?: RawSharpeningDefaults.DEFAULT_STRENGTH
-} else {
-    0f
+    isUltraHighResolution: Boolean = false,
+): Float = when {
+    !isRawCapture -> 0f
+    isUltraHighResolution -> userPrefs?.ultraHighResolutionSharpening ?: RawSharpeningDefaults.DEFAULT_STRENGTH
+    else -> userPrefs?.rawMaxSharpening ?: RawSharpeningDefaults.DEFAULT_STRENGTH
 }.let(RawSharpeningDefaults::normalize)
 
 internal data class CaptureDenoiseStrengths(
@@ -242,7 +243,7 @@ internal data class CaptureDenoiseStrengths(
 )
 
 /**
- * RAW captures take the RAWmax luma / chroma strengths from the settings. A merge bakes them into
+ * RAW captures take the luma / chroma strengths configured for their mode. A merge bakes them into
  * its default denoise before the DNG is written, so its editable strengths start at 0; a single
  * frame has no default denoise, so the same strengths become its editable initial values and the
  * user-adjustment denoise applies them: MGC USER_ADJUSTMENT pass.
@@ -251,13 +252,24 @@ internal fun resolveCaptureDenoiseStrengths(
     isRawCapture: Boolean,
     isMergedCapture: Boolean,
     userPrefs: UserPreferences?,
+    isUltraHighResolution: Boolean = false,
 ): CaptureDenoiseStrengths {
     if (!isRawCapture) return CaptureDenoiseStrengths(0f, 0f, null, null)
+    val configuredLuma = if (isUltraHighResolution) {
+        userPrefs?.ultraHighResolutionNoiseReduction
+    } else {
+        userPrefs?.rawMaxNoiseReduction
+    }
+    val configuredChroma = if (isUltraHighResolution) {
+        userPrefs?.ultraHighResolutionChromaNoiseReduction
+    } else {
+        userPrefs?.rawMaxChromaNoiseReduction
+    }
     val luma = RawDenoiseDefaults.normalize(
-        userPrefs?.rawMaxNoiseReduction ?: RawDenoiseDefaults.RAW_MAX_LUMA_STRENGTH
+        configuredLuma ?: RawDenoiseDefaults.RAW_MAX_LUMA_STRENGTH
     )
     val chroma = RawDenoiseDefaults.normalize(
-        userPrefs?.rawMaxChromaNoiseReduction ?: RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH
+        configuredChroma ?: RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH
     )
     return if (isMergedCapture) {
         CaptureDenoiseStrengths(editableLuma = 0f, editableChroma = 0f, bakedLuma = luma, bakedChroma = chroma)
@@ -1532,6 +1544,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { userPreferencesRepository.flow(select).collect { apply(it) } }
     }
 
+    private fun resolveRawPreviewLevelOverrides(prefs: UserPreferences): Map<String, RawPreviewLevelOverrides> {
+        val blackModes = prefs.rawBlackLevelModes
+        val whiteModes = prefs.rawWhiteLevelModes
+        val customBlackLevels = prefs.rawCustomBlackLevels
+        val customWhiteLevels = prefs.rawCustomWhiteLevels
+        return buildMap {
+            for (lensId in blackModes.keys + whiteModes.keys) {
+                val black = RawProcessor.resolveBlackLevelOverride(blackModes[lensId], customBlackLevels[lensId])
+                val white = RawWhiteLevelCorrection.resolveWhiteLevelOverride(whiteModes[lensId], customWhiteLevels[lensId])
+                if (black != null || white != null) put(lensId, RawPreviewLevelOverrides(black, white))
+            }
+        }
+    }
+
     private val isShutterSoundEnabled: Boolean
         get() = userPreferencesRepository.current.shutterSoundEnabled
     private val isVibrationEnabled: Boolean
@@ -1794,6 +1820,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.onUltraHighResolutionFailure = { exhausted ->
             viewModelScope.launch { _ultraHighResolutionFailureEvent.emit(exhausted) }
         }
+        cameraController.onRawPreviewFallback = {
+            userPreferencesRepository.updateAsync {
+                if (rawPreviewStream == RawPreviewStream.RAW) rawPreviewStream = RawPreviewStream.YUV
+            }
+        }
         cameraController.onCameraError = { code, message, canRetry ->
             // 只记录错误日志，不在这里重试打开相机
             // 相机恢复应该由 CameraScreen 的 ON_RESUME 生命周期事件处理
@@ -1825,7 +1856,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         syncPreference({ it.applyUltraHDR }, cameraController::setApplyUltraHDR)
+        syncPreference({ it.rawCaptureFormat }, cameraController::setRawCaptureFormat)
         syncPreference({ it.rawPreviewStream }, cameraController::setRawPreviewStream)
+        syncPreference({ it.rawLensShadingCorrectionEnabled }, cameraController::setRawPreviewLensShadingCorrectionEnabled)
         syncPreference({ it.useP010 }, cameraController::setUseP010)
         syncPreference({ it.useP3ColorSpace }, cameraController::setUseP3ColorSpace)
         syncPreference({ it.videoAudioInputId }, cameraController::setVideoAudioInputId)
@@ -1900,6 +1933,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (currentCameraState.hdrPlusFrameCount != it.hdrPlusFrameCount) {
                     cameraController.setHdrPlusFrameCount(it.hdrPlusFrameCount)
+                }
+                if (currentCameraState.ultraHighResolutionFrameCount != it.ultraHighResolutionFrameCount) {
+                    cameraController.setUltraHighResolutionFrameCount(it.ultraHighResolutionFrameCount)
                 }
                 if (currentCameraState.useJpgMaxHdrComposition != it.useJpgMaxHdrComposition) {
                     cameraController.setUseJpgMaxHdrComposition(it.useJpgMaxHdrComposition)
@@ -2075,7 +2111,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val prefs = userPreferencesRepository.userPreferences.firstOrNull()
             if (prefs != null) {
+                cameraController.setRawCaptureFormat(prefs.rawCaptureFormat)
                 cameraController.setRawPreviewStream(prefs.rawPreviewStream)
+                cameraController.setRawPreviewLensShadingCorrectionEnabled(prefs.rawLensShadingCorrectionEnabled)
                 cameraController.setCaptureSettingsRetention(
                     prefs.retainCaptureSettings,
                     prefs.customCaptureSettings,
@@ -2124,6 +2162,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
                 cameraController.setUseMultipleExposure(prefs.useMultipleExposure)
                 cameraController.setRawCfaCorrectionModes(prefs.rawCfaCorrectionModes)
+                cameraController.setRawPreviewLevelOverrides(resolveRawPreviewLevelOverrides(prefs))
                 cameraController.setMultiFrameOutputScale(
                     resolveMultiFrameOutputScale(
                         useJpgMax = prefs.effectiveUseJpgMax,
@@ -2138,6 +2177,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
                 cameraController.setHdrPlusFrameCount(prefs.hdrPlusFrameCount)
+                cameraController.setUltraHighResolutionFrameCount(prefs.ultraHighResolutionFrameCount)
                 cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
                 cameraController.setHdrPlusBracketExposureEnabled(
                     prefs.hdrPlusBracketExposureEnabled
@@ -2153,6 +2193,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 defaultLut?.let { applyLut(CameraLookSelection(it.id)) }
             }
 
+            syncPreference(::resolveRawPreviewLevelOverrides, cameraController::setRawPreviewLevelOverrides)
             _isInitialized.value = true
             StartupTrace.mark("CameraViewModel.isInitialized set to true")
         }
@@ -4652,6 +4693,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         userPreferencesRepository.updateAsync { rawPreviewStream = stream }
     }
 
+    fun setRawCaptureFormat(format: RawCaptureFormat) {
+        userPreferencesRepository.updateAsync { rawCaptureFormat = format }
+    }
+
     // ==================== 新增设置项方法 ====================
 
     fun setEyeFocusEnabled(enabled: Boolean) {
@@ -5262,11 +5307,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val sharpeningValue = resolveCaptureSharpening(
                 isRawCapture = isRawCapture,
                 userPrefs = userPrefs,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val denoiseStrengths = resolveCaptureDenoiseStrengths(
                 isRawCapture = isRawCapture,
                 isMergedCapture = false,
                 userPrefs = userPrefs,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val noiseReductionValue = denoiseStrengths.editableLuma
             val chromaNoiseReductionValue = denoiseStrengths.editableChroma
@@ -5667,11 +5714,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val sharpeningValue = resolveCaptureSharpening(
                 isRawCapture = isRawStack,
                 userPrefs = userPrefs,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val denoiseStrengths = resolveCaptureDenoiseStrengths(
                 isRawCapture = isRawStack,
                 isMergedCapture = true,
                 userPrefs = userPrefs,
+                isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val noiseReductionValue = denoiseStrengths.editableLuma
             val chromaNoiseReductionValue = denoiseStrengths.editableChroma
@@ -6291,6 +6340,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         cameraController.onEnhancedStabilizationUnavailable = null
+        cameraController.onRawPreviewFallback = null
         cameraReopenJob?.cancel()
         cameraErrorRecoveryJob?.cancel()
         previewEyeFocusProcessor.close()

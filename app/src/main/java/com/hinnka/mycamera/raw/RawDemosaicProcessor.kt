@@ -37,6 +37,9 @@ import com.hinnka.mycamera.processor.GpuLinearRgbSource
 import com.hinnka.mycamera.processor.GpuLinearRgbStorage
 import com.hinnka.mycamera.processor.GpuStackCompletionTimeline
 import com.hinnka.mycamera.processor.MgcGlesProgramCache
+import com.hinnka.mycamera.processor.MgcSpatialMergeTuning
+import com.hinnka.mycamera.processor.PhotonCoreImagingTuning
+import com.hinnka.mycamera.processor.PhotonStackDenoiseNoiseSource
 import com.hinnka.mycamera.processor.RawNoiseModel
 import com.hinnka.mycamera.processor.RawStackResult
 import com.hinnka.mycamera.processor.RawStackRuntimeDebug
@@ -1272,7 +1275,7 @@ class RawDemosaicProcessor {
                     MgcSpatialGpuDenoiseMode.BYPASS_DEFAULT_DENOISE ->
                         error("Bypass mode has no MGC full-resolution pass")
                 }
-                val tuningSnr = checkNotNull(metadata.mgcDenoiseTuningSnr?.takeIf {
+                val propagatedSnr = checkNotNull(metadata.mgcDenoiseTuningSnr?.takeIf {
                     it.isFinite() && it >= 0f
                 }) {
                     "MGC $mode default denoise is missing output-frame SNR"
@@ -1294,7 +1297,14 @@ class RawDemosaicProcessor {
                 }.onFailure { error ->
                     PLog.w(TAG, "MGC $mode could not measure merged noise", error)
                 }.getOrNull()
-                noiseModel = if (observedStackNoise != null) "observed" else "metadata"
+                val usesObservedNoise =
+                    PhotonCoreImagingTuning.active.noiseModel.stackDenoiseNoiseSource ==
+                        PhotonStackDenoiseNoiseSource.OBSERVED && observedStackNoise != null
+                noiseModel = if (usesObservedNoise) "observed" else "metadata"
+                val fallbackTuningSnr = MgcSpatialMergeTuning.mergedSnr(
+                    referenceSnr = metadata.mgcSharpenTuningSnr ?: 0f,
+                    frameCount = metadata.frameCount,
+                )
                 val denoiseConfig = timing.measure("noiseConfig") {
                     checkNotNull(
                         MgcFullResolutionDenoise.prepareRawGpuDenoiseConfig(
@@ -1305,7 +1315,7 @@ class RawDemosaicProcessor {
                             sourceIsBayer = isBayerInput,
                             preparedYuvNoiseModel = preparedTransfer,
                             applyLensShadingToDenoiseStrength = applyLscStrength,
-                            tuningSnr = tuningSnr,
+                            tuningSnr = fallbackTuningSnr,
                             pass = defaultDenoisePass,
                             lumaStrengthScale = resolvedLumaStrength,
                             chromaStrengthScale = resolvedChromaStrength,
@@ -1314,6 +1324,8 @@ class RawDemosaicProcessor {
                     ) { "MGC $mode GPU denoise config failed" }
                 }
                 DngCaptureDiagnostics.put("denoise.measureMoire", denoiseConfig.measureMoireEnabled)
+                DngCaptureDiagnostics.put("denoise.propagatedSnr", propagatedSnr)
+                DngCaptureDiagnostics.put("denoise.tuningSnr", observedStackNoise?.snr ?: fallbackTuningSnr)
                 if (observedStackNoise != null) {
                     DngCaptureDiagnostics.put("denoise.observedSnr", observedStackNoise.snr)
                     DngCaptureDiagnostics.put("denoise.observedTiles", observedStackNoise.tileCount)
@@ -3507,8 +3519,12 @@ class RawDemosaicProcessor {
                 val canMeterExposure = actualMetadata.iso > 0 && actualMetadata.shutterSpeed > 0L &&
                     actualMetadata.aperture.isFinite() && actualMetadata.aperture > 0f &&
                     actualMetadata.exposureCompensation.isFinite()
+                // Explicit refresh re-meters sources whose saved gain may predate
+                // source-baseline calibration. Ordinary rendering can reuse the saved profile.
+                val refreshSourceExposure = forceRegeneratePhotonPgtm && canMeterExposure &&
+                    DngBaselineExposure.sanitize(actualMetadata.baselineExposure) != 0f
                 val exposureOverride = when {
-                    persistedSourceToShortGain != null && persistedHdrRatio != null ->
+                    persistedSourceToShortGain != null && persistedHdrRatio != null && !refreshSourceExposure ->
                         persistedSourceToShortGain to persistedHdrRatio
                     // Old recipes can contain a ratio alone. Preserve their default short gain
                     // when the source DNG also lacks the physical exposure needed for metering.

@@ -11,7 +11,6 @@ import android.hardware.camera2.CaptureResult
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.FileObserver
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -44,6 +43,7 @@ import com.hinnka.mycamera.processor.GpuLinearRgbStorage
 import com.hinnka.mycamera.processor.MgcSpatialOutputMode
 import com.hinnka.mycamera.processor.MgcMergeMethod
 import com.hinnka.mycamera.processor.MultiFrameStacker
+import com.hinnka.mycamera.processor.PhotonCoreImagingTuning
 import com.hinnka.mycamera.processor.RawBurstCapture
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
 import com.hinnka.mycamera.processor.RawStackBufferLayout
@@ -126,13 +126,11 @@ import kotlin.use
  * 照片管理器
  *
  * 统一管理照片文件、元数据、缩略图等
- * 存储路径: context.filesDir/photos/<photoId>/
  */
 object GalleryManager {
     private const val TAG = "PhotoManager"
     private val metadataMutex = Mutex()
     private const val THUMBNAIL_MAX_EDGE = 512
-    private const val PHOTOS_DIR = "photos"
     private const val BURST_DIR = "burst"
     private const val PHOTO_FILE = "original.jpg"
     private const val HIGH_QUALITY_PHOTO_FILE = "original.heic"
@@ -283,7 +281,12 @@ object GalleryManager {
         }
         val preferences = repository.userPreferencesRepository.userPreferences.firstOrNull()
         val photoId = UUID.randomUUID().toString()
-        val photoDir = getPhotoDir(context, photoId, true)
+        val photoDir = try {
+            GalleryPhotoDirectories.create(context, photoId)
+        } catch (e: IOException) {
+            PLog.e(TAG, "Failed to create MGC RAW photo directory", e)
+            return@withContext null
+        }
         val dngFile = File(photoDir, DNG_FILE)
         val tempDngFile = File(photoDir, "temp_mgc.dng")
         val rawSharpening = preferences?.rawMaxSharpening
@@ -424,10 +427,11 @@ object GalleryManager {
 
     fun registerProcessingPhoto(context: Context, photoId: String, metadata: MediaMetadata, thumbnail: Bitmap?) {
         val captureMetadata = metadata.copy(customProperties = CaptureStorage.properties(metadata.customProperties))
+        val photoDir = getPhotoDir(context, photoId)
         val photo = MediaData(
             id = photoId,
-            uri = Uri.fromFile(getPhotoFile(context, photoId)),
-            thumbnailUri = Uri.fromFile(getThumbnailFile(context, photoId)),
+            uri = Uri.fromFile(File(photoDir, PHOTO_FILE)),
+            thumbnailUri = Uri.fromFile(File(photoDir, THUMBNAIL_FILE)),
             displayName = photoId,
             dateAdded = requireNotNull(metadata.dateTaken),
             size = 0L,
@@ -697,20 +701,16 @@ object GalleryManager {
         _preparedPhotoThumbnailEvents.tryEmit(photoId)
     }
 
-    private fun getPhotosBaseDir(context: Context): File {
-        return File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), PHOTOS_DIR)
-    }
-
     /** A photo's AI color match LUT (.plut), see [com.hinnka.mycamera.lut.PhotoColorMatch]. */
     fun getAiColorMatchFile(context: Context, photoId: String, version: Long): File =
-        File(getPhotoDir(context, photoId, create = true), "$AI_COLOR_MATCH_FILE_PREFIX$version.plut")
+        File(getPhotoDir(context, photoId), "$AI_COLOR_MATCH_FILE_PREFIX$version.plut")
 
     /**
      * Id of the [com.hinnka.mycamera.lut.ColorMatchReferenceStore] record a photo's AI color match
      * was made from, stored next to its LUT.
      */
     fun getAiColorMatchReferenceFile(context: Context, photoId: String, version: Long): File =
-        File(getPhotoDir(context, photoId, create = true), "$AI_COLOR_MATCH_FILE_PREFIX$version.ref")
+        File(getPhotoDir(context, photoId), "$AI_COLOR_MATCH_FILE_PREFIX$version.ref")
 
     /** Deletes the photo's AI color match LUTs (and their reference records) except [keepVersions]. */
     fun deleteAiColorMatchFiles(context: Context, photoId: String, keepVersions: Set<Long>) {
@@ -727,13 +727,8 @@ object GalleryManager {
 
     private const val AI_COLOR_MATCH_FILE_PREFIX = "ai_color_match_"
 
-    private fun getPhotoDir(context: Context, photoId: String, create: Boolean = false): File {
-        val dir = File(getPhotosBaseDir(context), photoId)
-        if (create && !dir.exists()) {
-            dir.mkdirs()
-        }
-        return dir
-    }
+    private fun getPhotoDir(context: Context, photoId: String): File =
+        GalleryPhotoDirectories.resolve(context, photoId)
 
     private fun getMultipleExposureBaseDir(context: Context): File {
         return File(context.cacheDir, MULTIPLE_EXPOSURE_DIR)
@@ -865,8 +860,7 @@ object GalleryManager {
      */
     fun removeDepthCaches(context: Context, isStale: (File) -> Boolean): Int {
         var removed = 0
-        getPhotosBaseDir(context).listFiles()?.forEach { photoDir ->
-            if (!photoDir.isDirectory) return@forEach
+        GalleryPhotoDirectories.list(context).forEach { photoDir ->
             val legacy = File(photoDir, LEGACY_DEPTH_CACHE_FILE)
             if (legacy.exists() && legacy.delete()) removed++
             val cache = File(photoDir, DEPTH_CACHE_FILE)
@@ -1035,9 +1029,10 @@ object GalleryManager {
     private suspend fun resolveRawJpegRenderSettings(
         context: Context,
         metadata: MediaMetadata,
+        capturedNoiseProfileId: String? = null,
     ) = RawHdrSidecarStore.OriginalRenderSettings(
         applyLensShadingCorrection = resolveRawLensShadingCorrectionEnabled(context, metadata),
-        rawNoiseProfileId = resolveRawNoiseProfileId(context, metadata),
+        rawNoiseProfileId = capturedNoiseProfileId ?: resolveRawNoiseProfileId(context, metadata),
         mgcSharpenAttenuationScale = null,
     )
 
@@ -1441,7 +1436,6 @@ object GalleryManager {
 
             val thumbnail = createScaledThumbnail(bitmap, THUMBNAIL_MAX_EDGE)
 
-            outputFile.parentFile?.mkdirs()
             FileOutputStream(outputFile).use { out ->
                 thumbnail.compress(Bitmap.CompressFormat.JPEG, 90, out)
             }
@@ -2751,7 +2745,8 @@ object GalleryManager {
     ) = withContext(Dispatchers.IO) {
         try {
             val photoId = photoId ?: UUID.randomUUID().toString()
-            val photoDir = getPhotoDir(context, photoId, true)
+            val photoDir = GalleryPhotoDirectories.create(context, photoId)
+            val photoFile = File(photoDir, PHOTO_FILE)
             val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
 
             val metadataWithInfo = if (outputDimensionsFinal) {
@@ -2803,18 +2798,28 @@ object GalleryManager {
                 )
             }
             check(saveMetadata(context, photoId, metadataWithInfo)) { "拍摄元数据保存失败: $photoId" }
+            val photoUri = Uri.fromFile(photoFile)
+            val thumbnailUri = Uri.fromFile(thumbnailFile)
+            _processingPhotos.update { current ->
+                val pending = current[photoId] ?: return@update current
+                if (pending.photo.uri == photoUri) return@update current
+                current + (photoId to pending.copy(
+                    photo = pending.photo.copy(uri = photoUri, thumbnailUri = thumbnailUri)
+                ))
+            }
 
             // The preview bitmap is the UI placeholder shown while the final image is being
             // processed. For flash captures it must not participate in RAW scene exposure,
             // but it should still be published immediately and replaced by the rendered result.
             if (thumbnail != null && !thumbnail.isRecycled) {
                 generateThumbnail(thumbnail, thumbnailFile)
-                notifyPreparedPhotoThumbnail(photoId)
+                if (thumbnailFile.length() > 0L) notifyPreparedPhotoThumbnail(photoId)
             } else {
                 PLog.d(TAG, "Thumbnail unavailable: $thumbnail")
             }
             photoId
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             PLog.e(TAG, "Failed to prepare photo", e)
             null
         }
@@ -2864,7 +2869,7 @@ object GalleryManager {
         photoId: String,
         livePhotoVideoDeferred: Deferred<Pair<File, Long>?>? = null
     ) {
-        val photoDir = getPhotoDir(context, photoId, true)
+        val photoDir = getPhotoDir(context, photoId)
         val videoFile = File(photoDir, VIDEO_FILE)
         val livePhotoResult = livePhotoVideoDeferred?.await()
         val metadata = loadMetadata(context, photoId)
@@ -2892,6 +2897,7 @@ object GalleryManager {
         livePhotoResult?.first?.let { cacheVideoFile ->
             if (cacheVideoFile.exists()) {
                 try {
+                    if (!photoDir.isDirectory) throw IOException("Gallery photo directory unavailable: $photoDir")
                     cacheVideoFile.copyTo(videoFile, overwrite = true)
                     cacheVideoFile.delete()
 
@@ -2907,7 +2913,7 @@ object GalleryManager {
     }
 
     suspend fun saveBokehPhoto(context: Context, photoId: String, bitmap: Bitmap) = withContext(Dispatchers.IO) {
-        val photoDir = getPhotoDir(context, photoId, true)
+        val photoDir = getPhotoDir(context, photoId)
         val bokehFile = File(photoDir, BOKEH_FILE)
         // Detail previews can read this file while capture post-processing continues.
         val tempFile = File.createTempFile("bokeh_", ".jpg", photoDir)
@@ -3013,7 +3019,7 @@ object GalleryManager {
         var bokehBitmap: Bitmap? = null
         var preparedUltraHdrSource: GainmapSourceSet? = null
         try {
-            val photoDir = getPhotoDir(context, photoId, true)
+            val photoDir = getPhotoDir(context, photoId)
 
             deleteDeprecatedJxlStorage(photoDir)
 
@@ -3152,7 +3158,7 @@ object GalleryManager {
         DngCaptureDiagnostics.put("capture.frameCount", 1)
         var tempSystemDngFile: File? = null
         try {
-            val photoDir = getPhotoDir(context, photoId, true)
+            val photoDir = getPhotoDir(context, photoId)
 
             val metadata = loadMetadata(context, photoId)
             if (metadata == null) {
@@ -3756,7 +3762,7 @@ object GalleryManager {
         photoQuality: Int = 95
     ) = withContext(Dispatchers.IO) {
         try {
-            val photoDir = getPhotoDir(context, photoId, true)
+            val photoDir = getPhotoDir(context, photoId)
             val photoFile = File(photoDir, PHOTO_FILE)
             val tempFile = File(photoDir, "temp.jpg")
             val metadata = loadMetadata(context, photoId) ?: return@withContext
@@ -4196,7 +4202,7 @@ object GalleryManager {
         frameGyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?> = emptyList(),
     ) = withContext(Dispatchers.IO) {
         try {
-            val photoDir = getPhotoDir(context, photoId, true)
+            val photoDir = getPhotoDir(context, photoId)
             val metadata = loadMetadata(context, photoId) ?: return@withContext
 
             deleteDeprecatedJxlStorage(photoDir)
@@ -4307,7 +4313,7 @@ object GalleryManager {
         DngCaptureDiagnostics.put("capture.requestedOutputScale", superResolutionScale)
         var tempSystemDngFile: File? = null
         try {
-            val photoDir = getPhotoDir(context, photoId, true)
+            val photoDir = getPhotoDir(context, photoId)
             val metadata = loadMetadata(context, photoId) ?: return@withContext
 
             // 预先准备所有文件路径
@@ -4352,12 +4358,13 @@ object GalleryManager {
             ).let(physicalRawCrop::rebase).copy(
                 exposureCompensation = captureExposureCompensationEv,
             )
-            val noiseProfileSelection = ContentRepository.getInstance(context)
-                .rawNoiseProfileManager
-                .resolveSelection(
-                    requestedId = resolveRawNoiseProfileId(context, metadata),
-                    metadata = captureRawMetadata,
-                )
+            val imagingPreset = PhotonCoreImagingTuning.active
+            val fixedNoiseProfileId = imagingPreset.noiseModel.fixedCaptureNoiseProfileId
+            val noiseProfileManager = ContentRepository.getInstance(context).rawNoiseProfileManager
+            val noiseProfileSelection = noiseProfileManager.resolveSelection(
+                requestedId = fixedNoiseProfileId ?: resolveRawNoiseProfileId(context, metadata),
+                metadata = captureRawMetadata,
+            )
             val rawMetadata = captureRawMetadata.withNoiseProfileSelection(noiseProfileSelection)
             val captureRawDefaultCrop = physicalRawCrop.outputBounds
             val captureBlackBorderCrop =
@@ -4500,6 +4507,7 @@ object GalleryManager {
                     whiteBalanceGains = rawMetadata.whiteBalanceGains,
                     cameraWhite = rawMetadata.cameraWhite,
                     noiseProfileSelection = noiseProfileSelection,
+                    sharpenReferenceNoiseProfile = noiseProfileManager.systemCamera2Selection,
                     lensShading = rawMetadata.lensShadingMap,
                     lensShadingWidth = rawMetadata.lensShadingMapWidth,
                     lensShadingHeight = rawMetadata.lensShadingMapHeight,
@@ -4548,6 +4556,7 @@ object GalleryManager {
             DngCaptureDiagnostics.put("merge.mergedFrameCount", finalStackResult.mergedFrameCount)
             DngCaptureDiagnostics.put("merge.outputSize", "${finalStackResult.width}x${finalStackResult.height}")
             DngCaptureDiagnostics.put("merge.tuningSnr", finalStackResult.mgcDenoiseTuningSnr)
+            DngCaptureDiagnostics.put("sharpen.referenceSnr", finalStackResult.mgcSharpenTuningSnr)
             DngCaptureDiagnostics.put("merge.readNoise", finalStackResult.mgcDenoiseReadNoise?.contentToString())
             DngCaptureDiagnostics.put("merge.shotNoise", finalStackResult.mgcDenoiseShotNoise?.contentToString())
             gpuSourceToRelease = finalStackResult.gpuLinearRgbSource
@@ -4721,7 +4730,11 @@ object GalleryManager {
                 )
 
             var updatedMetadata: MediaMetadata = stackedMetadata
-            val jpegRenderSettings = resolveRawJpegRenderSettings(context, stackedMetadata)
+            val jpegRenderSettings = resolveRawJpegRenderSettings(
+                context,
+                stackedMetadata,
+                capturedNoiseProfileId = noiseProfileSelection.id.takeIf { fixedNoiseProfileId != null },
+            )
             val rawSharpening = updatedMetadata.sharpening
                 ?: RawSharpeningDefaults.normalize(sharpeningValue)
             val rawNoiseReduction = resolveNoiseReduction(updatedMetadata, noiseReductionValue)
@@ -5261,7 +5274,7 @@ object GalleryManager {
         shouldAutoSave: Boolean,
         capturePreviewThumbnail: Bitmap? = null,
     ) {
-        val photoDir = getPhotoDir(context, photoId, true)
+        val photoDir = getPhotoDir(context, photoId)
         val photoFile = File(photoDir, PHOTO_FILE)
         val tempFile = File(photoDir, "temp.jpg")
         var updatedMetadata: MediaMetadata = metadata
@@ -5815,11 +5828,11 @@ object GalleryManager {
             }
             return
         }
-        val photoDir = getPhotoDir(context, photoId, true)
+        val photoDir = getPhotoDir(context, photoId)
         val mainPhotoFile = File(photoDir, PHOTO_FILE)
         val burstDir = File(photoDir, BURST_DIR)
         if (!burstDir.exists()) {
-            burstDir.mkdirs()
+            burstDir.mkdir()
         }
         try {
             val photoFile = File(burstDir, System.currentTimeMillis().toString() + ".jpg")
@@ -5902,11 +5915,11 @@ object GalleryManager {
             )
             return@withContext
         }
-        val photoDir = getPhotoDir(context, photoId, true)
+        val photoDir = getPhotoDir(context, photoId)
         val mainPhotoFile = File(photoDir, PHOTO_FILE)
         val burstDir = File(photoDir, BURST_DIR)
         if (!burstDir.exists()) {
-            burstDir.mkdirs()
+            burstDir.mkdir()
         }
         try {
             val photoFile = File(burstDir, System.currentTimeMillis().toString() + ".jpg")
@@ -5958,7 +5971,7 @@ object GalleryManager {
             width = bitmap.width,
             height = bitmap.height,
         )
-        getPhotoDir(context, frameId, true)
+        GalleryPhotoDirectories.create(context, frameId)
         check(saveMetadata(context, frameId, frameMetadata)) { "连拍元数据保存失败: $frameId" }
         try {
             saveCaptureBitmap(
@@ -5988,7 +6001,7 @@ object GalleryManager {
     suspend fun setMainBurstPhoto(context: Context, photoId: String, burstFile: File): Boolean {
         return withContext(Dispatchers.IO) {
             try {
-                val photoDir = getPhotoDir(context, photoId, true)
+                val photoDir = getPhotoDir(context, photoId)
                 val mainPhotoFile = File(photoDir, PHOTO_FILE)
                 val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
 
@@ -6340,7 +6353,6 @@ object GalleryManager {
                 }
                 GalleryMediaStore.deleteMedia(context, photoId)
                 PLog.d(TAG, "Photo deleted: $photoId")
-                deleteEmptyDirs(getPhotosBaseDir(context))
                 true
             } catch (e: Exception) {
                 PLog.e(TAG, "Failed to delete photo: $photoId", e)
@@ -6398,7 +6410,6 @@ object GalleryManager {
     }
 
     private suspend fun saveMetadataInternal(context: Context, photoId: String, metadata: MediaMetadata): Boolean {
-        getPhotoDir(context, photoId, true)
         return GalleryMediaStore.saveMetadata(context, photoId, metadata)
     }
 
@@ -6448,17 +6459,22 @@ object GalleryManager {
             videoHeight = info.height,
             captureMode = "video"
         )
-        val dir = getPhotoDir(context, photoId, true)
-        val thumbnailSaved = saveVideoThumbnail(context, uri, getThumbnailFile(context, photoId))
+        val dir = try {
+            GalleryPhotoDirectories.create(context, photoId)
+        } catch (e: IOException) {
+            PLog.e(TAG, "Failed to create video thumbnail directory for $uri", e)
+            null
+        }
+        val thumbnailSaved = dir != null && saveVideoThumbnail(context, uri, File(dir, THUMBNAIL_FILE))
         if (!thumbnailSaved) {
             PLog.w(TAG, "Video thumbnail not generated for $uri")
         }
         val metadataSaved = saveMetadata(context, photoId, metadata)
         if (!metadataSaved) {
-            dir.deleteRecursively()
+            dir?.deleteRecursively()
             return@withContext null
         }
-        dir.setLastModified(info.dateTaken)
+        dir?.setLastModified(info.dateTaken)
         notifyPhotoLibraryChanged()
         photoId
     }
@@ -6742,8 +6758,15 @@ object GalleryManager {
                     return@withContext null
                 }
 
-                val photoId = photoId ?: UUID.randomUUID().toString()
-                val photoDir = getPhotoDir(context, photoId, true)
+                val existingPhotoId = photoId
+                val photoId = existingPhotoId ?: UUID.randomUUID().toString()
+                val photoDir = if (existingPhotoId == null) {
+                    GalleryPhotoDirectories.create(context, photoId)
+                } else {
+                    getPhotoDir(context, photoId).also {
+                        if (!it.isDirectory) throw IOException("Gallery photo directory unavailable: $it")
+                    }
+                }
                 val photoFile = File(photoDir, PHOTO_FILE)
                 val dngFile = File(photoDir, DNG_FILE)
                 val thumbnailFile = File(photoDir, THUMBNAIL_FILE)
@@ -6980,7 +7003,7 @@ object GalleryManager {
             try {
                 awaitDetailHdrBuildIdle(photoId)
 
-                val photoDir = getPhotoDir(context, photoId, true)
+                val photoDir = getPhotoDir(context, photoId)
                 val photoFile = File(photoDir, PHOTO_FILE)
                 val tempPhotoFile = File(photoDir, "raw_refresh_temp.jpg")
                 val dngFile = File(photoDir, DNG_FILE)
@@ -7101,7 +7124,7 @@ object GalleryManager {
                 processedBitmap
             } catch (e: Exception) {
                 PLog.e(TAG, "Failed to refresh RAW preview", e)
-                File(getPhotoDir(context, photoId, true), "raw_refresh_temp.jpg").takeIf { it.exists() }?.delete()
+                File(getPhotoDir(context, photoId), "raw_refresh_temp.jpg").takeIf { it.exists() }?.delete()
                 null
             } finally {
                 withContext(NonCancellable) { hdrSidecarTexture?.release() }
