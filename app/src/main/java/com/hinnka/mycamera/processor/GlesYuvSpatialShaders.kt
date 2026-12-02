@@ -210,6 +210,7 @@ internal object GlesYuvSpatialShaders {
         #version 300 es
         precision highp float;
         precision highp int;
+        precision highp sampler2D;
         uniform sampler2D uCurrentY;
         uniform sampler2D uCurrentCbCr;
         uniform sampler2D uAlignment;
@@ -239,11 +240,9 @@ internal object GlesYuvSpatialShaders {
             p = mirrorPixel(p);
             float y = clamp(texelFetch(uCurrentY, p, 0).r * uExposureScale, 0.0, 1.0);
             ivec2 chromaSize = (uImageSize + ivec2(1)) / 2;
-            vec2 cbcr = texelFetch(
-                uCurrentCbCr,
-                clamp(p / 2, ivec2(0), chromaSize - ivec2(1)),
-                0
-            ).rg;
+            // 使用硬件双线性插值替代最近邻色度取样，消除彩色边缘锯齿
+            vec2 chromaUv = clamp((vec2(p) + vec2(0.5)) * 0.5 / vec2(chromaSize), vec2(0.0), vec2(1.0));
+            vec2 cbcr = texture(uCurrentCbCr, chromaUv).rg;
             cbcr = clamp(
                 vec2(0.5) + (cbcr - vec2(0.5)) * uExposureScale,
                 vec2(0.0),
@@ -291,16 +290,21 @@ internal object GlesYuvSpatialShaders {
         }
     """.trimIndent())
 
-    val lanczosFrameOutput = buildLanczosOutput("""
-        vec3 lanczosSource(ivec2 p) {
-            p = clamp(p, ivec2(0), uInputSize - 1);
-            float y = texelFetch(uCurrentY, p, 0).r;
-            vec2 cbcr = texelFetch(uCurrentCbCr, p / 2, 0).rg;
-            return vec3(y, cbcr);
-        }
-    """.trimIndent())
+    val lanczosFrameOutput = buildLanczosOutput(
+        source = """
+            vec3 lanczosSource(ivec2 p) {
+                p = clamp(p, ivec2(0), uInputSize - 1);
+                float y = texelFetch(uCurrentY, p, 0).r;
+                ivec2 chromaSize = (uInputSize + ivec2(1)) / 2;
+                vec2 chromaUv = clamp((vec2(p) + vec2(0.5)) * 0.5 / vec2(chromaSize), vec2(0.0), vec2(1.0));
+                vec2 cbcr = texture(uCurrentCbCr, chromaUv).rg;
+                return vec3(y, cbcr);
+            }
+        """.trimIndent(),
+        supportAlignment = true,
+    )
 
-    private fun buildLanczosOutput(source: String) = """
+    private fun buildLanczosOutput(source: String, supportAlignment: Boolean = false) = """
         #version 300 es
         precision highp float;
         precision highp int;
@@ -308,6 +312,7 @@ internal object GlesYuvSpatialShaders {
         uniform sampler2D uAccumulator;
         uniform sampler2D uCurrentY;
         uniform sampler2D uCurrentCbCr;
+        ${if (supportAlignment) "uniform sampler2D uAlignment;\n        uniform int uUseAlignment;" else ""}
         uniform ivec2 uInputSize;
         uniform vec3 uTransformX;
         uniform vec3 uTransformY;
@@ -321,6 +326,10 @@ internal object GlesYuvSpatialShaders {
             vec2 p = gl_FragCoord.xy - vec2(0.5);
             vec2 sourcePosition = vec2(dot(vec3(p, 1.0), uTransformX),
                                        dot(vec3(p, 1.0), uTransformY));
+            ${if (supportAlignment) """if (uUseAlignment != 0) {
+                vec2 flowUv = clamp((sourcePosition + vec2(0.5)) / vec2(uInputSize), vec2(0.0), vec2(1.0));
+                sourcePosition += texture(uAlignment, flowUv).xy * 2.0;
+            }""" else ""}
             vec3 ycc = sampleLanczosRgb(sourcePosition);
             float cb = ycc.y - 0.5;
             float cr = ycc.z - 0.5;

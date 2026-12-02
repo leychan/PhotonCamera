@@ -113,8 +113,13 @@ class Camera2Controller(private val context: Context) {
         private const val ULTRA_HIGH_RESOLUTION_PREVIEW_MAX_IMAGES = 6
         private const val CAPTURE_IMAGE_DELIVERY_TIMEOUT_MS = 10_000L
         private const val BURST_CAPTURE_BATCH_SIZE = 8
-        private const val AUTO_TELE_SAFE_SHUTTER_MIN_EQ_MM = 50f
+        // 覆盖超广/广角/长焦全焦段的自动防手抖安全快门下限与 ISO 上限
+        private const val AUTO_SAFE_SHUTTER_MIN_EQ_MM = 16f
         private const val AUTO_TELE_SAFE_SHUTTER_MAX_ISO = 3200
+        // TIMESTAMP_SOURCE_UNKNOWN 机型允许在快门前已开始曝光、晚数毫秒到达的帧命中 ZSL
+        private const val ZSL_UNKNOWN_TIMESTAMP_ARRIVAL_TOLERANCE_NS = 80_000_000L
+        // 夜景 OIS 镜头下允许 SHADOW_LONG 延长快门的上限（1/30s），避免暗光下长帧卡死 +0 EV 被丢弃
+        private const val LONG_FRAME_OIS_MAX_EXPOSURE_TIME_NS = 33_333_333L
 
         // 拍照状态机常量
         private const val PRECAPTURE_TIMEOUT_MS = 3_000L
@@ -597,6 +602,7 @@ class Camera2Controller(private val context: Context) {
     private var availableVideoStabilizationModes: IntArray = intArrayOf()
     private var availableOpticalStabilizationModes: IntArray = intArrayOf()
     private var availableLensShadingMapModes: IntArray = intArrayOf()
+    private var availableHotPixelMapModes: BooleanArray = booleanArrayOf()
     private var availableFaceDetectModes: IntArray = intArrayOf()
     private var maxFaceCount: Int = 0
     private var faceDetectMode: Int = CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
@@ -984,7 +990,10 @@ class Camera2Controller(private val context: Context) {
         if (shot.failed) settleFailedPhotoCapture(shot)
         if (activePhotoCapture === shot) {
             activePhotoCapture = null
-            burstGyroRecorder.stop()
+            // 拍照模式预览期间保持陀螺仪环形缓存常驻，确保 ZSL 帧与下一次连拍第 0 帧均有完整防抖窗口
+            if (_state.value.captureMode != CaptureMode.PHOTO) {
+                burstGyroRecorder.stop()
+            }
             val waitingForUltraImage = shot.ultraHighResolutionAttempt != null &&
                 !shot.failed && !hasAllPhotoFrames(shot)
             _state.update {
@@ -2508,6 +2517,7 @@ class Camera2Controller(private val context: Context) {
         availableVideoStabilizationModes = intArrayOf()
         availableOpticalStabilizationModes = intArrayOf()
         availableLensShadingMapModes = intArrayOf()
+        availableHotPixelMapModes = booleanArrayOf()
         availableFaceDetectModes = intArrayOf()
         maxFaceCount = 0
         faceDetectMode = CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
@@ -3129,6 +3139,9 @@ class Camera2Controller(private val context: Context) {
                 availableLensShadingMapModes =
                     openCharacteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
                         ?: intArrayOf()
+                availableHotPixelMapModes =
+                    openCharacteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES)
+                        ?: booleanArrayOf()
                 availableFaceDetectModes =
                     openCharacteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
                         ?: intArrayOf()
@@ -3552,16 +3565,19 @@ class Camera2Controller(private val context: Context) {
             val aperturePriority = currentState.isIsoAuto && currentState.isShutterSpeedAuto
             // 手动快门、自动 ISO：以实际预览亮度为目标。超过预览快门上限后，
             // 不能用拍摄快门放大测光亮度，否则会持续降低 ISO，反而压暗取景器。
-            // 手动 ISO、自动快门：仍需换算拍摄亮度，才能在预览曝光不再变化时
-            // 求出正确的长曝光快门，而不是一直增加到传感器上限。
-            val exposureRatio = if (currentState.isShutterSpeedAuto && !aperturePriority) {
+            // 手动 ISO 自动快门或光圈优先（A 档）：换算拍摄亮度，使暗光下可平滑突破 1/15s 预览快门上限。
+            val exposureRatio = if (currentState.isShutterSpeedAuto) {
                 currentShutter.toDouble() / clampedPreviewTime.toDouble()
             } else {
                 1.0
             }
             val meteredLuminance = rawAvgLuminance * exposureRatio
 
-            val targetLuminance = 128.0 // Target (Gamma Corrected 18% Gray)
+            // 将用户拨盘 EV 补偿计入目标亮度，使半自动 A/S 档同样响应曝光补偿
+            val evCompensationFactor = 2.0.pow(
+                currentState.exposureCompensation.toDouble() * currentState.getExposureCompensationStep().toDouble()
+            )
+            val targetLuminance = (128.0 * evCompensationFactor).coerceIn(16.0, 235.0)
 
             // --- 3. 计算 EV 误差 ---
             // 使用 Log2 计算差了多少档光圈 (Stops)
@@ -3588,7 +3604,7 @@ class Camera2Controller(private val context: Context) {
             var needsUpdate = false
 
             if (aperturePriority) {
-                val (iso, shutter) = meterAperturePriority(currentState, clampedPreviewTime, correctionFactor)
+                val (iso, shutter) = meterAperturePriority(currentState, currentShutter, correctionFactor)
                 newIso = iso
                 newShutter = shutter
                 needsUpdate = newIso != currentState.iso || newShutter != currentShutter
@@ -3640,19 +3656,41 @@ class Camera2Controller(private val context: Context) {
 
     private fun meterAperturePriority(
         state: CameraState,
-        previewShutter: Long,
+        currentShutter: Long,
         correctionFactor: Double,
     ): Pair<Int, Long> {
         val isoRange = state.getIsoRange()
         val shutterRange = getAperturePriorityShutterRange(state)
-        val targetExposure = state.iso.toDouble() * previewShutter * correctionFactor
+        val targetExposure = state.iso.toDouble() * currentShutter.toDouble() * correctionFactor
 
-        // Split the EV change between the automatic axes, then let the other axis
-        // absorb the remainder when a sensor or frame-rate limit is reached.
-        val balancedShutter = (previewShutter * correctionFactor.pow(0.5)).roundToLong()
+        // A 档优先保低 ISO 画质：先将 ISO 压在最低值由快门吸收亮度变化，
+        // 直到快门慢于手持安全阈值后再抬高 ISO，ISO 触顶后才继续延长拍摄快门。
+        val safeShutterNs = resolveAutoTeleSafeShutterNs(state, isRawCapture = false)
+            .takeIf { it > 0L }
+            ?.coerceIn(shutterRange.lower, shutterRange.upper)
+            ?: getMaxPreviewExposureTime(state).coerceIn(shutterRange.lower, shutterRange.upper)
+
+        val shutterAtBaseIso = (targetExposure / isoRange.lower.toDouble()).roundToLong()
+        if (shutterAtBaseIso <= safeShutterNs) {
+            val clampedShutter = shutterAtBaseIso.coerceIn(shutterRange.lower, safeShutterNs)
+            val iso = (targetExposure / clampedShutter.toDouble()).roundToInt()
+                .coerceIn(isoRange.lower, isoRange.upper)
+            return iso to clampedShutter
+        }
+
+        val preferredMaxIso = minOf(isoRange.upper, AUTO_TELE_SAFE_SHUTTER_MAX_ISO)
+            .coerceAtLeast(isoRange.lower)
+        val isoAtSafeShutter = (targetExposure / safeShutterNs.toDouble()).roundToInt()
+        if (isoAtSafeShutter <= preferredMaxIso) {
+            val clampedIso = isoAtSafeShutter.coerceIn(isoRange.lower, preferredMaxIso)
+            val shutter = (targetExposure / clampedIso.toDouble()).roundToLong()
+                .coerceIn(shutterRange.lower, shutterRange.upper)
+            return clampedIso to shutter
+        }
+
+        val iso = isoAtSafeShutter.coerceIn(isoRange.lower, isoRange.upper)
+        val shutter = (targetExposure / iso.toDouble()).roundToLong()
             .coerceIn(shutterRange.lower, shutterRange.upper)
-        val iso = (targetExposure / balancedShutter).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
-        val shutter = (targetExposure / iso).roundToLong().coerceIn(shutterRange.lower, shutterRange.upper)
         return iso to shutter
     }
 
@@ -3661,7 +3699,8 @@ class Camera2Controller(private val context: Context) {
         val limit = if (state.captureMode == CaptureMode.VIDEO) {
             1_000_000_000L / state.videoConfig.fps.fps
         } else {
-            getMaxPreviewExposureTime(state)
+            // 静态拍照 A 档允许突破 1/15s 预览帧率上限（上限 1/2s 避免手持过曝长拖影）
+            minOf(range.upper, 500_000_000L)
         }
         return Range(range.lower, limit.coerceIn(range.lower, range.upper))
     }
@@ -4609,14 +4648,23 @@ class Camera2Controller(private val context: Context) {
     }
 
     private fun submitRegularPreviewRequest(session: CameraCaptureSession, builder: CaptureRequest.Builder) {
+        val currentCameraId = activeOutputPhysicalCameraId ?: getActiveOpenCameraId()
         if (rawPreviewReader != null) {
-            rawZslRepeatingRequest = null
-            rawZslCameraId = null
-            clearRawZslFrames()
+            // 仅在物理镜头切换时清空 ZSL 缓存；普通预览参数微调保留历史帧，由 matchesRawZslCapture/Stack 过滤兼容性
+            if (rawZslCameraId != null && rawZslCameraId != currentCameraId) {
+                clearRawZslFrames()
+            }
+            rawZslCameraId = currentCameraId
         }
         val request = builder.build()
         session.setRepeatingRequest(request, previewCallback, cameraHandler)
         if (rawPreviewReader != null) rawZslRepeatingRequest = request
+        // 拍照模式预览期间在独立传感器线程保持陀螺仪环形缓存常驻，使 ZSL 帧与连拍首帧均有防抖窗口
+        if (_state.value.captureMode == CaptureMode.PHOTO) {
+            burstGyroRecorder.start()
+        } else {
+            burstGyroRecorder.stop()
+        }
     }
 
     private fun fallbackFromRawPreview(
@@ -4821,6 +4869,13 @@ class Camera2Controller(private val context: Context) {
             builder.set(
                 CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
                 CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+            )
+        }
+        // 为 RAW 静态拍照开启传感器坏点表统计，供 SuperResolutionDngWriter 写入 FixBadPixelsList
+        if (isRawCapture && isCapture && availableHotPixelMapModes.contains(true)) {
+            builder.set(
+                CaptureRequest.STATISTICS_HOT_PIXEL_MAP_MODE,
+                true
             )
         }
         if (faceDetectMode != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF) {
@@ -5538,13 +5593,15 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun resolveAutoTeleSafeShutterNs(state: CameraState): Long {
-        if (state.rawMinShutterSpeedNs > 0L) return 0L
+    private fun resolveAutoTeleSafeShutterNs(state: CameraState, isRawCapture: Boolean = true): Long {
+        if (isRawCapture && state.rawMinShutterSpeedNs > 0L) return 0L
         val cameraInfo = state.getCurrentCameraInfo() ?: return 0L
         val baseEqMm = cameraInfo.focalLength35mmEquivalent.takeIf { it > 5f } ?: 24f
         val effectiveEqMm = baseEqMm * state.zoomRatio.coerceAtLeast(1f)
-        if (effectiveEqMm < AUTO_TELE_SAFE_SHUTTER_MIN_EQ_MM) return 0L
-        val hasOis = availableOpticalStabilizationModes.contains(
+        if (effectiveEqMm < AUTO_SAFE_SHUTTER_MIN_EQ_MM) return 0L
+        // 实况照片叠加预览防抖(EIS+)时，拍照帧为保持视频流连贯会关闭 OIS，此时按无 OIS 档位收紧安全快门防止拍糊。
+        val oisDisabledForLivePhoto = state.useLivePhoto && state.isPhotoPreviewStabilizationEnabled
+        val hasOis = !oisDisabledForLivePhoto && availableOpticalStabilizationModes.contains(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
         )
         val denominator = if (hasOis) {
@@ -5558,18 +5615,19 @@ class Camera2Controller(private val context: Context) {
     private fun calculateRawMinShutterAdjustedExposure(
         state: CameraState,
         baseIso: Int,
-        baseShutter: Long
+        baseShutter: Long,
+        isRawCapture: Boolean = true,
     ): Pair<Int, Long> {
-        if (!shouldApplyRawMinShutterLimit(state, baseShutter)) {
+        if (!shouldApplyRawMinShutterLimit(state, baseShutter, isRawCapture)) {
             return Pair(baseIso, baseShutter)
         }
         if (baseIso <= 0 || baseShutter <= 0L) return Pair(baseIso, baseShutter)
 
         val isoRange = state.getIsoRange()
         val shutterRange = state.getShutterSpeedRange()
-        val isAutoTeleSafe = state.rawMinShutterSpeedNs <= 0L
+        val isAutoTeleSafe = !isRawCapture || state.rawMinShutterSpeedNs <= 0L
         val rawLimitNs = if (isAutoTeleSafe) {
-            resolveAutoTeleSafeShutterNs(state)
+            resolveAutoTeleSafeShutterNs(state, isRawCapture)
         } else {
             state.rawMinShutterSpeedNs
         }
@@ -5614,7 +5672,7 @@ class Camera2Controller(private val context: Context) {
         if (adjusted.first != baseIso || adjusted.second != baseShutter) {
             PLog.d(
                 TAG,
-                "RAW min shutter override (autoTele=$isAutoTeleSafe): " +
+                "Capture min shutter override (raw=$isRawCapture, autoSafe=$isAutoTeleSafe): " +
                     "ISO=$baseIso->${adjusted.first}, shutter=$baseShutter->${adjusted.second}, min=$targetShutterLimit"
             )
         }
@@ -5624,6 +5682,7 @@ class Camera2Controller(private val context: Context) {
     private fun shouldApplyRawMinShutterLimit(
         state: CameraState,
         previewShutterNs: Long = 0L,
+        isRawCapture: Boolean = true,
     ): Boolean {
         if (!supportsManualSensorExposure ||
             state.captureMode != CaptureMode.PHOTO ||
@@ -5633,8 +5692,8 @@ class Camera2Controller(private val context: Context) {
         ) {
             return false
         }
-        if (state.rawMinShutterSpeedNs > 0L) return true
-        val autoSafeShutterNs = resolveAutoTeleSafeShutterNs(state)
+        if (isRawCapture && state.rawMinShutterSpeedNs > 0L) return true
+        val autoSafeShutterNs = resolveAutoTeleSafeShutterNs(state, isRawCapture)
         if (autoSafeShutterNs <= 0L) return false
         val effectiveShutterNs = previewShutterNs.takeIf { it > 0L }
             ?: lastCaptureResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }
@@ -6227,6 +6286,11 @@ class Camera2Controller(private val context: Context) {
             CaptureRequest.DISTORTION_CORRECTION_MODE_FAST,
             CaptureRequest.DISTORTION_CORRECTION_MODE_OFF
         )?.let { builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, it) }
+
+        selectBestMode(
+            availableTonemapModes,
+            CaptureRequest.TONEMAP_MODE_FAST
+        )?.let { builder.set(CaptureRequest.TONEMAP_MODE, it) }
     }
 
     private fun applyHighQualityStillPostProcessingSettings(builder: CaptureRequest.Builder) {
@@ -6257,6 +6321,13 @@ class Camera2Controller(private val context: Context) {
             CaptureRequest.DISTORTION_CORRECTION_MODE_FAST,
             CaptureRequest.DISTORTION_CORRECTION_MODE_OFF
         )?.let { builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, it) }
+
+        // 非 RAW 静态拍照优先启用高质量硬件色调映射
+        selectBestMode(
+            availableTonemapModes,
+            CaptureRequest.TONEMAP_MODE_HIGH_QUALITY,
+            CaptureRequest.TONEMAP_MODE_FAST
+        )?.let { builder.set(CaptureRequest.TONEMAP_MODE, it) }
     }
 
     private fun selectBestMode(availableModes: IntArray, vararg preferredModes: Int): Int? {
@@ -8644,12 +8715,15 @@ class Camera2Controller(private val context: Context) {
         if (reader !== rawPreviewReader || !canUseRawZsl(state) ||
             state.isFocusing || previewUpdateScheduled.get()
         ) return emptyList()
-        val repeatingRequest = rawZslRepeatingRequest ?: return emptyList()
+        if (rawZslRepeatingRequest == null) return emptyList()
+        val expectedCameraId = rawZslCameraId ?: activeOutputPhysicalCameraId ?: getActiveOpenCameraId()
         val frameCount = state.activeMultiFrameCount
         // Auto-exposure Live Photo keeps its existing AE mode throughout capture.
         val canTopUp = supportsManualSensorExposure && (!state.isLivePhotoEnabled || !usesCameraAutoExposure(state))
+        // 按物理镜头 ID 与曝光/对焦/变焦元数据匹配兼容性，而非强依赖 repeatingRequest 指针相等，
+        // 避免预览参数轻微刷新后浪费所有刚缓存的新鲜帧。
         val eligible = { frame: RawZslFrameCache.Frame ->
-            frame.result.request === repeatingRequest && frame.cameraId == rawZslCameraId &&
+            frame.cameraId == expectedCameraId &&
                 matchesRawZslCapture(frame, state)
         }
         val taken = rawZslCache.takeLatest(
@@ -8698,10 +8772,15 @@ class Camera2Controller(private val context: Context) {
 
     private fun isRawZslFrameFresh(frame: RawZslFrameCache.Frame, shutterElapsedNs: Long): Boolean {
         // The result's sensor clock can be compared with the shutter only on REALTIME devices.
-        val frameElapsedNs = if (
-            frame.sensorTimestampSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-        ) frame.timestampNs else frame.arrivedElapsedNs
-        return shutterElapsedNs - frameElapsedNs in 0L until rawZslCache.maxAgeNs
+        if (frame.sensorTimestampSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) {
+            return shutterElapsedNs - frame.timestampNs in 0L until rawZslCache.maxAgeNs
+        }
+        // TIMESTAMP_SOURCE_UNKNOWN 机型使用到达时刻估算曝光起点：
+        // 若帧在按快门前已开始曝光且晚于快门数毫秒内送达，允许命中而不误判为负时间差丢弃。
+        val exposureNs = frame.sourceResult.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.coerceAtLeast(0L) ?: 0L
+        val estimatedExposureStartNs = (frame.arrivedElapsedNs - exposureNs).coerceAtLeast(0L)
+        return shutterElapsedNs - estimatedExposureStartNs in 0L until rawZslCache.maxAgeNs &&
+            frame.arrivedElapsedNs <= shutterElapsedNs + ZSL_UNKNOWN_TIMESTAMP_ARRIVAL_TOLERANCE_NS
     }
 
     private fun matchesRawZslCapture(frame: RawZslFrameCache.Frame, state: CameraState): Boolean {
@@ -9361,11 +9440,25 @@ class Camera2Controller(private val context: Context) {
             val reportedMaxAnalogIso = sensorCharacteristics
                 ?.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
                 ?.takeIf { it > 0 }
-            val longFrameIsoUpper = minOf(
+            val analogIsoCap = minOf(
                 isoRange.upper,
                 reportedMaxAnalogIso
                     ?: MultiFrameConfig.LONG_FRAME_FALLBACK_MAX_ANALOG_SENSITIVITY,
             )
+            // 暗光场景若基准 ISO 已达到模拟增益上限，适度开放最高 2x ISO 裕度（不超安全上限），
+            // 并结合 OIS 允许安全延长快门至 1/30s，避免夜景高反差长帧恒为 +0 EV 被融合阶段直接扔掉。
+            val longFrameIsoUpper = if (manualBaseIso >= analogIsoCap) {
+                minOf(isoRange.upper, maxOf(analogIsoCap, (manualBaseIso * 2).coerceAtMost(AUTO_TELE_SAFE_SHUTTER_MAX_ISO)))
+            } else {
+                analogIsoCap
+            }
+            val hasOis = !(state.useLivePhoto && state.isPhotoPreviewStabilizationEnabled) &&
+                availableOpticalStabilizationModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            val maxLongExposureTimeNs = if (hasOis) {
+                maxOf(MultiFrameConfig.LONG_FRAME_MAX_EXPOSURE_TIME_NS, LONG_FRAME_OIS_MAX_EXPOSURE_TIME_NS)
+            } else {
+                MultiFrameConfig.LONG_FRAME_MAX_EXPOSURE_TIME_NS
+            }
             if (longFrameIsoUpper < isoRange.lower) {
                 PLog.w(
                     TAG,
@@ -9383,18 +9476,22 @@ class Camera2Controller(private val context: Context) {
                     exposureTimeLowerNs = shutterRange.lower,
                     exposureTimeUpperNs = shutterRange.upper,
                     targetExposureEv = state.hdrPlusLongFrameExposureEv,
+                    maxLongExposureTimeNs = maxLongExposureTimeNs,
                 )
             }.onFailure { error ->
                 PLog.e(TAG, "Unable to plan bounded multi-frame long exposure", error)
             }.getOrNull()
             if (plan != null) {
-                if (plan.upperLimitsProduceLowerExposureThanBase) {
+                val baseExposureProduct = manualBaseIso.toDouble() * manualBaseShutter.toDouble()
+                if (plan.upperLimitsProduceLowerExposureThanBase ||
+                    plan.plannedExposureProduct <= baseExposureProduct * 1.05
+                ) {
                     PLog.w(
                         TAG,
-                        "Multi-frame long exposure cannot reach the normal frame after both " +
-                            "limits: base=ISO$manualBaseIso/${manualBaseShutter}ns " +
+                        "Multi-frame long exposure provides negligible gain over normal frame: " +
+                            "base=ISO$manualBaseIso/${manualBaseShutter}ns " +
                             "bounded=ISO${plan.sensitivityIso}/${plan.exposureTimeNs}ns " +
-                            "maxAnalogIso=$longFrameIsoUpper; long slots will remain normal",
+                            "maxIso=$longFrameIsoUpper; long slots will remain normal",
                     )
                     return false
                 }
@@ -9458,8 +9555,7 @@ class Camera2Controller(private val context: Context) {
         state: CameraState,
         previewResult: TotalCaptureResult?,
     ): CameraState {
-        if (!state.isRawMaxEnabled ||
-            state.ultraHighResolutionEnabled ||
+        if (state.ultraHighResolutionEnabled ||
             state.captureMode != CaptureMode.PHOTO ||
             state.flashMode != CameraMetadata.FLASH_MODE_OFF
         ) {
@@ -9471,6 +9567,23 @@ class Camera2Controller(private val context: Context) {
         val shutterNs = previewResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             ?.takeIf { it > 0L }
             ?: state.shutterSpeed
+        val isBrightDaylight = iso in 1..100 && shutterNs in 1L..4_000_000L
+        val usesSuperResScale = (state.multiFrameOutputScale ?: 1f) > MultiFrameConfig.MIN_OUTPUT_SCALE
+
+        // JPGmax 在极亮晴天（ISO<=100 且快门<=1/250s）下适度向下收敛帧数至 3 帧，降低耗时、发热与运动鬼影
+        if (!state.isRawMaxEnabled) {
+            if (state.isJpgMaxEnabled && isBrightDaylight && !usesSuperResScale &&
+                state.jpgMultiFrameDenoiseFrameCount > 3
+            ) {
+                PLog.i(
+                    TAG,
+                    "Adaptive JPGmax daylight plan: iso=$iso, shutterMs=${shutterNs / 1_000_000L}, " +
+                        "frames=${state.jpgMultiFrameDenoiseFrameCount}->3",
+                )
+                return state.copy(jpgMultiFrameDenoiseFrameCount = 3)
+            }
+            return state
+        }
 
         val lowLightTargetFrames = when {
             iso >= 1600 || (iso >= 800 && shutterNs >= 25_000_000L) -> 7
@@ -9482,7 +9595,13 @@ class Camera2Controller(private val context: Context) {
         } else {
             MultiFrameConfig.MAX_FRAME_COUNT
         }
-        var targetFrameCount = maxOf(state.hdrPlusFrameCount, lowLightTargetFrames)
+        // 极亮晴天且非超分/非手动高帧包围时适度向 3 帧收敛，减少无谓连拍耗时与鬼影风险
+        val baseFrameTarget = if (isBrightDaylight && !usesSuperResScale && !state.hdrPlusBracketExposureEnabled) {
+            minOf(state.hdrPlusFrameCount, 3)
+        } else {
+            state.hdrPlusFrameCount
+        }
+        var targetFrameCount = maxOf(baseFrameTarget, lowLightTargetFrames)
             .coerceAtMost(maxAdaptiveFrames)
 
         val canAutoBracket = state.hdrPlusMergeMode.supportsBracketExposure &&
@@ -9590,12 +9709,13 @@ class Camera2Controller(private val context: Context) {
                     ?.takeIf { it > 0 } ?: currentState.iso
                 val captureBaseShutter = baseExposureResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                     ?.takeIf { it > 0L } ?: currentState.shutterSpeed
-                if (isRawCapture && shouldApplyRawMinShutterLimit(currentState, captureBaseShutter)) {
+                if (shouldApplyRawMinShutterLimit(currentState, captureBaseShutter, isRawCapture)) {
                     if (isManualSensorSupported) {
                         val (adjustedIso, adjustedShutter) = calculateRawMinShutterAdjustedExposure(
                             currentState,
                             captureBaseIso,
-                            captureBaseShutter
+                            captureBaseShutter,
+                            isRawCapture,
                         )
                         if (adjustedIso != captureBaseIso || adjustedShutter != captureBaseShutter) {
                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
@@ -9603,12 +9723,12 @@ class Camera2Controller(private val context: Context) {
                             set(CaptureRequest.SENSOR_EXPOSURE_TIME, adjustedShutter)
                             PLog.d(
                                 TAG,
-                                "Capture RAW min shutter override: manualMin=${currentState.rawMinShutterSpeedNs}, " +
+                                "Capture min shutter override: raw=$isRawCapture, manualMin=${currentState.rawMinShutterSpeedNs}, " +
                                     "ISO=$captureBaseIso->$adjustedIso, shutter=$captureBaseShutter->$adjustedShutter"
                             )
                         }
                     } else {
-                        PLog.w(TAG, "RAW min shutter requires MANUAL_SENSOR support")
+                        PLog.w(TAG, "Capture min shutter requires MANUAL_SENSOR support")
                     }
                 }
 
@@ -10360,7 +10480,11 @@ class Camera2Controller(private val context: Context) {
             val sensitivityIso = frameResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val frozenMetadata = pendingFrameMetadata.remove(image.timestamp)
             val sensitivityLimits = sensorSensitivityLimits(effectiveCharacteristics)
-            val frameMetadata = if (image.format == ImageFormat.RAW_SENSOR && frameResult != null) {
+            val frameMetadata = if (frameResult != null) {
+                val isRawImage = image.format == ImageFormat.RAW_SENSOR
+                // 陀螺仪在预览期间已常驻环形缓存，ZSL 缓存帧与非 RAW（YUV/P010）帧同样获取真实曝光期防抖窗口
+                val resolvedGyroWindow = frozenMetadata?.gyroWindow
+                    ?: burstGyroRecorder.exposureWindow(sensorTimestampNs, exposureTimeNs)
                 CapturedFrameMetadata(
                     sensorTimestampNs = sensorTimestampNs,
                     frameNumber = frozenMetadata?.frameNumber ?: result?.frameNumber ?: -1L,
@@ -10387,20 +10511,23 @@ class Camera2Controller(private val context: Context) {
                         ?: Float.NaN,
                     lensState = frameResult.get(CaptureResult.LENS_STATE),
                     rollingShutterSkewNs = frameResult.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
-                    gyroWindow = if (fromRawZsl) null else frozenMetadata?.gyroWindow
-                        ?: burstGyroRecorder.exposureWindow(sensorTimestampNs, exposureTimeNs),
+                    gyroWindow = resolvedGyroWindow,
                     // Resolve noise from the same result as this RAW's ISO/CFA. The early
                     // snapshot belongs to the logical result, while dimension matching above
                     // may select a different physical sensor. If its profile is absent, let
                     // the noise resolver use its declared fallback, not another sensor's model.
-                    channelNoiseProfile = captureChannelNoiseProfile(frameResult),
+                    channelNoiseProfile = if (isRawImage) captureChannelNoiseProfile(frameResult) else null,
                     multiFrameCaptureRole = if (fromRawZsl && shot.expectedFrames > 1) MultiFrameCaptureRole.BASE
                         else frozenMetadata?.multiFrameCaptureRole ?: (frameResult.request.tag as? MultiFrameCaptureRole),
-                    dynamicBlackLevelByCfaPosition = frameResult
-                        .get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
-                        ?.takeIf { it.size >= 4 }
-                        ?.copyOf(4)
-                        ?: frozenMetadata?.dynamicBlackLevelByCfaPosition?.copyOf(),
+                    dynamicBlackLevelByCfaPosition = if (isRawImage) {
+                        frameResult
+                            .get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+                            ?.takeIf { it.size >= 4 }
+                            ?.copyOf(4)
+                            ?: frozenMetadata?.dynamicBlackLevelByCfaPosition?.copyOf()
+                    } else {
+                        null
+                    },
                     fromRawZsl = fromRawZsl,
                 )
             } else {

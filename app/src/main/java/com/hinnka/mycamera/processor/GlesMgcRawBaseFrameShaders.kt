@@ -17,6 +17,8 @@ internal object GlesMgcRawBaseFrameShaders {
         uniform ivec2 uSampleGridSize;
         uniform int uGroupCountX;
         uniform int uOutputOffset;
+        // 1=标准 2x2 Bayer，2=4x4 Quad Bayer，4=8x8 Quad Bayer
+        uniform int uCellScale;
         // xy is the center green phase; zw is its diagonal green phase.
         uniform ivec4 uGreenPhases;
         uniform vec2 uGreenBlack;
@@ -32,8 +34,8 @@ internal object GlesMgcRawBaseFrameShaders {
             float blackLevel,
             out float signal
         ) {
-            ivec2 rawOrigin = blockPosition * 2;
-            uint rawValue = texelFetch(uRaw, rawOrigin + phase, 0).r;
+            ivec2 rawOrigin = blockPosition * (2 * uCellScale);
+            uint rawValue = texelFetch(uRaw, rawOrigin + phase * uCellScale, 0).r;
             if (rawValue >= uWhiteLevel) {
                 signal = 0.0;
                 return false;

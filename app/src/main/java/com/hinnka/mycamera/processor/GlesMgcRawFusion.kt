@@ -38,15 +38,14 @@ internal class GlesMgcRawFusion(
 
     fun processFrames(frames: List<RawStackFrame>): RawStackResult? {
         if (frames.isEmpty()) return null
-        if (RawMetadata.isQuadBayer(cfaPattern)) {
+        val isQuadBayer = RawMetadata.isQuadBayer(cfaPattern)
+        if (isQuadBayer) {
             if (mergeMethod != MgcMergeMethod.SABRE || outputMode != MgcSpatialOutputMode.RGB) {
                 PLog.e(TAG, "Quad Bayer burst capture requires Sabre linear RGB output")
                 frames.forEach { it.image.close() }
                 return null
             }
-            return processSabre(frames)
-        }
-        if (cfaPattern !in 0..3) {
+        } else if (cfaPattern !in 0..3) {
             PLog.e(
                 TAG,
                 "MGC Spatial ${outputMode.name} merge only supports the four 2x2 Bayer layouts; " +
@@ -65,7 +64,7 @@ internal class GlesMgcRawFusion(
         }
         val canReuseSpatialReferenceUpload =
             normalIndicesBeforeSelection.size == 1 &&
-                mergeMethod != MgcMergeMethod.SABRE &&
+                (isQuadBayer || mergeMethod != MgcMergeMethod.SABRE) &&
                 width >= 8 && height >= 8
         val baseFrameSelection = if (canReuseSpatialReferenceUpload) {
             GlesMgcRawBaseFrameSelection(
@@ -112,10 +111,11 @@ internal class GlesMgcRawFusion(
                 }
             }
         }
+        val selectedFrame = frames[selectedBaseIndex]
         PLog.i(
             TAG,
             "MGC Spatial ${outputMode.name} baseFrame=" +
-                "${frames[selectedBaseIndex].frameNumber} inputIndex=$selectedBaseIndex source=" +
+                "${selectedFrame.frameNumber} inputIndex=$selectedBaseIndex source=" +
                 if (normalIndicesBeforeSelection.size == 1) {
                     "single_normal"
                 } else {
@@ -123,7 +123,10 @@ internal class GlesMgcRawFusion(
                 },
         )
         if (mergeMethod == MgcMergeMethod.SABRE) {
-            return processSabre(referenceFirstFrames)
+            return processSabre(referenceFirstFrames)?.copy(
+                selectedBaseTimestampNs = selectedFrame.sensorTimestampNs,
+                selectedBaseFrameNumber = selectedFrame.frameNumber,
+            )
         }
 
         val baseIndex = referenceFirstFrames.indexOfFirst { it.role == RawBurstFrameRole.NORMAL }
@@ -214,7 +217,10 @@ internal class GlesMgcRawFusion(
             useCurrentGlContext = useCurrentGlContext,
             exportGpuLinearRgbSource = exportGpuLinearRgbSource,
             gpuLinearRgbStorage = gpuLinearRgbStorage,
-        ).processFrames(scheduledFrames)
+        ).processFrames(scheduledFrames)?.copy(
+            selectedBaseTimestampNs = selectedFrame.sensorTimestampNs,
+            selectedBaseFrameNumber = selectedFrame.frameNumber,
+        )
     }
 
     private fun processSabre(frames: List<RawStackFrame>): RawStackResult? =

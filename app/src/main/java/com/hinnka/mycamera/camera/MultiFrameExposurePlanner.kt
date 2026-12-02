@@ -30,6 +30,7 @@ internal object MultiFrameExposurePlanner {
         exposureTimeLowerNs: Long,
         exposureTimeUpperNs: Long,
         targetExposureEv: Float = MultiFrameConfig.LONG_FRAME_EXPOSURE_EV.toFloat(),
+        maxLongExposureTimeNs: Long = MultiFrameConfig.LONG_FRAME_MAX_EXPOSURE_TIME_NS,
     ): MultiFrameLongExposurePlan {
         require(baseIso > 0 && baseExposureTimeNs > 0L) { "Base exposure must be positive" }
         require(isoLower > 0 && isoUpper >= isoLower) { "Invalid ISO range" }
@@ -40,7 +41,7 @@ internal object MultiFrameExposurePlanner {
         val maximumLongExposureTimeNs = min(
             exposureTimeUpperNs,
             max(
-                MultiFrameConfig.LONG_FRAME_MAX_EXPOSURE_TIME_NS,
+                maxLongExposureTimeNs,
                 baseExposureTimeNs,
             ),
         )

@@ -46,6 +46,7 @@ class GlesYuvStacker(
         val image: SafeImage,
         val exposureProduct: Float,
         val role: HdrFrameRole,
+        val gyroWindow: com.hinnka.mycamera.camera.GyroExposureWindow? = null,
     )
 
     enum class HdrFrameRole {
@@ -273,7 +274,10 @@ class GlesYuvStacker(
     private val chromaWidth = (width + 1) / 2
     private val chromaHeight = (height + 1) / 2
 
-    fun process(images: List<SafeImage>): Bitmap? {
+    fun process(
+        images: List<SafeImage>,
+        frameGyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?> = emptyList(),
+    ): Bitmap? {
         if (images.isEmpty() || width <= 0 || height <= 0 || outputWidth <= 0 || outputHeight <= 0) {
             return null
         }
@@ -309,8 +313,16 @@ class GlesYuvStacker(
                     "lanczos=${outputUpscaleEnabled} outputScale=${outputScaleFactor.formatScale()}"
             }
 
-            timing.frame("0:reference")
-            if (!uploadImagePlanes(images.first(), refY, refCbCr, true, "reference")) {
+            // 按亮度梯度清晰度 + 陀螺仪稳定性挑选最清晰的基准帧，避免按快门瞬间抖动拖垮整组 JPGmax 合成
+            val referenceIndex = timing.cpu("select.reference") {
+                selectSharpestYuvReferenceIndex(
+                    candidateIndices = images.indices.toList(),
+                    images = images,
+                    gyroWindows = frameGyroWindows,
+                )
+            }
+            timing.frame("$referenceIndex:reference")
+            if (!uploadImagePlanes(images[referenceIndex], refY, refCbCr, true, "reference")) {
                 return null
             }
 
@@ -323,7 +335,8 @@ class GlesYuvStacker(
             accumulateSabreFrame(refY, refCbCr, isReference = true)
             timing.cpu("scheduler.yield") { GlesGpuScheduler.yieldToUiRenderer() }
 
-            for (index in 1 until images.size) {
+            for (index in images.indices) {
+                if (index == referenceIndex) continue
                 timing.frame("$index:alt")
                 if (!uploadCurrentFrame(images[index], "frame $index")) {
                     PLog.w(TAG, "Failed to upload frame $index YUV planes")
@@ -381,7 +394,14 @@ class GlesYuvStacker(
             timing.cpu("init.programs") { initPrograms(); initHdrPrograms() }
             timing.cpu("init.resources") { initResources(); ensureHdrFusionTextures() }
 
-            val referenceIndex = frames.indexOfFirst { it.role == HdrFrameRole.ZERO_EV }
+            val zeroEvIndices = frames.indices.filter { frames[it].role == HdrFrameRole.ZERO_EV }
+            val referenceIndex = timing.cpu("select.hdrReference") {
+                selectSharpestYuvReferenceIndex(
+                    candidateIndices = zeroEvIndices,
+                    images = frames.map { it.image },
+                    gyroWindows = frames.map { it.gyroWindow },
+                )
+            }
             val referenceFrame = frames[referenceIndex]
             val referenceExposureProduct = validExposureProduct(referenceFrame.exposureProduct)
             var hasHighFrame = false
@@ -430,18 +450,26 @@ class GlesYuvStacker(
                         )
                     }
                     HdrFrameRole.HIGH_EV -> {
+                        // 对 +EV 侧帧先按曝光比例归一化后与 0EV 基准金字塔对齐，避免手持抖动导致重影或被去重影蒙版整片丢弃
+                        prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, curPyramid, currentToReferenceScale)
+                        val alignment = alignPyramids(refPyramid, curPyramid, referenceAlignmentProducts)
                         renderHdrSideFrameToTexture(
                             yTexture = curY,
                             cbCrTexture = curCbCr,
+                            alignmentTexture = alignment.texture,
                             targetTexture = hdrHighTexture,
                             label = "renderHdrHighTexture",
                         )
                         hasHighFrame = true
                     }
                     HdrFrameRole.LOW_EV -> {
+                        // 对 -EV 侧帧同样执行曝光归一化与金字塔对齐，保持高光重建边缘锐利
+                        prepareGuideAndPyramid(curY, curCbCr, currentGuideTexture, curPyramid, currentToReferenceScale)
+                        val alignment = alignPyramids(refPyramid, curPyramid, referenceAlignmentProducts)
                         renderHdrSideFrameToTexture(
                             yTexture = curY,
                             cbCrTexture = curCbCr,
+                            alignmentTexture = alignment.texture,
                             targetTexture = hdrLowTexture,
                             label = "renderHdrLowTexture",
                         )
@@ -482,6 +510,122 @@ class GlesYuvStacker(
                 GlesGpuScheduler.restoreCurrentThreadPriority(originalThreadPriority, TAG)
             }
         }
+    }
+
+    /**
+     * 在候选 YUV 帧中按“中心区稀疏亮度梯度清晰度 × 陀螺仪稳定性权重”挑选最清晰的基准帧，
+     * 避免按快门瞬间抖动导致第 0 帧偏糊并拖垮整组 JPGmax / JPGmax HDR 合成。
+     */
+    private fun selectSharpestYuvReferenceIndex(
+        candidateIndices: List<Int>,
+        images: List<SafeImage>,
+        gyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?>,
+    ): Int {
+        if (candidateIndices.size <= 1) return candidateIndices.firstOrNull() ?: 0
+        var bestIndex = candidateIndices.first()
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (index in candidateIndices) {
+            val image = images.getOrNull(index) ?: continue
+            val sharpness = measureYuvLumaSharpness(image)
+            val gyroWeight = yuvGyroStabilityWeight(gyroWindows.getOrNull(index))
+            val score = sharpness * gyroWeight
+            if (score.isFinite() && score > bestScore) {
+                bestScore = score
+                bestIndex = index
+            }
+        }
+        if (bestIndex != candidateIndices.first()) {
+            PLog.i(TAG, "JPGmax base-frame selector chose frame=$bestIndex (candidates=${candidateIndices.size})")
+        }
+        return bestIndex
+    }
+
+    /** 稀疏步长扫描中心 70% 区域 Y 平面平方梯度均值，支持 8-bit YUV 与 10-bit P010，且不修改 ByteBuffer 指针。 */
+    private fun measureYuvLumaSharpness(safeImage: SafeImage): Double {
+        return try {
+            val plane = safeImage.planes.firstOrNull() ?: return 0.0
+            val buffer = plane.buffer
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride.coerceAtLeast(if (highPrecisionInput) 2 else 1)
+            val limit = buffer.limit()
+            val startX = (width * 15 / 100).coerceAtLeast(1)
+            val endX = (width * 85 / 100).coerceAtMost(width - 2)
+            val startY = (height * 15 / 100).coerceAtLeast(1)
+            val endY = (height * 85 / 100).coerceAtMost(height - 2)
+            val step = 8
+            var sum = 0.0
+            var count = 0
+            if (highPrecisionInput) {
+                var y = startY
+                while (y < endY) {
+                    val rowOffset = y * rowStride
+                    val nextRowOffset = (y + 1) * rowStride
+                    var x = startX
+                    while (x < endX) {
+                        val cOff = rowOffset + x * pixelStride
+                        val rOff = cOff + pixelStride
+                        val dOff = nextRowOffset + x * pixelStride
+                        if (rOff + 1 < limit && dOff + 1 < limit) {
+                            val c = ((buffer.get(cOff).toInt() and 0xFF) or ((buffer.get(cOff + 1).toInt() and 0xFF) shl 8)) * (1.0 / 65535.0)
+                            val r = ((buffer.get(rOff).toInt() and 0xFF) or ((buffer.get(rOff + 1).toInt() and 0xFF) shl 8)) * (1.0 / 65535.0)
+                            val d = ((buffer.get(dOff).toInt() and 0xFF) or ((buffer.get(dOff + 1).toInt() and 0xFF) shl 8)) * (1.0 / 65535.0)
+                            val dx = r - c
+                            val dy = d - c
+                            sum += dx * dx + dy * dy
+                            count++
+                        }
+                        x += step
+                    }
+                    y += step
+                }
+            } else {
+                var y = startY
+                while (y < endY) {
+                    val rowOffset = y * rowStride
+                    val nextRowOffset = (y + 1) * rowStride
+                    var x = startX
+                    while (x < endX) {
+                        val cOff = rowOffset + x * pixelStride
+                        val rOff = cOff + pixelStride
+                        val dOff = nextRowOffset + x * pixelStride
+                        if (rOff < limit && dOff < limit) {
+                            val c = (buffer.get(cOff).toInt() and 0xFF) * (1.0 / 255.0)
+                            val r = (buffer.get(rOff).toInt() and 0xFF) * (1.0 / 255.0)
+                            val d = (buffer.get(dOff).toInt() and 0xFF) * (1.0 / 255.0)
+                            val dx = r - c
+                            val dy = d - c
+                            sum += dx * dx + dy * dy
+                            count++
+                        }
+                        x += step
+                    }
+                    y += step
+                }
+            }
+            if (count > 0) sum / count else 0.0
+        } catch (e: Exception) {
+            PLog.w(TAG, "Failed to measure YUV luma sharpness", e)
+            0.0
+        }
+    }
+
+    private fun yuvGyroStabilityWeight(gyro: com.hinnka.mycamera.camera.GyroExposureWindow?): Double {
+        if (gyro == null || gyro.sampleCount < 2 || gyro.coverageRatio < 0.5f) return 1.0
+        val rot = gyro.integratedRotationRad
+        val rx = rot.getOrElse(0) { 0f }.toDouble()
+        val ry = rot.getOrElse(1) { 0f }.toDouble()
+        val rz = rot.getOrElse(2) { 0f }.toDouble()
+        val integratedMagRad = kotlin.math.sqrt(rx * rx + ry * ry + rz * rz)
+        val durationS = ((gyro.endTimestampNs - gyro.startTimestampNs).coerceAtLeast(0L)) * 1e-9
+        val rmsRad = if (durationS > 0.0 && gyro.angularEnergy > 0f) {
+            kotlin.math.sqrt(gyro.angularEnergy.toDouble() * durationS)
+        } else {
+            0.0
+        }
+        val blurRad = maxOf(integratedMagRad, rmsRad)
+        if (!blurRad.isFinite() || blurRad <= 0.0005) return 1.0
+        val ratio = (blurRad - 0.0005) / 0.0015
+        return (1.0 / (1.0 + ratio * ratio)).coerceIn(0.35, 1.0)
     }
 
     private fun validateHdrInputFrames(frames: List<HdrInputFrame>): Boolean {
@@ -821,9 +965,10 @@ class GlesYuvStacker(
 
     private fun ensureHdrFusionTextures() {
         if (hdrZeroTexture != 0 && hdrHighTexture != 0 && hdrLowTexture != 0) return
-        hdrZeroTexture = createTexture2D(gpuOutputWidth, gpuOutputHeight, GLES30.GL_RGBA8, GLES30.GL_LINEAR)
-        hdrHighTexture = createTexture2D(gpuOutputWidth, gpuOutputHeight, GLES30.GL_RGBA8, GLES30.GL_LINEAR)
-        hdrLowTexture = createTexture2D(gpuOutputWidth, gpuOutputHeight, GLES30.GL_RGBA8, GLES30.GL_LINEAR)
+        // 使用 16-bit 浮点纹理保存 Mertens 融合输入，避免 P010 10-bit 信号在融合前提前截断到 8-bit
+        hdrZeroTexture = createTexture2D(gpuOutputWidth, gpuOutputHeight, GLES30.GL_RGBA16F, GLES30.GL_LINEAR)
+        hdrHighTexture = createTexture2D(gpuOutputWidth, gpuOutputHeight, GLES30.GL_RGBA16F, GLES30.GL_LINEAR)
+        hdrLowTexture = createTexture2D(gpuOutputWidth, gpuOutputHeight, GLES30.GL_RGBA16F, GLES30.GL_LINEAR)
     }
 
     private fun createPyramid(linearSampling: Boolean = false): List<TextureLevel> {
@@ -2260,6 +2405,7 @@ class GlesYuvStacker(
     private fun renderHdrSideFrameToTexture(
         yTexture: Int,
         cbCrTexture: Int,
+        alignmentTexture: Int = 0,
         targetTexture: Int,
         label: String,
     ) {
@@ -2269,6 +2415,10 @@ class GlesYuvStacker(
         GLES30.glUseProgram(program)
         bindTexture(program, "uCurrentY", 0, yTexture)
         bindTexture(program, "uCurrentCbCr", 1, cbCrTexture)
+        // 显式绑定 uAlignment（无对齐流场时用 yTexture 占位），避免未赋值 sampler 落到 unit 0 引发驱动报错
+        val hasAlignment = alignmentTexture != 0
+        bindTexture(program, "uAlignment", 2, if (hasAlignment) alignmentTexture else yTexture)
+        GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uUseAlignment"), if (hasAlignment) 1 else 0)
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uInputSize"), width, height)
         GLES31.glUniform1i(GLES31.glGetUniformLocation(program, "uIsP010"), if (highPrecisionInput) 1 else 0)
         val transform = if (outputUpscaleEnabled) computeOutputResampleTransform() else computeRenderTransform()
@@ -3579,8 +3729,11 @@ class GlesYuvStacker(
             precision highp float;
             // Integer-to-float constructors inherit the coordinate precision, even with highp float.
             precision highp int;
+            precision highp sampler2D;
             uniform sampler2D uCurrentY;
             uniform sampler2D uCurrentCbCr;
+            uniform sampler2D uAlignment;
+            uniform int uUseAlignment;
             uniform ivec2 uInputSize;
             uniform int uIsP010;
             uniform int uDirectSource;
@@ -3594,8 +3747,8 @@ class GlesYuvStacker(
                 uv = clamp(uv, vec2(0.0), vec2(1.0));
                 float y = texture(uCurrentY, uv).r;
                 ivec2 chromaSize = (uInputSize + ivec2(1)) / 2;
-                vec2 chromaPixel = floor(pixel * 0.5);
-                vec2 chromaUv = clamp((chromaPixel + vec2(0.5)) / vec2(chromaSize), vec2(0.0), vec2(1.0));
+                // 使用双线性色度采样，避免 floor() 强制退化为最近邻造成彩边阶梯
+                vec2 chromaUv = clamp((pixel + vec2(0.5)) * 0.5 / vec2(chromaSize), vec2(0.0), vec2(1.0));
                 vec2 cbcr = texture(uCurrentCbCr, chromaUv).rg;
                 return vec3(y, cbcr);
             }
@@ -3632,7 +3785,12 @@ class GlesYuvStacker(
             void main() {
                 ivec2 outP = ivec2(gl_FragCoord.xy);
                 vec2 maxInput = vec2(float(uInputSize.x - 1), float(uInputSize.y - 1));
-                vec2 source = clamp(referencePixel(outP), vec2(0.0), maxInput);
+                vec2 source = referencePixel(outP);
+                if (uUseAlignment != 0) {
+                    vec2 flowUv = clamp((source + vec2(0.5)) / vec2(uInputSize), vec2(0.0), vec2(1.0));
+                    source += texture(uAlignment, flowUv).xy * 2.0;
+                }
+                source = clamp(source, vec2(0.0), maxInput);
                 vec3 ycc = sampleYcc(source);
                 fragColor = vec4(clamp(yccToRgb(ycc), vec3(0.0), vec3(1.0)), 1.0);
             }
@@ -3682,6 +3840,7 @@ class GlesYuvStacker(
             #version 300 es
             precision highp float;
             precision highp int;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uImage;
@@ -3842,6 +4001,7 @@ class GlesYuvStacker(
         private val MERTENS_NORMALIZE_FRAGMENT_SHADER = """
             #version 300 es
             precision highp float;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uWeight0;
@@ -3880,6 +4040,7 @@ class GlesYuvStacker(
             #version 300 es
             precision highp float;
             precision highp int;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uInputTexture;
@@ -3922,6 +4083,7 @@ class GlesYuvStacker(
             #version 300 es
             precision highp float;
             precision highp int;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uBaseTexture;
@@ -3939,6 +4101,7 @@ class GlesYuvStacker(
         private val MERTENS_COMBINE_FRAGMENT_SHADER = """
             #version 300 es
             precision highp float;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uImage0;
@@ -3959,6 +4122,7 @@ class GlesYuvStacker(
             #version 300 es
             precision highp float;
             precision highp int;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uBaseTexture;
@@ -3976,6 +4140,7 @@ class GlesYuvStacker(
         private val MERTENS_COPY_FRAGMENT_SHADER = """
             #version 300 es
             precision highp float;
+            precision highp sampler2D;
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uInputTexture;

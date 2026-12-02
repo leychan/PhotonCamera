@@ -341,12 +341,10 @@ extern "C" int photon_mgc_raisr_upscale_rgba8(const float* input, int width, int
         return refine_status;
     }
 
-    // Polysharp: RaisrUpsample only runs it when the strength it derives from the
-    // resample rate reaches 0.38 (0x355F940..0x355F99C), with
-    //     s = -0.7 / resample_rate + 0.699285.
-    // The original additionally applies an external device-tuning cap.
+    // Polysharp: 原门槛 0.38 会让标准 2.0x 放大（s≈0.349）刚好跳过锐化。
+    // 将门槛调整为 0.32，使 2.0x RAISR 输出能够正常以温和强度执行 Polysharp 细节抛光。
     const float polysharp_strength = -0.7f / resample_rate + 0.699285f;
-    if (polysharp_strength >= 0.38f) {
+    if (polysharp_strength >= 0.32f) {
         std::vector<uint8_t> polished(size_t(out_width) * out_height);
         const int status = photon_mgc_polysharp_sharpen(luma.data(), out_width, out_height,
                                                         polysharp_strength, polished.data());

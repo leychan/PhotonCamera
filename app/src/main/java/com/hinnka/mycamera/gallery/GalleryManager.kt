@@ -4193,6 +4193,7 @@ object GalleryManager {
         photoQuality: Int = 95,
         useSuperResolution: Boolean = false,
         superResolutionScale: Float = 1.0f,
+        frameGyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?> = emptyList(),
     ) = withContext(Dispatchers.IO) {
         try {
             val photoDir = getPhotoDir(context, photoId, true)
@@ -4206,6 +4207,7 @@ object GalleryManager {
                 aspectRatio = aspectRatio,
                 outputScale = if (useSuperResolution) superResolutionScale else 1f,
                 colorSpace = ColorSpace.get(metadata.colorSpace),
+                frameGyroWindows = frameGyroWindows,
             )
 
             if (result == null) return@withContext
@@ -4287,6 +4289,7 @@ object GalleryManager {
         rawMaxSpatialOutputMode: MgcSpatialOutputMode = MgcSpatialOutputMode.BAYER,
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
         useDynamicWhiteLevel: Boolean = false,
+        frameCaptureResultsByTimestamp: Map<Long, CaptureResult> = emptyMap(),
     ) = withContext(Dispatchers.IO + DngCaptureDiagnostics.context(photoId)) {
         val diagnostics = DngCaptureDiagnostics.currentContext()
         rawDngWriteSlots.acquire()
@@ -4323,6 +4326,7 @@ object GalleryManager {
 
             val firstImageWidth = images[0].width
             val firstImageHeight = images[0].height
+            val firstImageSourceFormat = images[0].sourceFormat
             DngCaptureDiagnostics.put("capture.cameraId", metadata.cameraId)
             DngCaptureDiagnostics.put("capture.sourceSize", "${firstImageWidth}x$firstImageHeight")
             val configuredCfa = RawCfaCorrection.patternFromMode(metadata.rawCfaCorrectionMode)
@@ -4510,6 +4514,37 @@ object GalleryManager {
             }
 
             val finalStackResult = rawStackResult ?: return@withContext
+            // 原始多帧数据已全部由 GPU 完成读取与融合，立即关闭输入 SafeImage 归还 ImageReader 缓冲槽位，
+            // 避免在后续降噪/虚化/DNG/JPEG 写盘期间持续占用相机帧池导致 ZSL 失效或连拍阻塞。
+            images.forEach { it.close() }
+
+            // 同步 GPU 清晰度选择器实际选中的基准帧 CaptureResult，消除基准帧与元数据/DNG/EXIF 错位。
+            val selectedCaptureResult = finalStackResult.selectedBaseTimestampNs
+                ?.let(frameCaptureResultsByTimestamp::get)
+            val effectiveCaptureResult = selectedCaptureResult ?: captureResult
+            val effectiveBaseRawMetadata = if (selectedCaptureResult != null && selectedCaptureResult !== captureResult) {
+                PLog.i(
+                    TAG,
+                    "Syncing RAW stack metadata to selected base frame: " +
+                        "frame=${finalStackResult.selectedBaseFrameNumber}, ts=${finalStackResult.selectedBaseTimestampNs}",
+                )
+                RawMetadata.create(
+                    width = firstImageWidth,
+                    height = firstImageHeight,
+                    characteristics = characteristics,
+                    captureResult = selectedCaptureResult,
+                    userExposureBias = exposureBias,
+                    captureExposureCompensationEv = captureExposureCompensationEv,
+                    colorSpace = RawDemosaicProcessor.getInstance().getRawColorSpace(),
+                    sourceFormat = firstImageSourceFormat,
+                    useDynamicWhiteLevel = useDynamicWhiteLevel,
+                ).let(physicalRawCrop::rebase).copy(
+                    exposureCompensation = captureExposureCompensationEv,
+                ).withNoiseProfileSelection(noiseProfileSelection)
+            } else {
+                rawMetadata
+            }
+
             DngCaptureDiagnostics.put("merge.mergedFrameCount", finalStackResult.mergedFrameCount)
             DngCaptureDiagnostics.put("merge.outputSize", "${finalStackResult.width}x${finalStackResult.height}")
             DngCaptureDiagnostics.put("merge.tuningSnr", finalStackResult.mgcDenoiseTuningSnr)
@@ -4533,13 +4568,13 @@ object GalleryManager {
                 ?: finalStackResult.width * spatialInputSamples
             val reconstructedQuad = RawMetadata.isQuadBayer(stackCfaPattern) &&
                 finalStackResult.bufferLayout == RawStackBufferLayout.LINEAR_RGB
-            val mergeOutputMetadata = rawMetadata.copy(
+            val mergeOutputMetadata = effectiveBaseRawMetadata.copy(
                 width = finalStackResult.width,
                 height = finalStackResult.height,
                 cfaPattern = if (reconstructedQuad) {
                     RawCfaCorrection.baseBayerPattern(stackCfaPattern)
                 } else {
-                    rawMetadata.cfaPattern
+                    effectiveBaseRawMetadata.cfaPattern
                 },
                 blackLevel = if (finalStackResult.isNormalizedSensorData) {
                     finalStackResult.blackLevel.copyOf()
@@ -4735,7 +4770,7 @@ object GalleryManager {
                     width = finalStackResult.width,
                     height = finalStackResult.height,
                     characteristics = characteristics,
-                    captureResult = captureResult,
+                    captureResult = effectiveCaptureResult,
                     captureExposureCompensationEv = captureExposureCompensationEv,
                     cfaPattern = mergeOutputMetadata.cfaPattern,
                     blackLevel = FloatArray(4),
@@ -4759,7 +4794,21 @@ object GalleryManager {
                 }
                 adrcReplayBaselineEv = dngProfilePreparation.baselineExposureEv
                 adrcReplayStatsBounds = profileOptions.statsBounds
+                val selectedIso = selectedCaptureResult?.get(CaptureResult.SENSOR_SENSITIVITY)
+                    ?.takeIf { it > 0 }
+                val selectedExposureNs = selectedCaptureResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    ?.takeIf { it > 0L }
+                val selectedShutterFormatted = selectedExposureNs?.let { exposureNs ->
+                    val seconds = exposureNs / 1_000_000_000.0
+                    if (seconds >= 1.0) {
+                        String.format(java.util.Locale.US, "%.1fs", seconds)
+                    } else {
+                        "1/${(1.0 / seconds).toInt().coerceAtLeast(1)}"
+                    }
+                }
                 updatedMetadata = updatedMetadata.copy(
+                    iso = selectedIso ?: updatedMetadata.iso,
+                    shutterSpeed = selectedShutterFormatted ?: updatedMetadata.shutterSpeed,
                     customProperties = RawMgcTuningSnr.write(
                         RawPhotonHdrMetadata.write(
                             updatedMetadata.customProperties,
@@ -4789,7 +4838,7 @@ object GalleryManager {
                             stackWhiteLevel = 65535,
                             isNormalizedSensorData = true,
                             characteristics = characteristics,
-                            captureResult = captureResult,
+                            captureResult = effectiveCaptureResult,
                             rotation = rotation,
                             aspectRatio = aspectRatio,
                             capturePreviewThumbnail = capturePreviewThumbnail,
@@ -4871,7 +4920,7 @@ object GalleryManager {
                         width = finalStackResult.width,
                         height = finalStackResult.height,
                         characteristics = characteristics,
-                        captureResult = captureResult,
+                        captureResult = effectiveCaptureResult,
                         baseMetadata = stackedRawMetadata,
                         defaultCrop = dngDefaultCrop,
                         rotation = rotation,
@@ -4887,7 +4936,7 @@ object GalleryManager {
                 val embeddedRenderPlan = renderMetadata?.let { preparedMetadata ->
                     SuperResolutionDngWriter.resolveEmbeddedRenderPlan(
                         characteristics = characteristics,
-                        captureResult = captureResult,
+                        captureResult = effectiveCaptureResult,
                         metadata = preparedMetadata,
                         imageLayout = imageLayout,
                         // Use the final prepared profile for the pre-persistence render as well as
@@ -5583,6 +5632,7 @@ object GalleryManager {
         rawMaxSpatialOutputMode: MgcSpatialOutputMode = MgcSpatialOutputMode.BAYER,
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
         useDynamicWhiteLevel: Boolean = false,
+        frameCaptureResultsByTimestamp: Map<Long, CaptureResult> = emptyMap(),
     ) = withContext(Dispatchers.IO) {
         when (val format = images[0].format) {
             ImageFormat.YUV_420_888, ImageFormat.YCBCR_P010, ImageFormat.NV21 -> {
@@ -5600,6 +5650,7 @@ object GalleryManager {
                     photoQuality,
                     useSuperResolution,
                     superResolutionScale,
+                    frameGyroWindows = rawStackFrames.map { it.gyroWindow },
                 )
             }
 
@@ -5631,6 +5682,7 @@ object GalleryManager {
                     rawMaxSpatialOutputMode = rawMaxSpatialOutputMode,
                     rawMaxMergeMethod = rawMaxMergeMethod,
                     useDynamicWhiteLevel = useDynamicWhiteLevel,
+                    frameCaptureResultsByTimestamp = frameCaptureResultsByTimestamp,
                 )
             }
 

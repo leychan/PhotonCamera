@@ -20,8 +20,10 @@ internal object HdrBracketConfig {
     ): Pair<Int, Long> {
         val multiplier = 2.0.pow(evOffset.toDouble())
         val targetProduct = baseIso.toDouble() * baseShutterNs.toDouble() * multiplier
+        // +EV 长帧的快门上限不低于基准帧快门，避免暗光下强行砍短快门导致 ISO 暴涨引入严重涂抹与噪点。
         val effectiveShutterUpperNs = if (evOffset > 0f) {
-            minOf(shutterUpperNs, YUV_LONG_MAX_SHUTTER_NS).coerceAtLeast(shutterLowerNs)
+            minOf(shutterUpperNs, maxOf(YUV_LONG_MAX_SHUTTER_NS, baseShutterNs))
+                .coerceAtLeast(shutterLowerNs)
         } else {
             shutterUpperNs
         }

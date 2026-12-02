@@ -34,7 +34,14 @@ internal class RawOutputGeometry(
      */
     val cropToOutputResampleRate =
         (if (rotation % 180 == 0) width else height).toFloat() / sourceBounds.width
-    val mgcFinishResolution = MgcFinishResolution.resolve(nativeWidth, nativeHeight, width, height)
+    // 使用 1x 原生全分辨率执行调色与独立锐化，避免 4x4 缩图经 GuidedUpsample 拉大导致色彩边缘和微反差发肉。
+    val mgcFinishResolution = MgcFinishResolution.resolve(
+        nativeWidth,
+        nativeHeight,
+        width,
+        height,
+        levelOverride = 0,
+    )
     val resample = width != nativeWidth || height != nativeHeight
     /** MGC RAISR replaces the Lanczos-3 resample whenever both are eligible. */
     val raisrUpsample = upscaleMode.usesRaisr(outputScale) && resample

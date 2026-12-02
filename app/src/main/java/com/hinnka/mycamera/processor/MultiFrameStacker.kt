@@ -138,6 +138,10 @@ data class RawStackResult(
      * never persisted into RAW/DNG metadata.
      */
     val mgcSpatialReferenceOnlyDiagnostic: Boolean = false,
+    /** GPU 基准帧选择器实际选中的参考帧传感器时间戳，用于将后续元数据/DNG 与真实融合基准帧对齐。 */
+    val selectedBaseTimestampNs: Long? = null,
+    /** GPU 基准帧选择器实际选中的参考帧帧号。 */
+    val selectedBaseFrameNumber: Long? = null,
 )
 
 enum class YuvHdrStackFrameRole {
@@ -150,6 +154,7 @@ data class YuvHdrStackFrame(
     val image: SafeImage,
     val exposureProduct: Float,
     val role: YuvHdrStackFrameRole,
+    val gyroWindow: com.hinnka.mycamera.camera.GyroExposureWindow? = null,
 )
 
 /**
@@ -174,6 +179,7 @@ object MultiFrameStacker {
         aspectRatio: AspectRatio?,
         outputScale: Float = MultiFrameConfig.DEFAULT_SUPER_RESOLUTION_SCALE,
         colorSpace: ColorSpace,
+        frameGyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?> = emptyList(),
     ): Bitmap? {
         if (images.isEmpty()) return null
 
@@ -213,7 +219,7 @@ object MultiFrameStacker {
                 outputScale = scale,
                 referenceOutputWidth = dimensions.width(),
                 referenceOutputHeight = dimensions.height(),
-            ).process(images).also { result ->
+            ).process(images, frameGyroWindows).also { result ->
                 if (result == null) {
                     PLog.w(TAG, "GLES streaming stacker failed")
                 }
@@ -263,6 +269,7 @@ object MultiFrameStacker {
                             YuvHdrStackFrameRole.HIGH_EV -> GlesYuvStacker.HdrFrameRole.HIGH_EV
                             YuvHdrStackFrameRole.LOW_EV -> GlesYuvStacker.HdrFrameRole.LOW_EV
                         },
+                        gyroWindow = it.gyroWindow,
                     )
                 },
                 exposureProducts = fusionExposureProducts,

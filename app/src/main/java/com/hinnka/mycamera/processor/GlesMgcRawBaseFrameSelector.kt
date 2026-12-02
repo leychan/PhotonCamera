@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLES31
+import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.utils.PLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -50,6 +51,12 @@ internal class GlesMgcRawBaseFrameSelector(
     private val noiseProfileSelection: RawNoiseProfileSelection,
     private val useCurrentGlContext: Boolean,
 ) {
+    private val cellScale: Int = when {
+        RawMetadata.isQuadBayer8x8(cfaPattern) -> 4
+        RawMetadata.isQuadBayer(cfaPattern) -> 2
+        else -> 1
+    }
+    private val baseCfaPattern: Int = cfaPattern.mod(4)
     private val canonicalBlackLevel = FloatArray(4) { channel ->
         canonicalBlackLevel.getOrElse(channel) { canonicalBlackLevel.firstOrNull() ?: 0f }
             .takeIf { it.isFinite() } ?: 0f
@@ -67,11 +74,22 @@ internal class GlesMgcRawBaseFrameSelector(
     fun select(frames: List<RawStackFrame>): GlesMgcRawBaseFrameSelection? {
         val normalIndices = frames.indices.filter { frames[it].role == RawBurstFrameRole.NORMAL }
         if (normalIndices.isEmpty()) return null
-        // Reference candidates can be limited to the pre-shutter cache. The fusion stage still
-        // receives every normal frame, including those captured after the shutter.
+        // ZSL 命中多帧时仅在缓存帧中择优以保持零延迟瞬间；
+        // 若仅命中 1 帧缓存且有新拍正常帧，则让全部正常帧参与清晰度测量，避免唯一缓存帧偏糊拖垮整张合成。
         val cachedIndices = normalIndices.filter { frames[it].fromRawZsl }
-        val referenceIndices = cachedIndices.ifEmpty { normalIndices }
-        if (width < 8 || height < 8 || cfaPattern !in 0..3 || whiteLevel <= 0) {
+        val singleCachedFallback = cachedIndices.size == 1 && normalIndices.size > 1
+        val referenceIndices = when {
+            cachedIndices.size >= 2 -> cachedIndices
+            singleCachedFallback -> normalIndices
+            cachedIndices.isNotEmpty() -> cachedIndices
+            else -> normalIndices
+        }
+        val minDimension = 8 * cellScale
+        if (width < minDimension ||
+            height < minDimension ||
+            cfaPattern !in 0..RawMetadata.CFA_QUAD_8X8_BGGR ||
+            whiteLevel <= 0
+        ) {
             PLog.e(
                 TAG,
                 "Invalid GPU RAW selector configuration size=${width}x$height " +
@@ -95,13 +113,40 @@ internal class GlesMgcRawBaseFrameSelector(
                 val gyroStabilityWeights = DoubleArray(frames.size) { index ->
                     gyroStabilityWeight(frames[index])
                 }
-                selectFromMeasurements(
+                val measuredSelection = selectFromMeasurements(
                     normalIndices = referenceIndices.toIntArray(),
                     timestampsNs = LongArray(frames.size) { frames[it].sensorTimestampNs },
                     measurements = measurements,
-                    preferNewest = cachedIndices.isNotEmpty(),
+                    preferNewest = cachedIndices.size >= 2,
                     stabilityWeights = gyroStabilityWeights,
                 ) ?: return null
+                // 单帧 ZSL 兜底：若缓存帧清晰度未明显落后于最佳补拍帧，仍保留 ZSL 抓拍瞬间；
+                // 一旦缓存帧显著更糊，则切换到最清晰且陀螺仪最稳的补拍帧。
+                if (singleCachedFallback) {
+                    val cachedIndex = cachedIndices.single()
+                    val bestIndex = measuredSelection.referenceIndex
+                    if (bestIndex != cachedIndex) {
+                        val cachedScore = weightedSharpnessScore(
+                            measurements[cachedIndex]?.sharpnessScore,
+                            gyroStabilityWeights[cachedIndex],
+                        )
+                        val bestScore = weightedSharpnessScore(
+                            measurements[bestIndex]?.sharpnessScore,
+                            gyroStabilityWeights[bestIndex],
+                        )
+                        if (cachedScore != null && bestScore != null && bestScore > 0.0 &&
+                            cachedScore >= bestScore * ZSL_SINGLE_FRAME_MIN_SHARPNESS_RATIO
+                        ) {
+                            measuredSelection.copy(referenceIndex = cachedIndex)
+                        } else {
+                            measuredSelection
+                        }
+                    } else {
+                        measuredSelection
+                    }
+                } else {
+                    measuredSelection
+                }
             }
             if (referenceIndices.size > 1) logSelection(frames, referenceIndices, selection)
             selection
@@ -125,8 +170,8 @@ internal class GlesMgcRawBaseFrameSelector(
             GlesMgcRawBaseFrameShaders.REDUCE,
             "MGC RAW sharpness reduction",
         )
-        val planeWidth = width / 2
-        val planeHeight = height / 2
+        val planeWidth = width / (2 * cellScale)
+        val planeHeight = height / (2 * cellScale)
         // MeasureSharpnessRaw walks every usable green site in its PixelRect. The RAW Image is
         // this pipeline's current raw view, so use its complete Bayer-block rectangle and leave
         // one horizontal block at each edge for the two diagonal-green neighbours.
@@ -181,7 +226,7 @@ internal class GlesMgcRawBaseFrameSelector(
                     minimumSensitivityIso = frame.minimumSensitivityIso,
                     maximumAnalogSensitivityIso = frame.maximumAnalogSensitivityIso,
                     perFrameCamera2Profile = frame.channelNoiseProfile,
-                    cfaPattern = cfaPattern,
+                    cfaPattern = baseCfaPattern,
                 )
                 check(noiseModel.source != RawNoiseModelSource.UNAVAILABLE) {
                     "Noise model is unavailable for base candidate ${frame.frameNumber}"
@@ -189,8 +234,8 @@ internal class GlesMgcRawBaseFrameSelector(
                 val greenPhases = greenPhases()
                 val firstChannel = canonicalChannelAtPhase(greenPhases[0])
                 val secondChannel = canonicalChannelAtPhase(greenPhases[1])
-                val shotNoise = noiseModel.model.normalizedShotNoiseForShader(cfaPattern)
-                val readNoise = noiseModel.model.normalizedReadNoiseForShader(cfaPattern)
+                val shotNoise = noiseModel.model.normalizedShotNoiseForShader(baseCfaPattern)
+                val readNoise = noiseModel.model.normalizedReadNoiseForShader(baseCfaPattern)
 
                 GLES31.glUseProgram(measureProgram)
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -211,6 +256,10 @@ internal class GlesMgcRawBaseFrameSelector(
                 GLES31.glUniform1i(
                     uniformLocation(measureProgram, "uOutputOffset"),
                     0,
+                )
+                GLES31.glUniform1i(
+                    uniformLocation(measureProgram, "uCellScale"),
+                    cellScale,
                 )
                 GLES31.glUniform4i(
                     uniformLocation(measureProgram, "uGreenPhases"),
@@ -813,6 +862,14 @@ internal class GlesMgcRawBaseFrameSelector(
         private const val GYRO_DEADBAND_RAD = 0.0005
         private const val GYRO_FALLOFF_RAD = 0.0015
         private const val GYRO_MIN_STABILITY_WEIGHT = 0.35
+        private const val ZSL_SINGLE_FRAME_MIN_SHARPNESS_RATIO = 0.85
+
+        private fun weightedSharpnessScore(rawScore: Double?, stabilityWeight: Double): Double? {
+            if (rawScore == null || !rawScore.isFinite()) return null
+            val weight = stabilityWeight.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+            return (if (rawScore >= 0.0) rawScore * weight else rawScore / weight)
+                .takeIf(Double::isFinite)
+        }
 
         internal fun gyroStabilityWeight(frame: RawStackFrame): Double {
             val gyro = frame.gyroWindow ?: return 1.0

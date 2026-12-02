@@ -9,6 +9,7 @@ import android.os.CancellationSignal
 import android.os.SystemClock
 import androidx.core.location.LocationManagerCompat
 import androidx.core.location.LocationRequestCompat
+import java.util.concurrent.Executors
 
 /**
  * 拍摄位置来源。
@@ -24,10 +25,16 @@ import androidx.core.location.LocationRequestCompat
 class LocationManager(private val context: Context) {
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
 
+    @Volatile
     private var currentLocation: Location? = null
+    @Volatile
     private var listening = false
     private var preciseRequestSignal: CancellationSignal? = null
     private var lastPreciseRequestNanos = 0L
+    // 后台单线程执行定位刷新 IPC，避免按快门时在 UI 主线程阻塞
+    private val refreshExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "LocationRefresh").apply { isDaemon = true }
+    }
 
     private val listener = LocationListenerCompat { location -> updateCurrentLocation(location) }
 
@@ -70,13 +77,17 @@ class LocationManager(private val context: Context) {
 
     /**
      * 返回当前最优定位（WGS-84）。超过 [MAX_LOCATION_AGE_NANOS] 的定位视为失效，返回 null，
-     * 避免把过期位置写入照片。当前定位不够新或不够精确时，触发一次高精度单次定位供后续拍摄使用。
+     * 避免把过期位置写入照片。读取缓存全程无锁且不触发主线程 Binder IPC，
+     * 当前定位不够新或不够精确时，在后台线程异步触发一次高精度单次定位供后续拍摄使用。
      */
-    @Synchronized
     fun getCurrentLocation(): Location? {
         val location = currentLocation
-        if (location == null || !isPrecise(location)) {
-            requestPreciseLocationLocked()
+        if (listening && (location == null || !isPrecise(location))) {
+            refreshExecutor.execute {
+                synchronized(this) {
+                    requestPreciseLocationLocked()
+                }
+            }
         }
         location ?: return null
         val age = ageNanos(location)

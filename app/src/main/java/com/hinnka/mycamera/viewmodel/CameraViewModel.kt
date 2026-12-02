@@ -3269,6 +3269,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ?: captureInfo
             val referenceCaptureResult = rawZslAnchor?.captureResult ?: firstNormalFrame?.captureResult
                 ?: captureResult
+            val frameCaptureResultsByTimestamp = buildMap {
+                processingFrames.forEach { pending ->
+                    val result = pending.captureResult ?: return@forEach
+                    val ts = pending.frame.sensorTimestampNs.takeIf { it > 0L } ?: pending.frame.image.timestamp
+                    put(ts, result)
+                }
+            }
             processStacking(
                 frames = framesToProcess,
                 captureInfo = referenceCaptureInfo,
@@ -3277,6 +3284,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                 rawMaxMode = rawMaxMode,
                 settings = settings,
+                frameCaptureResultsByTimestamp = frameCaptureResultsByTimestamp,
             )
         } else {
             saveImage(first.image, captureInfo, characteristics, captureResult, settings)
@@ -5642,6 +5650,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         rawMaxHdrFusionEnabled: Boolean,
         rawMaxMode: MgcRawMaxMode,
         settings: CaptureSettingsSnapshot,
+        frameCaptureResultsByTimestamp: Map<Long, CaptureResult> = emptyMap(),
     ) {
         try {
             val images = frames.map { it.image }
@@ -5868,6 +5877,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             rawMaxSpatialOutputMode = rawSpatialOutputMode,
                             rawMaxMergeMethod = rawMaxMergeMethod,
                             useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                            frameCaptureResultsByTimestamp = frameCaptureResultsByTimestamp,
                         )
                     } finally {
                         GalleryManager.clearPendingVideoSave(photoId)

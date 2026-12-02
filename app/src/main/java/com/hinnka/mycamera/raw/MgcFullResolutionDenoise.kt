@@ -24,6 +24,8 @@ internal object MgcFullResolutionDenoise {
         "mgc_denoise/sabre_luma_denoise.binarypb"
     private const val CHROMA_TUNING_ASSET =
         "mgc_denoise/chroma_denoise.binarypb"
+    // 低频色度降噪采用 2x2 下采样，兼顾暗光大块彩斑抑制与高饱和细小细节保留
+    private const val LOW_FREQUENCY_CHROMA_LOG2 = 1
 
     data class Tuning(
         val strength: FloatArray,
@@ -290,12 +292,9 @@ internal object MgcFullResolutionDenoise {
                 revertLevelScales = FloatArray(5) { 1f },
                 outlierLevelScales = FloatArray(5) { 1f },
             )
-            val lowFrequencyLog2 = MgcFinishResolution.resolve(
-                cropWidth = fullWidth,
-                cropHeight = fullHeight,
-                outputWidth = maxOf(1, (fullWidth * outputScale).roundToInt()),
-                outputHeight = maxOf(1, (fullHeight * outputScale).roundToInt()),
-            ).log2Downsample
+            // 低频色度降噪固定使用 2x2 下采样（log2 = 1）：既能抑制暗光大块彩斑，
+            // 又避免 4x4 下采样吞掉高饱和细小细节（与 BitmapMgcDenoiser 保持一致）。
+            val lowFrequencyLog2 = LOW_FREQUENCY_CHROMA_LOG2
             ChromaDenoiseConfig(
                 q14Noise = observation?.chroma ?: MgcChromaNoiseModel.prepareQ14Noise(
                     normalizedRgbRead = rgbRead,

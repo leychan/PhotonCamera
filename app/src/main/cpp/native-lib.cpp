@@ -2296,35 +2296,49 @@ Java_com_hinnka_mycamera_utils_YuvProcessor_processToBitmap(
         sy = ry;
       }
 
+      // 使用双线性色度插值替代最近邻，消除彩色边缘锯齿与彩边发虚
+      const int uvMaxX = std::max(0, (width + 1) / 2 - 1);
+      const int uvMaxY = std::max(0, (height + 1) / 2 - 1);
+      const float uvFx = std::max(0.0f, std::min(static_cast<float>(uvMaxX), (static_cast<float>(sx) - 0.5f) * 0.5f));
+      const float uvFy = std::max(0.0f, std::min(static_cast<float>(uvMaxY), (static_cast<float>(sy) - 0.5f) * 0.5f));
+      const int uvX0 = static_cast<int>(uvFx);
+      const int uvY0 = static_cast<int>(uvFy);
+      const int uvX1 = std::min(uvMaxX, uvX0 + 1);
+      const int uvY1 = std::min(uvMaxY, uvY0 + 1);
+      const float wx = uvFx - static_cast<float>(uvX0);
+      const float wy = uvFy - static_cast<float>(uvY0);
+      const float w00 = (1.0f - wx) * (1.0f - wy);
+      const float w10 = wx * (1.0f - wy);
+      const float w01 = (1.0f - wx) * wy;
+      const float w11 = wx * wy;
+
       float Y_val, U_val, V_val;
       if (isP010) {
         Y_val = (float)readValue<uint16_t>(yData + sy * yRowStride + sx * 2,
                                            false) /
                 65535.0f;
-        int uv_sx = sx / 2;
-        int uv_sy = sy / 2;
-        U_val =
-            (static_cast<float>(readValue<uint16_t>(
-                 uData + uv_sy * uvRowStride + uv_sx * uvPixelStride, false)) -
-             32768.0f) /
-            65535.0f;
-        V_val =
-            (static_cast<float>(readValue<uint16_t>(
-                 vData + uv_sy * uvRowStride + uv_sx * uvPixelStride, false)) -
-             32768.0f) /
-            65535.0f;
+        const float u00 = static_cast<float>(readValue<uint16_t>(uData + uvY0 * uvRowStride + uvX0 * uvPixelStride, false));
+        const float u10 = static_cast<float>(readValue<uint16_t>(uData + uvY0 * uvRowStride + uvX1 * uvPixelStride, false));
+        const float u01 = static_cast<float>(readValue<uint16_t>(uData + uvY1 * uvRowStride + uvX0 * uvPixelStride, false));
+        const float u11 = static_cast<float>(readValue<uint16_t>(uData + uvY1 * uvRowStride + uvX1 * uvPixelStride, false));
+        const float v00 = static_cast<float>(readValue<uint16_t>(vData + uvY0 * uvRowStride + uvX0 * uvPixelStride, false));
+        const float v10 = static_cast<float>(readValue<uint16_t>(vData + uvY0 * uvRowStride + uvX1 * uvPixelStride, false));
+        const float v01 = static_cast<float>(readValue<uint16_t>(vData + uvY1 * uvRowStride + uvX0 * uvPixelStride, false));
+        const float v11 = static_cast<float>(readValue<uint16_t>(vData + uvY1 * uvRowStride + uvX1 * uvPixelStride, false));
+        U_val = (u00 * w00 + u10 * w10 + u01 * w01 + u11 * w11 - 32768.0f) / 65535.0f;
+        V_val = (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11 - 32768.0f) / 65535.0f;
       } else {
         Y_val = (float)yData[sy * yRowStride + sx] / 255.0f;
-        int uv_sx = sx / 2;
-        int uv_sy = sy / 2;
-        U_val = (static_cast<float>(
-                     uData[uv_sy * uvRowStride + uv_sx * uvPixelStride]) -
-                 128.0f) /
-                255.0f;
-        V_val = (static_cast<float>(
-                     vData[uv_sy * uvRowStride + uv_sx * uvPixelStride]) -
-                 128.0f) /
-                255.0f;
+        const float u00 = static_cast<float>(uData[uvY0 * uvRowStride + uvX0 * uvPixelStride]);
+        const float u10 = static_cast<float>(uData[uvY0 * uvRowStride + uvX1 * uvPixelStride]);
+        const float u01 = static_cast<float>(uData[uvY1 * uvRowStride + uvX0 * uvPixelStride]);
+        const float u11 = static_cast<float>(uData[uvY1 * uvRowStride + uvX1 * uvPixelStride]);
+        const float v00 = static_cast<float>(vData[uvY0 * uvRowStride + uvX0 * uvPixelStride]);
+        const float v10 = static_cast<float>(vData[uvY0 * uvRowStride + uvX1 * uvPixelStride]);
+        const float v01 = static_cast<float>(vData[uvY1 * uvRowStride + uvX0 * uvPixelStride]);
+        const float v11 = static_cast<float>(vData[uvY1 * uvRowStride + uvX1 * uvPixelStride]);
+        U_val = (u00 * w00 + u10 * w10 + u01 * w01 + u11 * w11 - 128.0f) / 255.0f;
+        V_val = (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11 - 128.0f) / 255.0f;
       }
 
       float R, G, B;
@@ -2338,12 +2352,13 @@ Java_com_hinnka_mycamera_utils_YuvProcessor_processToBitmap(
         B = Y_val + 1.772f * U_val;
       }
 
+      // 四舍五入避免 8-bit 向下截断导致的暗部轻微阶梯损失
       uint32_t r8 =
-          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, R)) * 255.0f);
+          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, R)) * 255.0f + 0.5f);
       uint32_t g8 =
-          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, G)) * 255.0f);
+          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, G)) * 255.0f + 0.5f);
       uint32_t b8 =
-          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, B)) * 255.0f);
+          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, B)) * 255.0f + 0.5f);
       ptr8[y * stride + x] = (255u << 24) | (b8 << 16) | (g8 << 8) | r8;
     }
   }

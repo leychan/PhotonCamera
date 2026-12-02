@@ -3484,54 +3484,8 @@ internal class VgnDemosaicAlgorithm {
                 ),
             )
 
-            runVgnIirPass(
-                VgnShaders.PROGRAM_IIR2_3,
-                full1,
-                full0,
-                nextVgnUboId(),
-                workWidth,
-                workHeight,
-                0,
-                0,
-                vgnIirPass3Coefficients,
-                "IIR2 pass 3 horizontal forward",
-            )
-            runVgnIirPass(
-                VgnShaders.PROGRAM_IIR2_3,
-                full0,
-                full1,
-                nextVgnUboId(),
-                workWidth,
-                workHeight,
-                1,
-                0,
-                vgnIirPass3Coefficients,
-                "IIR2 pass 3 horizontal reverse",
-            )
-            runVgnIirPass(
-                VgnShaders.PROGRAM_IIR2_3,
-                full1,
-                full0,
-                nextVgnUboId(),
-                workWidth,
-                workHeight,
-                0,
-                1,
-                vgnIirPass3Coefficients,
-                "IIR2 pass 3 vertical forward",
-            )
-            runVgnIirPass(
-                VgnShaders.PROGRAM_IIR2_3,
-                full0,
-                full1,
-                nextVgnUboId(),
-                workWidth,
-                workHeight,
-                1,
-                1,
-                vgnIirPass3Coefficients,
-                "IIR2 pass 3 vertical reverse",
-            )
+            // 保留前序误差门控的伪色修复结果（full1），移除尾部无条件全图 4 遍 IIR2_3 色度低通模糊，
+            // 避免在解马赛克阶段就永久抹糊彩色边缘细节；后续色度降噪交由可控的 MGC 多尺度降噪处理。
 
             dispatchVgnPass(
                 VgnShaders.PROGRAM_YUV_TO_RGB,
