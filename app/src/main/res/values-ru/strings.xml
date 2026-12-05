@@ -1533,4 +1533,13 @@
     <string name="frequent_filters">Частые</string>
     <string name="camera_looks_more">Ещё</string>
     <string name="camera_looks_collapse">Свернуть</string>
+    <string name="settings_video_bitrate_mode">Режим битрейта видео</string>
+    <string name="settings_video_audio_bitrate">Битрейт звука</string>
+    <string name="settings_video_prefer_10bit_log">Предпочитать 10-битную съёмку для Log</string>
+    <string name="video_audio_meter">Уровень звука</string>
+    <string name="video_audio_meter_clipping">Уровень звука: перегрузка</string>
+    <string name="video_high_speed_fallback">Скоростная запись на этой камере недоступна. Установлена стандартная частота кадров.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d кбит/с</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">ЗАМЕДЛЕНИЕ</string>
 </resources>

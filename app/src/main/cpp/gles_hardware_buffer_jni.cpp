@@ -31,7 +31,7 @@ jlong toHardwareBufferImageJlong(HardwareBufferEglImage *value) {
   return static_cast<jlong>(reinterpret_cast<uintptr_t>(value));
 }
 
-bool bindHardwareBufferImage(jlong image_handle, jint texture_id, GLenum target) {
+bool bindHardwareBufferImage(jlong image_handle, jint texture_id, GLenum target, bool check_error) {
   auto *source = fromHardwareBufferImageJlong(image_handle);
   if (!source || source->display != eglGetCurrentDisplay() || texture_id == 0) {
     return false;
@@ -41,6 +41,7 @@ bool bindHardwareBufferImage(jlong image_handle, jint texture_id, GLenum target)
   if (!bind_image) return false;
   glBindTexture(target, static_cast<GLuint>(texture_id));
   bind_image(target, source->image);
+  if (!check_error) return true;
   const GLenum error = glGetError();
   if (error != GL_NO_ERROR) {
     __android_log_print(ANDROID_LOG_WARN, kLogTag,
@@ -110,26 +111,27 @@ Java_com_hinnka_mycamera_processor_GlesHardwareBufferImage_create(
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hinnka_mycamera_processor_GlesHardwareBufferImage_bind(
-    JNIEnv *, jobject, jlong image_handle, jint texture_id) {
-  return bindHardwareBufferImage(image_handle, texture_id, GL_TEXTURE_EXTERNAL_OES);
+    JNIEnv *, jobject, jlong image_handle, jint texture_id, jboolean check_error) {
+  return bindHardwareBufferImage(image_handle, texture_id, GL_TEXTURE_EXTERNAL_OES, check_error);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_hinnka_mycamera_processor_GlesHardwareBufferImage_bind2D(
-    JNIEnv *, jobject, jlong image_handle, jint texture_id) {
-  return bindHardwareBufferImage(image_handle, texture_id, GL_TEXTURE_2D);
+    JNIEnv *, jobject, jlong image_handle, jint texture_id, jboolean check_error) {
+  return bindHardwareBufferImage(image_handle, texture_id, GL_TEXTURE_2D, check_error);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hinnka_mycamera_processor_GlesHardwareBufferImage_destroy(
-    JNIEnv *, jobject, jlong image_handle) {
+    JNIEnv *, jobject, jlong image_handle, jboolean context_lost) {
   std::unique_ptr<HardwareBufferEglImage> source(
       fromHardwareBufferImageJlong(image_handle));
   if (!source) {
     return;
   }
   if (source->display != EGL_NO_DISPLAY &&
-      source->image != EGL_NO_IMAGE_KHR) {
+      source->image != EGL_NO_IMAGE_KHR &&
+      (!context_lost || eglQueryString(source->display, EGL_VERSION) != nullptr)) {
     source->destroy_image(source->display, source->image);
   }
   if (source->buffer) {

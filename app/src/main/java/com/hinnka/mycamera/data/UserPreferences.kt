@@ -56,6 +56,8 @@ import com.hinnka.mycamera.stabilization.normalizeStabilizationStrength
 import com.hinnka.mycamera.video.CaptureMode
 import com.hinnka.mycamera.video.VIDEO_AUDIO_INPUT_AUTO
 import com.hinnka.mycamera.video.VideoAspectRatio
+import com.hinnka.mycamera.video.VideoAudioBitratePreset
+import com.hinnka.mycamera.video.VideoBitrateMode
 import com.hinnka.mycamera.video.VideoBitratePreset
 import com.hinnka.mycamera.video.VideoFpsPreset
 import com.hinnka.mycamera.video.VideoLogLutMode
@@ -149,6 +151,9 @@ class UserPreferences internal constructor(
     var videoAspectRatio by enum("video_aspect_ratio", VideoAspectRatio.RATIO_16_9)
     var videoLogLutMode by enum("video_log_lut_mode", VideoLogLutMode.MONITOR_ONLY)
     var videoBitrate by enum("video_bitrate", VideoBitratePreset.P1)
+    var videoBitrateMode by enum("video_bitrate_mode", VideoBitrateMode.VBR)
+    var videoAudioBitrate by enum("video_audio_bitrate", VideoAudioBitratePreset.STANDARD_192K)
+    var prefer10BitLogSource by bool("prefer_10bit_log_source", true)
     var oppoSuperStabilizationEnabled by bool("oppo_super_stabilization_enabled", false)
     var photoPreviewStabilizationEnabled by bool("photo_preview_stabilization_enabled", false)
     var rawCaptureFormat by enum("raw_capture_format", RawCaptureFormat.AUTO)

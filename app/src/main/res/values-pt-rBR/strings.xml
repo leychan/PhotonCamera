@@ -523,4 +523,13 @@
     <string name="depth_model_apple_download_description">O app baixará e verificará o modelo antes de salvá-lo no armazenamento privado.</string>
     <string name="depth_model_apple_research_notice">Apenas para pesquisa científica não comercial e desenvolvimento acadêmico.</string>
     <string name="depth_model_apple_license_action">Ver a licença do modelo da Apple</string>
+    <string name="settings_video_bitrate_mode">Modo da taxa de bits de vídeo</string>
+    <string name="settings_video_audio_bitrate">Taxa de bits de áudio</string>
+    <string name="settings_video_prefer_10bit_log">Priorizar captura de 10 bits para Log</string>
+    <string name="video_audio_meter">Nível de áudio</string>
+    <string name="video_audio_meter_clipping">Nível de áudio: saturação</string>
+    <string name="video_high_speed_fallback">A gravação em alta velocidade não está disponível nesta câmera. Uma taxa de quadros padrão foi selecionada.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">CÂMERA LENTA</string>
 </resources>

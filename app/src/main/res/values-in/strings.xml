@@ -522,4 +522,13 @@
     <string name="depth_model_apple_download_description">Aplikasi akan mengunduh dan memverifikasi model, lalu menyimpannya di penyimpanan privat aplikasi.</string>
     <string name="depth_model_apple_research_notice">Khusus untuk penelitian ilmiah nonkomersial dan pengembangan akademis.</string>
     <string name="depth_model_apple_license_action">Lihat lisensi model Apple</string>
+    <string name="settings_video_bitrate_mode">Mode laju bit video</string>
+    <string name="settings_video_audio_bitrate">Laju bit audio</string>
+    <string name="settings_video_prefer_10bit_log">Utamakan pengambilan 10 bit untuk Log</string>
+    <string name="video_audio_meter">Level audio</string>
+    <string name="video_audio_meter_clipping">Level audio: kliping</string>
+    <string name="video_high_speed_fallback">Perekaman kecepatan tinggi tidak tersedia pada kamera ini. Laju bingkai standar telah dipilih.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">GERAK LAMBAT</string>
 </resources>

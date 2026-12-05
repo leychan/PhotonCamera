@@ -36,6 +36,8 @@ internal data class PreviewColorShaderVariant(
      */
     val recipeOps: Int = RecipeOps.ALL,
     val sceneLinearInput: Boolean = false,
+    val hlg10Input: Boolean = false,
+    val hlg10PassThroughOutput: Boolean = false,
 ) {
     val includePreviewBlur: Boolean
         get() = includeLiteClarity || includeLiteSoftLight ||
@@ -49,6 +51,8 @@ internal data class PreviewColorShaderVariant(
             lutEnabled: Boolean,
             videoLogEnabled: Boolean,
             previewLite: Boolean = false,
+            hlg10Input: Boolean = false,
+            hlg10PassThroughOutput: Boolean = false,
         ): PreviewColorShaderVariant {
             val lutCurve = lutConfig?.curve ?: TransferCurve.SRGB
             val recipe = !params.isDefault()
@@ -59,6 +63,8 @@ internal data class PreviewColorShaderVariant(
             val lite = previewLite && recipe
             return PreviewColorShaderVariant(
                 textureSource = textureSource,
+                hlg10Input = hlg10Input,
+                hlg10PassThroughOutput = hlg10PassThroughOutput,
                 includeExtendedLutCurves = videoLogEnabled ||
                     (lutEnabled && lutCurve.shaderId !in SIMPLE_LUT_CURVES),
                 includeOklchDensity = abs(params.color) > EPSILON,

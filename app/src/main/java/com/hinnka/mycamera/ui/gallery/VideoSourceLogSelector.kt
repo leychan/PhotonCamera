@@ -41,7 +41,7 @@ internal fun VideoSourceLogSelector(
                 Text(if (profile.isEnabled) profile.displayName else offLabel, color = Color.White)
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                VideoLogProfile.entries.forEach { option ->
+                VideoLogProfile.entries.filterNot { it.isHdrHlg }.forEach { option ->
                     DropdownMenuItem(
                         text = { Text(if (option.isEnabled) option.displayName else offLabel) },
                         onClick = {

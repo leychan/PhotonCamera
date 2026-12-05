@@ -4,6 +4,8 @@ import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.os.Build
 import android.util.Range
 import android.util.Size
@@ -23,6 +25,10 @@ object VideoCapabilitiesResolver {
         characteristics: CameraCharacteristics,
         requestedConfig: VideoConfig,
         algorithmicStabilizationSupported: Boolean = false,
+        hlg10Unavailable: Boolean = false,
+        unavailableHighSpeedFps: Set<VideoFpsPreset> = emptySet(),
+        oppoSuperStabilization: Boolean = false,
+        allowsHighSpeedOutputs: Boolean = true,
     ): VideoCapabilitySnapshot {
         // Resolve from one metadata snapshot. Session caches are cleared while reopening,
         // which must not turn a supported user selection into an unsupported capability.
@@ -74,19 +80,28 @@ object VideoCapabilitiesResolver {
                 ?: cameraInputSize
         }
 
-        val availableFps = resolveAvailableFps(
+        val normalFps = resolveAvailableFps(
             characteristics = characteristics,
             cameraInputSize = cameraInputSize,
             previewSize = previewSize,
             usesYuv = usesYuv,
         )
-        val resolvedFps = requestedConfig.fps.takeIf { availableFps.contains(it) }
-            ?: availableFps.firstOrNull()
-            ?: VideoFpsPreset.FPS_30
+        val cameraCapabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        val highSpeedProfiles = if (allowsHighSpeedOutputs && streamConfigMap != null &&
+            requestedConfig.aspectRatio == VideoAspectRatio.RATIO_16_9 &&
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO in cameraCapabilities
+        ) {
+            resolveHighSpeedProfiles(streamConfigMap, resolvedResolution, requestedConfig.codec, unavailableHighSpeedFps)
+        } else emptyMap()
+        val availableFps = normalFps + highSpeedProfiles.keys
+        val resolvedFps = requestedConfig.fps.takeIf { it in availableFps }
+            ?: if (requestedConfig.fps.isHighSpeed) normalFps.maxByOrNull { it.fps } ?: VideoFpsPreset.FPS_30
+            else normalFps.firstOrNull() ?: VideoFpsPreset.FPS_30
+        val highSpeedProfile = highSpeedProfiles[resolvedFps]
 
         val enhancedCameraInputSize =
             enhancedStabilizationInputSizesByResolution[resolvedResolution]
-        val enhancedStabilizationAvailable = algorithmicStabilizationSupported &&
+        val enhancedStabilizationAvailable = !resolvedFps.isHighSpeed && algorithmicStabilizationSupported &&
             enhancedCameraInputSize != null
 
         /*PLog.d(
@@ -98,8 +113,14 @@ object VideoCapabilitiesResolver {
                 "fps=${availableFps.map { it.fps }}"
         )*/
 
-        // Log 由 app 侧从 HAL sRGB 输出逆变换得到，不依赖 HAL tonemap 能力。
-        val availableLogProfiles = VideoLogProfile.entries.toList()
+        val supportsHlg10 = !hlg10Unavailable && supportsHlg10Capture(characteristics, cameraCapabilities)
+        val supportsMain10 = VideoEncoderSelector.supports10BitHardwareEncoder(VideoCodec.H265.mimeType)
+        val hlgSourceAvailable = supportsHlg10 && !usesYuv && !oppoSuperStabilization && !resolvedFps.isHighSpeed
+        val availableLogProfiles = if (resolvedFps.isHighSpeed) listOf(VideoLogProfile.OFF) else
+            VideoLogProfile.entries.filter { !it.isHdrHlg || hlgSourceAvailable && supportsMain10 }
+        val resolvedLogProfile = requestedConfig.logProfile.takeIf { it in availableLogProfiles } ?: VideoLogProfile.OFF
+        val hlgSource = hlgSourceAvailable &&
+            (resolvedLogProfile.isHdrHlg || resolvedLogProfile.isCustomLog && requestedConfig.prefer10BitLogSource)
 
         val availableStabilizationModes = mutableListOf(VideoStabilizationMode.OFF)
         if (supportsElectronicStabilization(availableVideoStabilizationModes)) {
@@ -120,18 +141,23 @@ object VideoCapabilitiesResolver {
             else VideoStabilizationMode.OFF
         }
 
-        // A rejected EIS+ request must also resolve sizes for the restored input format.
-        if (requestedConfig.inputMode.withStabilization(resolvedStabilizationMode) !=
-            requestedConfig.effectiveInputMode
+        // A rejected input mode needs fresh sizing for the effective stream format.
+        if (!resolvedFps.isHighSpeed &&
+            requestedConfig.inputMode.withStabilization(resolvedStabilizationMode) != requestedConfig.effectiveInputMode
         ) {
-            return resolve(characteristics, requestedConfig.copy(stabilizationMode = resolvedStabilizationMode),
-                algorithmicStabilizationSupported = false)
+            return resolve(
+                characteristics, requestedConfig.copy(stabilizationMode = resolvedStabilizationMode, fps = resolvedFps),
+                algorithmicStabilizationSupported, hlg10Unavailable, unavailableHighSpeedFps, oppoSuperStabilization,
+                allowsHighSpeedOutputs,
+            )
         }
         return VideoCapabilitySnapshot(
             config = requestedConfig.copy(
                 resolution = resolvedResolution,
                 fps = resolvedFps,
-                logProfile = requestedConfig.logProfile,
+                logProfile = resolvedLogProfile,
+                codec = if (resolvedLogProfile.isHdrHlg) VideoCodec.H265 else requestedConfig.codec,
+                dynamicRangeSource = if (hlgSource) VideoDynamicRangeSource.HLG10_10BIT else VideoDynamicRangeSource.SDR_8BIT,
                 bitrate = requestedConfig.bitrate,
                 stabilizationMode = resolvedStabilizationMode,
                 torchEnabled = requestedConfig.torchEnabled && isFlashSupported
@@ -142,17 +168,53 @@ object VideoCapabilitiesResolver {
                 availableAspectRatios = VideoAspectRatio.entries.toList(),
                 availableLogProfiles = availableLogProfiles,
                 availableBitrates = VideoBitratePreset.entries.toList(),
-                cameraInputSizesByResolution = cameraInputSizesByResolution,
+                cameraInputSizesByResolution = if (highSpeedProfile == null) cameraInputSizesByResolution
+                    else cameraInputSizesByResolution + (resolvedResolution to highSpeedProfile.size),
                 enhancedStabilizationInputSizesByResolution =
                     enhancedStabilizationInputSizesByResolution,
                 recordingSizesByResolution = recordingSizesByResolution,
                 openGatePortraitAspectRatio = openGateAspect,
                 availableStabilizationModes = availableStabilizationModes,
-                supportsTorch = isFlashSupported
+                supportsTorch = isFlashSupported,
+                supportsHlg10Capture = supportsHlg10,
+                supports10BitHevcEncoder = supportsMain10,
+                highSpeedProfilesByFps = highSpeedProfiles,
             ),
-            previewSize = previewSize,
-            recordingSize = recordingSize
+            previewSize = highSpeedProfile?.size ?: previewSize,
+            recordingSize = highSpeedProfile?.size ?: recordingSize
         )
+    }
+
+    internal fun supportsHlg10Capture(
+        characteristics: CameraCharacteristics,
+        capabilities: IntArray = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf(),
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT !in capabilities
+        ) return false
+        val profiles = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES) ?: return false
+        if (DynamicRangeProfiles.HLG10 !in profiles.supportedProfiles) return false
+        val constraints = profiles.getProfileCaptureRequestConstraints(DynamicRangeProfiles.HLG10)
+        return constraints.isEmpty() || DynamicRangeProfiles.HLG10 in constraints
+    }
+
+    private fun resolveHighSpeedProfiles(
+        streamMap: StreamConfigurationMap,
+        resolution: VideoResolutionPreset,
+        codec: VideoCodec,
+        unavailable: Set<VideoFpsPreset>,
+    ): Map<VideoFpsPreset, HighSpeedVideoProfile> = buildMap {
+        val size = streamMap.highSpeedVideoSizes.firstOrNull {
+            it.width == resolution.longEdge && it.height == resolution.shortEdge
+        } ?: return@buildMap
+        val ranges = streamMap.getHighSpeedVideoFpsRangesFor(size)
+        for (fps in VideoFpsPreset.entries) {
+            if (!fps.isHighSpeed || fps in unavailable) continue
+            val recording = ranges.firstOrNull { it.lower == fps.fps && it.upper == fps.fps } ?: continue
+            if (!VideoEncoderSelector.supportsHardwareCaptureRate(codec.mimeType, size.width, size.height, fps.fps)) continue
+            val preview = ranges.firstOrNull { it.lower == 30 && it.upper == fps.fps } ?: recording
+            put(fps, HighSpeedVideoProfile(size, recording, preview))
+        }
     }
 
     private fun supportsElectronicStabilization(availableVideoStabilizationModes: IntArray): Boolean {
@@ -281,7 +343,7 @@ object VideoCapabilitiesResolver {
         }
 
         val strictAvailableFps = VideoFpsPreset.entries.filter { preset ->
-            preset.fps <= maxFpsByDuration && outputRanges.any { range ->
+            !preset.isHighSpeed && preset.fps <= maxFpsByDuration && outputRanges.any { range ->
                 supportsFps(range, preset.fps)
             }
         }
@@ -292,7 +354,7 @@ object VideoCapabilitiesResolver {
                 return strictAvailableFps
             }
 
-            val optimisticFps = VideoFpsPreset.entries.filter { it.fps > advertisedMaxFps }
+            val optimisticFps = VideoFpsPreset.entries.filter { !it.isHighSpeed && it.fps > advertisedMaxFps }
             if (optimisticFps.isNotEmpty()) {
                 /*PLog.w(
                     TAG,

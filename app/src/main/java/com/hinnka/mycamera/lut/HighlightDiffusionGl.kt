@@ -15,6 +15,9 @@ internal data class HighlightDiffusionOutput(val textureId: Int, val framebuffer
  * Float working maps avoid quantizing weak highlights before peak normalization.
  */
 internal class HighlightDiffusionGl(private val logTag: String) {
+    var outputFormat = GlColorTargetFormat.RGBA8
+    var targetCapabilities: GlColorTargetCapabilities? = null
+    private var firstFrameVerified = false
     private class Program(val source: String) {
         var id = 0
         private val locations = mutableMapOf<String, Int>()
@@ -27,7 +30,8 @@ internal class HighlightDiffusionGl(private val logTag: String) {
         var framebuffer = 0
         var width = 0
         var height = 0
-        fun reset() { texture = 0; framebuffer = 0; width = 0; height = 0 }
+        var format = 0
+        fun reset() { texture = 0; framebuffer = 0; width = 0; height = 0; format = 0 }
         fun release() {
             if (texture != 0) GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
             if (framebuffer != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
@@ -87,7 +91,7 @@ internal class HighlightDiffusionGl(private val logTag: String) {
     ): HighlightDiffusionOutput? {
         if (bloom <= 0.001f && halation <= 0.001f) return null
         return try {
-            checkGl("upstream")
+            if (!firstFrameVerified || GlUtils.glDebugCheckEnabled) checkGl("upstream")
             ensurePrograms()
             var source = sourceTextureId
             var output: Target? = null
@@ -98,6 +102,7 @@ internal class HighlightDiffusionGl(private val logTag: String) {
             if (bloom > 0.001f) {
                 output = render(bloomEffect, source, width, height, bloom.coerceIn(0f, 1f), drawQuad)
             }
+            firstFrameVerified = true
             output?.let { HighlightDiffusionOutput(it.texture, it.framebuffer) }
         } catch (failure: IllegalStateException) {
             PLog.e(logTag, "Highlight diffusion failed: ${failure.message}")
@@ -164,7 +169,7 @@ internal class HighlightDiffusionGl(private val logTag: String) {
         bind(program, "uInput", 0, input)
         uniforms()
         drawQuad(program.id)
-        checkGl("draw program=${program.id} target=${target.width}x${target.height}")
+        if (!firstFrameVerified || GlUtils.glDebugCheckEnabled) checkGl("draw program=${program.id} target=${target.width}x${target.height}")
     }
 
     private fun bind(program: Program, name: String, unit: Int, texture: Int) {
@@ -186,7 +191,11 @@ internal class HighlightDiffusionGl(private val logTag: String) {
     }
 
     private fun ensureTarget(target: Target, width: Int, height: Int) {
-        if (target.texture != 0 && target.width == width && target.height == height) return
+        val format = if (target.floating) {
+            (targetCapabilities ?: GlColorTargetCapabilities.probe().also { targetCapabilities = it })
+                .floatWorkTarget().internalFormat
+        } else outputFormat.internalFormat
+        if (target.texture != 0 && target.width == width && target.height == height && target.format == format) return
         val limit = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, limit, 0)
         check(width in 1..limit[0] && height in 1..limit[0]) { "Invalid target ${width}x$height, limit=${limit[0]}" }
@@ -197,7 +206,6 @@ internal class HighlightDiffusionGl(private val logTag: String) {
             target.texture = ids[0]
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, target.texture)
-            val format = if (target.floating) GLES30.GL_RGBA16F else GLES30.GL_RGBA8
             GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, format, width, height)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -210,6 +218,7 @@ internal class HighlightDiffusionGl(private val logTag: String) {
             val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
             checkGl("allocation ${width}x$height format=$format")
             check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) { "Framebuffer status=$status format=$format" }
+            target.format = format
             target.width = width
             target.height = height
         } catch (failure: IllegalStateException) {
@@ -224,11 +233,15 @@ internal class HighlightDiffusionGl(private val logTag: String) {
     }
 
     fun release() {
+        firstFrameVerified = false
+        targetCapabilities = null
         programs.forEach { GlUtils.deleteProgram(it.id); it.reset() }
         listOf(halationEffect, bloomEffect).forEach { effect -> effect.targets().forEach { it.release() } }
     }
 
     fun resetAfterContextLoss() {
+        firstFrameVerified = false
+        targetCapabilities = null
         programs.forEach { it.reset() }
         listOf(halationEffect, bloomEffect).forEach { effect -> effect.targets().forEach { it.reset() } }
     }

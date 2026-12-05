@@ -13,6 +13,9 @@ internal data class FilmGrainOutput(
 internal class FilmGrainGl(
     private val logTag: String,
 ) {
+    var outputFormat = GlColorTargetFormat.RGBA8
+    private var allocatedFormat = GlColorTargetFormat.RGBA8
+    private var firstFrameVerified = false
     private var programId = 0
     private var inputLocation = -1
     private var amountLocation = -1
@@ -61,7 +64,8 @@ internal class FilmGrainGl(
     ): Boolean {
         if (abs(amount) <= ENABLE_EPSILON) return false
         if (!ensureProgram()) return false
-        val upstreamError = GLES30.glGetError()
+        val verify = !firstFrameVerified || GlUtils.glDebugCheckEnabled
+        val upstreamError = if (verify) GLES30.glGetError() else GLES30.GL_NO_ERROR
         if (upstreamError != GLES30.GL_NO_ERROR) {
             PLog.e(logTag, "Film grain skipped after upstream glError $upstreamError")
             return false
@@ -78,7 +82,7 @@ internal class FilmGrainGl(
         GLES30.glUniform1f(frameSeedLocation, frameSeed)
         GLES30.glUniform1f(pixelScaleLocation, FilmGrainShaders.pixelScale(width, height))
         drawQuad(programId)
-        val error = GLES30.glGetError()
+        val error = if (verify) GLES30.glGetError() else GLES30.GL_NO_ERROR
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         GLES30.glUseProgram(0)
@@ -86,10 +90,12 @@ internal class FilmGrainGl(
             PLog.e(logTag, "Film grain pass failed: glError=$error")
             return false
         }
+        firstFrameVerified = true
         return true
     }
 
     fun resetAfterContextLoss() {
+        firstFrameVerified = false
         programId = 0
         inputLocation = -1
         amountLocation = -1
@@ -102,6 +108,7 @@ internal class FilmGrainGl(
     }
 
     fun release() {
+        firstFrameVerified = false
         GlUtils.deleteProgram(programId)
         programId = 0
         releaseOutput()
@@ -136,7 +143,7 @@ internal class FilmGrainGl(
             outputTextureId != 0 &&
             outputFramebufferId != 0 &&
             outputWidth == width &&
-            outputHeight == height
+            outputHeight == height && allocatedFormat == outputFormat
         ) {
             return true
         }
@@ -152,7 +159,7 @@ internal class FilmGrainGl(
         GLES30.glGenTextures(1, texture, 0)
         outputTextureId = texture[0]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outputTextureId)
-        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, width, height)
+        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, outputFormat.internalFormat, width, height)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
@@ -178,6 +185,7 @@ internal class FilmGrainGl(
             releaseOutput()
             return false
         }
+        allocatedFormat = outputFormat
         outputWidth = width
         outputHeight = height
         return true

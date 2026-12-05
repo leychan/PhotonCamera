@@ -1546,4 +1546,13 @@
     <string name="camera_looks_more">更多</string>
     <string name="camera_looks_collapse">收起</string>
     <string name="camera_white_balance_auto">自动</string>
+    <string name="settings_video_bitrate_mode">视频码率模式</string>
+    <string name="settings_video_audio_bitrate">音频码率</string>
+    <string name="settings_video_prefer_10bit_log">Log 优先使用 10 位采集</string>
+    <string name="video_audio_meter">音频电平</string>
+    <string name="video_audio_meter_clipping">音频电平削波</string>
+    <string name="video_high_speed_fallback">当前镜头无法进行高速录制，已切回常规帧率。</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">慢动作</string>
 </resources>

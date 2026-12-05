@@ -1360,4 +1360,13 @@
     <string name="camera_looks_more">もっと見る</string>
     <string name="camera_looks_collapse">折りたたむ</string>
     <string name="camera_white_balance_auto">オート</string>
+    <string name="settings_video_bitrate_mode">動画ビットレートモード</string>
+    <string name="settings_video_audio_bitrate">音声ビットレート</string>
+    <string name="settings_video_prefer_10bit_log">Logで10ビット撮影を優先</string>
+    <string name="video_audio_meter">音声レベル</string>
+    <string name="video_audio_meter_clipping">音声レベルがクリップしています</string>
+    <string name="video_high_speed_fallback">このカメラではハイスピード撮影を利用できないため、標準フレームレートに切り替えました。</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">スロー</string>
 </resources>

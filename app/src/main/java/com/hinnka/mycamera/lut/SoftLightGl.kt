@@ -12,6 +12,9 @@ import kotlin.math.roundToInt
  * blur of the 1080p-class video viewfinder stream.
  */
 internal class SoftLightGl(private val logTag: String) {
+    var outputFormat = GlColorTargetFormat.RGBA8
+    var targetCapabilities: GlColorTargetCapabilities? = null
+    private var firstFrameVerified = false
     companion object {
         private const val WORKING_LONG_EDGE = 480
     }
@@ -28,7 +31,8 @@ internal class SoftLightGl(private val logTag: String) {
         var framebuffer = 0
         var width = 0
         var height = 0
-        fun reset() { texture = 0; framebuffer = 0; width = 0; height = 0 }
+        var format = 0
+        fun reset() { texture = 0; framebuffer = 0; width = 0; height = 0; format = 0 }
         fun release() {
             if (texture != 0) GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
             if (framebuffer != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
@@ -62,7 +66,7 @@ internal class SoftLightGl(private val logTag: String) {
     ): HighlightDiffusionOutput? {
         if (strength <= 0.001f) return null
         return try {
-            checkGl("upstream")
+            if (!firstFrameVerified || GlUtils.glDebugCheckEnabled) checkGl("upstream")
             ensurePrograms()
             val scale = WORKING_LONG_EDGE.toFloat() / maxOf(width, height).coerceAtLeast(1)
             val w = (width * scale).roundToInt().coerceAtLeast(1)
@@ -87,6 +91,7 @@ internal class SoftLightGl(private val logTag: String) {
                 bind(composite, "uSoftLightTexture", 2, pong.texture)
                 GLES30.glUniform1f(composite.location("uSoftLight"), strength.coerceIn(0f, 1f))
             }
+            firstFrameVerified = true
             HighlightDiffusionOutput(output.texture, output.framebuffer)
         } catch (failure: IllegalStateException) {
             PLog.e(logTag, "Soft light failed: ${failure.message}")
@@ -108,7 +113,7 @@ internal class SoftLightGl(private val logTag: String) {
         GLES30.glUseProgram(program.id)
         uniforms()
         drawQuad(program.id)
-        checkGl("draw program=${program.id} target=${target.width}x${target.height}")
+        if (!firstFrameVerified || GlUtils.glDebugCheckEnabled) checkGl("draw program=${program.id} target=${target.width}x${target.height}")
     }
 
     private fun bind(program: Program, name: String, unit: Int, texture: Int) {
@@ -130,7 +135,11 @@ internal class SoftLightGl(private val logTag: String) {
     }
 
     private fun ensureTarget(target: Target, width: Int, height: Int) {
-        if (target.texture != 0 && target.width == width && target.height == height) return
+        val format = if (target.floating) {
+            (targetCapabilities ?: GlColorTargetCapabilities.probe().also { targetCapabilities = it })
+                .floatWorkTarget().internalFormat
+        } else outputFormat.internalFormat
+        if (target.texture != 0 && target.width == width && target.height == height && target.format == format) return
         val limit = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, limit, 0)
         check(width in 1..limit[0] && height in 1..limit[0]) { "Invalid target ${width}x$height, limit=${limit[0]}" }
@@ -141,7 +150,6 @@ internal class SoftLightGl(private val logTag: String) {
             target.texture = ids[0]
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, target.texture)
-            val format = if (target.floating) GLES30.GL_RGBA16F else GLES30.GL_RGBA8
             GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, format, width, height)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -154,6 +162,7 @@ internal class SoftLightGl(private val logTag: String) {
             val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
             checkGl("allocation ${width}x$height format=$format")
             check(status == GLES30.GL_FRAMEBUFFER_COMPLETE) { "Framebuffer status=$status format=$format" }
+            target.format = format
             target.width = width
             target.height = height
         } catch (failure: IllegalStateException) {
@@ -168,6 +177,8 @@ internal class SoftLightGl(private val logTag: String) {
     }
 
     fun release() {
+        firstFrameVerified = false
+        targetCapabilities = null
         programs.forEach { GlUtils.deleteProgram(it.id); it.reset() }
         listOf(ping, pong, output).forEach { it.release() }
     }

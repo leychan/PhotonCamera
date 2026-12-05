@@ -65,16 +65,23 @@ data class StabilizationFrame(
 
 /**
  * Reference-counted view of one Camera2 YUV image shared by preview and recording consumers.
- * The underlying [Image] stays open until every consumer has finished its synchronous GL upload.
+ * A consumer can retain a separate reader lease while GPU sampling is in flight.
  */
 class StabilizationImage internal constructor(
     val timestampNs: Long,
     val width: Int,
     val height: Int,
-    internal val image: Image,
+    private val acquiredImage: StabilizationImageReader.AcquiredImage,
     private val onClose: () -> Unit,
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+
+    internal val image: Image get() = acquiredImage.image
+
+    internal fun retainReaderLease(): StabilizationImageReader.AcquiredImage {
+        check(!closed.get())
+        return acquiredImage.retain()
+    }
 
     override fun close() {
         if (closed.compareAndSet(false, true)) onClose()
@@ -203,7 +210,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
         private const val MAX_BUFFERED_STABILIZATION_IMAGES =
             STABILIZATION_LOOKAHEAD_FRAME_COUNT + 8
         const val STABILIZATION_IMAGE_READER_MAX_IMAGES =
-            MAX_BUFFERED_STABILIZATION_IMAGES + 2
+            MAX_BUFFERED_STABILIZATION_IMAGES + 4
     }
 
     private val sensorManager = context.applicationContext
@@ -1024,7 +1031,7 @@ class RealtimeStabilizationCoordinator(context: Context) {
             timestampNs = timestampNs,
             width = buffered.width,
             height = buffered.height,
-            image = buffered.image.image,
+            acquiredImage = buffered.image,
             onClose = { releaseImageLease(timestampNs, buffered) },
         )
     }

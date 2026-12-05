@@ -6,7 +6,8 @@ import com.hinnka.mycamera.raw.ColorSpace
 
 enum class VideoEncodedColorPipeline {
     SDR_DISPLAY,
-    CUSTOM_LOG
+    CUSTOM_LOG,
+    HDR_HLG10
 }
 
 data class VideoEncoderColorRequest(
@@ -50,7 +51,22 @@ fun resolveVideoEncoderColorConfig(
     codecMime: String,
     request: VideoEncoderColorRequest
 ): VideoEncoderColorConfig {
-    val customLogRequested = request.logProfile.isEnabled && !request.hasActiveLut
+    val codecProfile = runCatching { codecInfo.getCapabilitiesForType(codecMime) }.getOrNull()
+        ?.let { VideoEncoderSelector.tenBitProfile(it, codecMime) }
+    if (request.logProfile.isHdrHlg) {
+        if (codecMime != MediaFormat.MIMETYPE_VIDEO_HEVC || codecProfile == null || request.hasActiveLut) {
+            return VideoEncoderColorConfig.sdrDisplay()
+        }
+        return VideoEncoderColorConfig(
+            pipeline = VideoEncodedColorPipeline.HDR_HLG10,
+            colorStandard = MediaFormat.COLOR_STANDARD_BT2020,
+            colorTransfer = MediaFormat.COLOR_TRANSFER_HLG,
+            codecProfile = codecProfile,
+            prefer10BitInputSurface = true,
+            debugName = "hdr-hlg10",
+        )
+    }
+    val customLogRequested = request.logProfile.isCustomLog && !request.hasActiveLut
     if (!customLogRequested) {
         val debugName = if (request.logProfile.isEnabled && request.hasActiveLut) {
             "baked-display-from-log"
@@ -61,7 +77,6 @@ fun resolveVideoEncoderColorConfig(
     }
 
     val colorStandard = resolveContainerColorStandard(request.logProfile.colorSpace)
-    val codecProfile = resolve10BitProfile(codecInfo, codecMime)
     return VideoEncoderColorConfig(
         pipeline = VideoEncodedColorPipeline.CUSTOM_LOG,
         colorStandard = colorStandard,
@@ -74,20 +89,6 @@ fun resolveVideoEncoderColorConfig(
         prefer10BitInputSurface = codecProfile != null,
         debugName = "custom-log-${request.logProfile.name.lowercase()}"
     )
-}
-
-private fun resolve10BitProfile(codecInfo: MediaCodecInfo, codecMime: String): Int? {
-    val capabilities = runCatching { codecInfo.getCapabilitiesForType(codecMime) }.getOrNull() ?: return null
-    val supportedProfiles = capabilities.profileLevels.map { it.profile }.toSet()
-    return when (codecMime) {
-        MediaFormat.MIMETYPE_VIDEO_HEVC -> {
-            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10.takeIf { supportedProfiles.contains(it) }
-        }
-        MediaFormat.MIMETYPE_VIDEO_AVC -> {
-            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10.takeIf { supportedProfiles.contains(it) }
-        }
-        else -> null
-    }
 }
 
 private fun resolveContainerColorStandard(colorSpace: ColorSpace): Int {

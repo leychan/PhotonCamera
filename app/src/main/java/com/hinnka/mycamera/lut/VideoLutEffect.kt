@@ -816,7 +816,7 @@ private class VideoLutShaderProgram(
         GLES30.glUseProgram(programId)
         GLES30.glUniform1i(
             GLES30.glGetUniformLocation(programId, "uSourceLogEnabled"),
-            if (effect.sourceLogProfile.isEnabled) 1 else 0,
+            if (effect.sourceLogProfile.isCustomLog) 1 else 0,
         )
         logInput.bind(GLES30.glGetUniformLocation(programId, "uInverseAcr3Texture"), textureUnit = 4)
 

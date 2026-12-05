@@ -523,4 +523,13 @@
     <string name="depth_model_apple_download_description">앱이 모델을 다운로드하고 검증한 후 앱의 비공개 저장소에 저장합니다.</string>
     <string name="depth_model_apple_research_notice">비상업적 과학 연구와 학술 개발에만 사용할 수 있습니다.</string>
     <string name="depth_model_apple_license_action">Apple 모델 라이선스 보기</string>
+    <string name="settings_video_bitrate_mode">동영상 비트 전송률 모드</string>
+    <string name="settings_video_audio_bitrate">오디오 비트 전송률</string>
+    <string name="settings_video_prefer_10bit_log">Log 촬영 시 10비트 우선</string>
+    <string name="video_audio_meter">오디오 레벨</string>
+    <string name="video_audio_meter_clipping">오디오 레벨 클리핑</string>
+    <string name="video_high_speed_fallback">이 카메라에서 고속 녹화를 사용할 수 없어 표준 프레임 속도로 전환했습니다.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">슬로 모션</string>
 </resources>

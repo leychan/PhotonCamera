@@ -1,6 +1,11 @@
 package com.hinnka.mycamera.camera
 
 import com.hinnka.mycamera.BuildConfig
+import com.hinnka.mycamera.video.HighSpeedVideoProfile
+import com.hinnka.mycamera.video.VideoAudioBitratePreset
+import com.hinnka.mycamera.video.VideoBitrateMode
+import com.hinnka.mycamera.video.VideoDynamicRangeSource
+import com.hinnka.mycamera.video.VideoEncoderSelector
 import com.hinnka.mycamera.video.VideoInputMode
 import com.hinnka.mycamera.video.VideoPipelineSettings
 import com.hinnka.mycamera.lut.SharedEisRgbFrameChannel
@@ -14,6 +19,7 @@ import android.hardware.camera2.*
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -72,6 +78,7 @@ import com.hinnka.mycamera.video.VideoRecordingPath
 import com.hinnka.mycamera.video.VideoResolutionPreset
 import com.hinnka.mycamera.video.VideoRecordingState
 import com.hinnka.mycamera.video.VideoStabilizationMode
+import com.hinnka.mycamera.video.resolveSensorNativeVideoOrientationDegrees
 import com.hinnka.mycamera.video.resolveSurfaceTextureVideoOrientationDegrees
 import java.util.ArrayDeque
 import java.util.TreeMap
@@ -700,6 +707,28 @@ class Camera2Controller(private val context: Context) {
     val realtimeStabilizationCoordinator = RealtimeStabilizationCoordinator(context)
     val sharedEisRgbFrames = SharedEisRgbFrameChannel()
     val videoRecorder = VideoRecorder(context, realtimeStabilizationCoordinator, sharedEisRgbFrames)
+    val videoAudioMeterState get() = videoRecorder.audioMeterState
+    private data class PersistentOesKey(val camera: String, val size: Size, val fps: VideoFpsPreset, val oppo: Boolean)
+    private val persistentOesUnavailable = ConcurrentHashMap.newKeySet<PersistentOesKey>()
+    private val hlg10UnavailableCameraIds = ConcurrentHashMap.newKeySet<String>()
+    private val highSpeedUnavailableKeys = ConcurrentHashMap.newKeySet<Pair<String, VideoFpsPreset>>()
+    private var configuredOesVideoSurface: Surface? = null
+    private var configuredHighSpeedProfile: HighSpeedVideoProfile? = null
+    private var configuredHighSpeedFps: VideoFpsPreset? = null
+    private var repeatingTargetsVideo = false
+    private var resetSessionAfterRecording = false
+    private var lastVideoRepeatingSequence: Int? = null
+    private val videoInputStopTimeout = Runnable { completePendingVideoInputStop() }
+    private var pendingVideoInputStop: Pair<CameraCaptureSession, Int>? = null
+    @Volatile
+    var activeVideoDynamicRangeSource = VideoDynamicRangeSource.SDR_8BIT
+        private set
+    var onVideoDynamicRangeSourceChanged: ((VideoDynamicRangeSource) -> Unit)? = null
+    var onHighSpeedUnavailable: (() -> Unit)? = null
+
+    private fun videoCameraKey(): String =
+        getCurrentOpenCameraId() + ":" + (activeOutputPhysicalCameraId ?: "")
+
     var onEnhancedStabilizationUnavailable: ((EnhancedStabilizationFallback) -> Unit)? = null
     var onVideoSaved: ((Uri?) -> Unit)? = null
     private var previousVideoStabilizationMode = VideoStabilizationMode.OIS
@@ -1583,7 +1612,16 @@ class Camera2Controller(private val context: Context) {
             }
         }
 
+        override fun onCaptureSequenceCompleted(
+            session: CameraCaptureSession,
+            sequenceId: Int,
+            frameNumber: Long,
+        ) {
+            finishVideoInputSequence(session, sequenceId)
+        }
+
         override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+            finishVideoInputSequence(session, sequenceId)
             if (session !== captureSession) return
             stillFlashPrecapture?.let { pending ->
                 if (sequenceId == pending.triggerSequenceId || sequenceId == pending.repeatingSequenceId) {
@@ -2909,10 +2947,21 @@ class Camera2Controller(private val context: Context) {
         val requestedConfig = _state.value.videoConfig
         val cameraSupported = realtimeStabilizationCoordinator.isCameraSupported(resolvedCharacteristics)
         val runtimeUnavailable = isEnhancedStabilizationUnavailableForCurrentCamera()
+        val physicalOutput = activeOutputPhysicalCameraId
+        val missingPhysicalHlg10 = physicalOutput != null &&
+            getCameraCharacteristicsOrNull(physicalOutput, "physical HLG10 capability")
+                ?.let { VideoCapabilitiesResolver.supportsHlg10Capture(it) } != true
         val snapshot = VideoCapabilitiesResolver.resolve(
             characteristics = resolvedCharacteristics,
             requestedConfig = requestedConfig,
             algorithmicStabilizationSupported = cameraSupported && !runtimeUnavailable,
+            hlg10Unavailable = missingPhysicalHlg10 || videoCameraKey() in hlg10UnavailableCameraIds,
+            unavailableHighSpeedFps = VideoFpsPreset.entries.filterTo(mutableSetOf()) {
+                (videoCameraKey() to it) in highSpeedUnavailableKeys
+            },
+            oppoSuperStabilization = isOppoSuperStabilizationActive(),
+            // A constrained session must keep both outputs on the opened device, not a routed sub-lens.
+            allowsHighSpeedOutputs = physicalOutput == null,
         )
         val enhancedFallbackMode = if (
             requestedConfig.stabilizationMode == VideoStabilizationMode.ENHANCED &&
@@ -2969,7 +3018,7 @@ class Camera2Controller(private val context: Context) {
                     "fps=${resolvedConfig.fps.fps}, yuvInput=$enhancedInput, reason=$reason")
             }
         }
-        if (enhancedFallbackMode != null) {
+        if (enhancedFallbackMode != null && !resolvedConfig.fps.isHighSpeed) {
             previousVideoStabilizationMode = enhancedFallbackMode
             notifyEnhancedStabilizationUnavailable(EnhancedStabilizationFallback.Video(enhancedFallbackMode))
         }
@@ -3808,9 +3857,23 @@ class Camera2Controller(private val context: Context) {
         val surface = previewSurface ?: return
         // createCaptureSession closes the previous session before onConfigured runs.
         // Stop exposing it while the replacement is being configured.
-        invalidateCaptureSession(captureSession, "preview session replacement")
+        val previousSession = captureSession
+        invalidateCaptureSession(previousSession, "preview session replacement")
         val sessionState = _state.value
         val captureMode = sessionState.captureMode
+        val config = sessionState.videoConfig
+        val cameraKey = videoCameraKey()
+        val highSpeedProfile = sessionState.videoCapabilities.highSpeedProfilesByFps[config.fps]
+            .takeIf { captureMode == CaptureMode.VIDEO }
+        if (previousSession is CameraConstrainedHighSpeedCaptureSession || highSpeedProfile != null) {
+            safeCloseCaptureSession(previousSession, "preview session replacement")
+        }
+        val dynamicRangeSource = if (captureMode == CaptureMode.VIDEO && highSpeedProfile == null) {
+            config.dynamicRangeSource
+        } else VideoDynamicRangeSource.SDR_8BIT
+        val dynamicRange = if (dynamicRangeSource == VideoDynamicRangeSource.HLG10_10BIT) {
+            DynamicRangeProfiles.HLG10
+        } else DynamicRangeProfiles.STANDARD
         val reader = imageReader
         val ultraAttempt = ultraHighResolutionAttempt
         val companionSurface = ultraHighResolutionCompanionReader?.surface
@@ -3839,11 +3902,26 @@ class Camera2Controller(private val context: Context) {
             null
         }
         val useEnhancedStabilization = shouldUseVideoEnhancedStabilization()
-        // Keep the recorder surface configured while paused; only repeating targets change.
-        val videoSurface = videoRecorder.cameraInputSurface.takeIf {
-            captureMode == CaptureMode.VIDEO && _state.value.videoRecordingState.isRecording &&
-                _state.value.videoConfig.effectiveInputMode == VideoInputMode.OES
-        }
+        // Keep the Camera2-facing OES input configured even while a regular recorder is idle.
+        val oes = captureMode == CaptureMode.VIDEO && config.effectiveInputMode == VideoInputMode.OES
+        val activeRecordingSurface = videoRecorder.cameraInputSurface.takeIf { oes && sessionState.videoRecordingState.isRecording }
+        val inputSize = sessionState.videoCapabilities.cameraInputSizesByResolution[config.resolution]
+            ?: sessionState.currentPreviewSize
+        val persistentKey = PersistentOesKey(cameraKey, inputSize, config.fps, isOppoSuperStabilizationActive())
+        val canPreparePersistent = oes && highSpeedProfile == null && !sessionState.videoRecordingState.isRecording &&
+            persistentKey !in persistentOesUnavailable
+        val persistentVideoSurface = if (canPreparePersistent) {
+            val prefer10Bit = config.logProfile.isHdrHlg ||
+                config.logProfile.isCustomLog && config.logLutMode == VideoLogLutMode.MONITOR_ONLY &&
+                VideoEncoderSelector.supports10BitHardwareEncoder(config.codec.mimeType)
+            videoRecorder.preparePersistentOesInput(inputSize, prefer10Bit, cameraKey).also {
+                if (it == null) persistentOesUnavailable.add(persistentKey)
+            }
+        } else null
+        if (!oes || highSpeedProfile != null || !sessionState.videoRecordingState.isRecording &&
+            persistentVideoSurface == null
+        ) videoRecorder.releasePersistentOesInput()
+        val videoSurface = activeRecordingSurface ?: persistentVideoSurface
         val sessionGeneration = ++previewSessionGeneration
         pendingVendorSessionParameterRestart = false
         val templateType = if (
@@ -3862,6 +3940,31 @@ class Camera2Controller(private val context: Context) {
                 "template=${if (templateType == CameraDevice.TEMPLATE_PREVIEW) "PREVIEW" else "RECORD"}, " +
                 "captureMode=$captureMode, enhancedStabilization=$useEnhancedStabilization"
         )
+        fun retryVideoConfiguration(reason: String): Boolean {
+            if (captureMode != CaptureMode.VIDEO || openGeneration != cameraOpenGeneration ||
+                sessionGeneration != previewSessionGeneration
+            ) return false
+            if (highSpeedProfile != null) return fallbackFromHighSpeed(config.fps, reason)
+            if (dynamicRangeSource == VideoDynamicRangeSource.HLG10_10BIT &&
+                hlg10UnavailableCameraIds.add(cameraKey)
+            ) {
+                PLog.w(TAG, "HLG10 unavailable for $cameraKey: $reason")
+                if (sessionState.videoRecordingState.isRecording && config.logProfile.isHdrHlg) {
+                    stopVideoRecording()
+                }
+                refreshVideoCapabilities()
+                createPreviewSession(openGeneration = openGeneration)
+                return true
+            }
+            if (persistentVideoSurface != null && persistentOesUnavailable.add(persistentKey)) {
+                PLog.w(TAG, "Persistent OES input unavailable for $persistentKey: $reason")
+                videoRecorder.releasePersistentOesInput()
+                createPreviewSession(openGeneration = openGeneration)
+                return true
+            }
+            return false
+        }
+
         var vendorSessionParametersApplied = false
 
         try {
@@ -3898,7 +4001,8 @@ class Camera2Controller(private val context: Context) {
             }
 
             if (captureMode == CaptureMode.VIDEO) {
-                val sessionOperatingMode = resolveVideoSessionOperatingMode()
+                val sessionOperatingMode = if (highSpeedProfile == null) resolveVideoSessionOperatingMode()
+                    else SessionConfiguration.SESSION_HIGH_SPEED
                 PLog.i(
                     TAG,
                     "Creating video session: operatingMode=0x${sessionOperatingMode.toString(16)}, " +
@@ -3908,8 +4012,8 @@ class Camera2Controller(private val context: Context) {
                 val sessionConfig = SessionConfiguration(
                     sessionOperatingMode,
                     buildList {
-                        add(createOutputConfiguration(surface))
-                        videoSurface?.let { add(createOutputConfiguration(it)) }
+                        add(createOutputConfiguration(surface, dynamicRange, highSpeedProfile == null))
+                        videoSurface?.let { add(createOutputConfiguration(it, dynamicRange, highSpeedProfile == null)) }
                     },
                     Executor { handler.post(it) },
                     object : CameraCaptureSession.StateCallback() {
@@ -3923,6 +4027,17 @@ class Camera2Controller(private val context: Context) {
                                 safeCloseCaptureSession(session, "stale video preview session")
                                 return
                             }
+                            if (highSpeedProfile != null && session !is CameraConstrainedHighSpeedCaptureSession) {
+                                safeCloseCaptureSession(session, "unexpected high-speed session type")
+                                retryVideoConfiguration("unexpected session type")
+                                return
+                            }
+                            configuredOesVideoSurface = videoSurface
+                            configuredHighSpeedProfile = highSpeedProfile
+                            configuredHighSpeedFps = config.fps.takeIf { highSpeedProfile != null }
+                            repeatingTargetsVideo = videoSurface != null &&
+                                sessionState.videoRecordingState.shouldAttachCameraInput()
+                            publishVideoDynamicRangeSource(dynamicRangeSource)
                             onSessionConfigured(session, openGeneration, sessionGeneration, stabilizationInput)
                         }
 
@@ -3941,6 +4056,7 @@ class Camera2Controller(private val context: Context) {
                             ) {
                                 return
                             }
+                            if (retryVideoConfiguration("video configure failed")) return
                             if (retryPreviewSessionWithoutPhysicalOutput("video configure failed", openGeneration)) {
                                 return
                             }
@@ -3948,16 +4064,23 @@ class Camera2Controller(private val context: Context) {
                         }
                     }
                 )
-                vendorSessionParametersApplied = applyInitialSessionParameters(
+                if (highSpeedProfile == null) vendorSessionParametersApplied = applyInitialSessionParameters(
                     sessionConfig = sessionConfig,
                     device = device,
                     templateType = templateType,
                     includeVendorSessionParameters = !forceWithoutVendorSessionParameters
                 ).usedVendorParameters
-                device.createCaptureSession(sessionConfig)
+                try {
+                    device.createCaptureSession(sessionConfig)
+                } catch (e: IllegalArgumentException) {
+                    if (highSpeedProfile == null) throw e
+                    @Suppress("DEPRECATION")
+                    device.createConstrainedHighSpeedCaptureSession(surfaces, sessionConfig.stateCallback, handler)
+                }
                 return
             }
 
+            publishVideoDynamicRangeSource(VideoDynamicRangeSource.SDR_8BIT)
             // Android 9+ 使用 SessionConfiguration
             val readerFormat = reader?.imageFormat ?: ImageFormat.YUV_420_888
             PLog.i(
@@ -4059,6 +4182,7 @@ class Camera2Controller(private val context: Context) {
             ) {
                 return
             }
+            if (retryVideoConfiguration("create session illegal state: ${e.message}")) return
             if (retryPreviewSessionWithoutPhysicalOutput(
                     "create session illegal state: ${e.message}",
                     openGeneration
@@ -4078,6 +4202,7 @@ class Camera2Controller(private val context: Context) {
             ) {
                 return
             }
+            if (retryVideoConfiguration("create session exception: ${e.message}")) return
             if (retryPreviewSessionWithoutPhysicalOutput(
                     "create session exception: ${e.message}",
                     openGeneration
@@ -4415,9 +4540,21 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun createOutputConfiguration(surface: Surface): OutputConfiguration {
+    private fun publishVideoDynamicRangeSource(source: VideoDynamicRangeSource) {
+        activeVideoDynamicRangeSource = source
+        onVideoDynamicRangeSourceChanged?.invoke(source)
+    }
+
+    private fun createOutputConfiguration(
+        surface: Surface,
+        dynamicRange: Long = DynamicRangeProfiles.STANDARD,
+        usePhysicalOutput: Boolean = true,
+    ): OutputConfiguration {
         return OutputConfiguration(surface).apply {
-            activeOutputPhysicalCameraId?.let { physicalCameraId ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && dynamicRange != DynamicRangeProfiles.STANDARD) {
+                setDynamicRangeProfile(dynamicRange)
+            }
+            activeOutputPhysicalCameraId?.takeIf { usePhysicalOutput }?.let { physicalCameraId ->
                 setPhysicalCameraId(physicalCameraId)
                 PLog.i(
                     TAG,
@@ -4675,14 +4812,29 @@ class Camera2Controller(private val context: Context) {
 
         } catch (e: CameraAccessException) {
             PLog.e(TAG, "Failed to start preview")
+            if (recoverVideoRepeatingFailure(e)) return
             handlePreviewSessionFailure("start preview camera access", openGeneration, e)
         } catch (e: IllegalStateException) {
             PLog.e(TAG, "Failed to start preview - illegal state")
+            if (recoverVideoRepeatingFailure(e)) return
             handlePreviewSessionFailure("start preview illegal state", openGeneration, e)
         } catch (e: IllegalArgumentException) {
             PLog.e(TAG, "Failed to start preview - unconfigured surface")
+            if (recoverVideoRepeatingFailure(e)) return
             handlePreviewSessionFailure("start preview unconfigured surface", openGeneration, e)
         }
+    }
+
+    private fun recoverVideoRepeatingFailure(error: Exception): Boolean {
+        configuredHighSpeedFps?.let { return fallbackFromHighSpeed(it, "preview burst rejected: ${error.message}") }
+        if (activeVideoDynamicRangeSource != VideoDynamicRangeSource.HLG10_10BIT ||
+            !hlg10UnavailableCameraIds.add(videoCameraKey())
+        ) return false
+        PLog.w(TAG, "HLG10 repeating request rejected: ${error.message}")
+        if (_state.value.videoConfig.logProfile.isHdrHlg) stopVideoRecording()
+        refreshVideoCapabilities()
+        createPreviewSession()
+        return true
     }
 
     private fun startPreviewRepeatingRequest(
@@ -4701,7 +4853,71 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun submitRegularPreviewRequest(session: CameraCaptureSession, builder: CaptureRequest.Builder) {
+    private fun submitHighSpeedRequest(
+        session: CameraConstrainedHighSpeedCaptureSession,
+        builder: CaptureRequest.Builder,
+        single: Boolean,
+        recording: Boolean = repeatingTargetsVideo,
+    ) {
+        val profile = checkNotNull(configuredHighSpeedProfile)
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+            if (recording) profile.recordingFpsRange else profile.previewFpsRange)
+        try {
+            val burst = session.createHighSpeedRequestList(builder.build())
+            val sequence = if (single) session.captureBurst(burst, previewCallback, cameraHandler)
+                else session.setRepeatingBurst(burst, previewCallback, cameraHandler)
+            if (!single) {
+                repeatingTargetsVideo = recording
+                if (recording) lastVideoRepeatingSequence = sequence
+            }
+        } catch (e: Exception) {
+            configuredHighSpeedFps?.let { fps ->
+                cameraHandler?.post {
+                    if (captureSession === session) fallbackFromHighSpeed(fps, "burst rejected: ${e.message}")
+                }
+            }
+            throw e
+        }
+    }
+
+    private fun finishVideoInputSequence(session: CameraCaptureSession, sequence: Int) {
+        if (session === captureSession && lastVideoRepeatingSequence == sequence) lastVideoRepeatingSequence = null
+        if (pendingVideoInputStop == (session to sequence)) {
+            completePendingVideoInputStop()
+        }
+    }
+
+    private fun completePendingVideoInputStop() {
+        if (pendingVideoInputStop == null) return
+        pendingVideoInputStop = null
+        cameraHandler?.removeCallbacks(videoInputStopTimeout)
+        videoRecorder.stopRecording()
+    }
+
+    private fun fallbackFromHighSpeed(fps: VideoFpsPreset, reason: String): Boolean {
+        if (!highSpeedUnavailableKeys.add(videoCameraKey() to fps)) return false
+        PLog.w(TAG, "High-speed video unavailable at ${fps.fps} fps: $reason")
+        val recording = _state.value.videoRecordingState
+        if (recording.isRecording) {
+            stopVideoRecordingTicker()
+            _state.update { it.copy(videoRecordingState = VideoRecordingState(isProcessing = true)) }
+            resetSessionAfterRecording = true
+            videoRecorder.forceStop()
+        }
+        val regularFps = _state.value.videoCapabilities.availableFps
+            .filterNot { it.isHighSpeed }.maxByOrNull { it.fps } ?: VideoFpsPreset.FPS_30
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(fps = regularFps)) }
+        refreshVideoCapabilities()
+        onHighSpeedUnavailable?.invoke()
+        createPreviewSession(openGeneration = cameraOpenGeneration)
+        return true
+    }
+
+    private fun submitRegularPreviewRequest(
+        session: CameraCaptureSession,
+        builder: CaptureRequest.Builder,
+        includesVideo: Boolean = repeatingTargetsVideo,
+    ) {
         val currentCameraId = activeOutputPhysicalCameraId ?: getActiveOpenCameraId()
         if (rawPreviewReader != null) {
             // 仅在物理镜头切换时清空 ZSL 缓存；普通预览参数微调保留历史帧，由 matchesRawZslCapture/Stack 过滤兼容性
@@ -4710,8 +4926,14 @@ class Camera2Controller(private val context: Context) {
             }
             rawZslCameraId = currentCameraId
         }
+        if (session is CameraConstrainedHighSpeedCaptureSession) {
+            submitHighSpeedRequest(session, builder, single = false, recording = includesVideo)
+            return
+        }
         val request = builder.build()
-        session.setRepeatingRequest(request, previewCallback, cameraHandler)
+        val sequence = session.setRepeatingRequest(request, previewCallback, cameraHandler)
+        repeatingTargetsVideo = includesVideo
+        if (includesVideo) lastVideoRepeatingSequence = sequence
         if (rawPreviewReader != null) {
             rawZslRepeatingRequest = request
             pendingRawPreviewFailures.clear()
@@ -6703,6 +6925,9 @@ class Camera2Controller(private val context: Context) {
 
     private fun selectCamera(camera: CameraInfo) {
         _state.update { state ->
+            if (state.videoRecordingState.isRecording &&
+                (state.videoConfig.fps.isHighSpeed || state.videoConfig.logProfile.isHdrHlg)
+            ) return@update state
             val selected = if (state.currentCameraId == camera.cameraId) state else state.withoutPhysicalAperture()
             selected.copy(currentCameraId = camera.cameraId, currentLensType = camera.lensType, zoomRatio = 1f)
         }
@@ -8044,8 +8269,16 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun setVideoFps(fps: VideoFpsPreset) {
+        val before = _state.value.videoConfig
+        if (before.fps == fps || _state.value.videoRecordingState.isRecording ||
+            _state.value.videoRecordingState.isProcessing
+        ) return
         _state.update { it.copy(videoConfig = it.videoConfig.copy(fps = fps)).withAperturePriorityShutterLimit() }
         refreshVideoCapabilities()
+        if (before.fps.isHighSpeed || _state.value.videoConfig.fps.isHighSpeed) {
+            refreshVideoSessionAfterPreference(before)
+            return
+        }
         previewRequestBuilder?.apply {
             applyBaseCameraSettings(this, isCapture = false)
             updatePreview()
@@ -8073,11 +8306,16 @@ class Camera2Controller(private val context: Context) {
 
     fun setVideoLogLutMode(mode: VideoLogLutMode) {
         if (_state.value.videoRecordingState.isRecording || _state.value.videoRecordingState.isProcessing) return
+        val before = _state.value.videoConfig
+        if (before.logLutMode == mode) return
         _state.update { it.copy(videoConfig = it.videoConfig.copy(logLutMode = mode)) }
+        refreshVideoSessionAfterPreference(before)
     }
 
     fun setVideoLogProfile(logProfile: VideoLogProfile) {
-        val previousProfile = _state.value.videoConfig.logProfile
+        if (_state.value.videoRecordingState.isRecording || _state.value.videoRecordingState.isProcessing) return
+        val before = _state.value.videoConfig
+        val previousProfile = before.logProfile
         val resolvedProfile = if (_state.value.captureMode == CaptureMode.VIDEO) {
             logProfile
         } else {
@@ -8094,6 +8332,7 @@ class Camera2Controller(private val context: Context) {
                     "lifecycle=$cameraDeviceLifecycle"
             )
         }
+        refreshVideoSessionAfterPreference(before)
         previewRequestBuilder?.apply {
             applyBaseCameraSettings(this, isCapture = false)
             updatePreview()
@@ -8150,12 +8389,44 @@ class Camera2Controller(private val context: Context) {
 
     fun setVideoBitrate(bitrate: VideoBitratePreset) {
         _state.update { it.copy(videoConfig = it.videoConfig.copy(bitrate = bitrate)) }
+    }
+
+    fun setVideoBitrateMode(mode: VideoBitrateMode) {
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(bitrateMode = mode)) }
+    }
+
+    fun setVideoAudioBitrate(bitrate: VideoAudioBitratePreset) {
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(audioBitrate = bitrate)) }
+    }
+
+    fun setPrefer10BitLogSource(prefer: Boolean) {
+        val before = _state.value.videoConfig
+        if (before.prefer10BitLogSource == prefer) return
+        _state.update { it.copy(videoConfig = it.videoConfig.copy(prefer10BitLogSource = prefer)) }
         refreshVideoCapabilities()
+        refreshVideoSessionAfterPreference(before)
+    }
+
+    private fun refreshVideoSessionAfterPreference(before: com.hinnka.mycamera.video.VideoConfig) {
+        val state = _state.value
+        val after = state.videoConfig
+        if (state.captureMode == CaptureMode.VIDEO && !state.videoRecordingState.isRecording &&
+            !state.videoRecordingState.isProcessing && captureSession != null &&
+            (before.dynamicRangeSource != after.dynamicRangeSource ||
+                before.logProfile.isEnabled != after.logProfile.isEnabled ||
+                before.logProfile.isHdrHlg != after.logProfile.isHdrHlg ||
+                before.fps.isHighSpeed != after.fps.isHighSpeed ||
+                after.fps.isHighSpeed && before.fps != after.fps ||
+                after.logProfile.isCustomLog && (before.codec != after.codec || before.logLutMode != after.logLutMode))
+        ) createPreviewSession()
     }
 
     fun setVideoCodec(codec: com.hinnka.mycamera.video.VideoCodec) {
+        val before = _state.value.videoConfig
+        if (before.codec == codec || before.logProfile.isHdrHlg) return
         _state.update { it.copy(videoConfig = it.videoConfig.copy(codec = codec)) }
         refreshVideoCapabilities()
+        refreshVideoSessionAfterPreference(before)
     }
 
     fun setVideoAudioInputId(audioInputId: String) {
@@ -8301,7 +8572,12 @@ class Camera2Controller(private val context: Context) {
         creativeRecipeParams: ColorRecipeParams? = null,
         orientationOffsetDegrees: Int = 0
     ) {
-        if (_state.value.captureMode != CaptureMode.VIDEO ||
+        val handler = cameraHandler ?: return
+        if (Looper.myLooper() != handler.looper) {
+            handler.post { startVideoRecording(creativeLutConfig, creativeRecipeParams, orientationOffsetDegrees) }
+            return
+        }
+        if (captureSession == null || _state.value.captureMode != CaptureMode.VIDEO ||
             _state.value.videoRecordingState.isRecording ||
             _state.value.videoRecordingState.isProcessing
         ) {
@@ -8322,6 +8598,8 @@ class Camera2Controller(private val context: Context) {
         videoCaptureStatsFirstTimestampNs = 0L
         val isFrontCamera = isCurrentCameraFrontFacing()
         val useEnhancedStabilization = shouldUseVideoEnhancedStabilization()
+        val config = _state.value.videoConfig
+        val highSpeed = config.fps.isHighSpeed
         val cameraInputSize = if (useEnhancedStabilization) {
             _state.value.videoCapabilities.enhancedStabilizationInputSizesByResolution[
                 _state.value.videoConfig.resolution
@@ -8334,14 +8612,14 @@ class Camera2Controller(private val context: Context) {
         if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.YUV) {
             check(cameraInputSize == _state.value.currentPreviewSize) { "Recording must use the configured shared YUV input" }
         }
-        val outputSize = _state.value.videoConfig.resolveOutputSize(
+        val outputSize = if (highSpeed) cameraInputSize else config.resolveOutputSize(
             _state.value.videoCapabilities.openGatePortraitAspectRatio,
             cameraInputSize
         )
         val shouldFlipEncodedFrame = isFrontCamera && mirrorFrontCameraEnabled
         val logProfile = _state.value.videoConfig.logProfile
-        val monitorOnly = logProfile.isEnabled &&
-            _state.value.videoConfig.logLutMode == VideoLogLutMode.MONITOR_ONLY
+        val monitorOnly = highSpeed || logProfile.isHdrHlg ||
+            logProfile.isCustomLog && config.logLutMode == VideoLogLutMode.MONITOR_ONLY
         val recordingLut = creativeLutConfig?.takeIf {
             !monitorOnly && logProfile.matchesLut(it.curve, it.colorSpace)
         }
@@ -8361,7 +8639,12 @@ class Camera2Controller(private val context: Context) {
             cameraInputSize = cameraInputSize,
             fps = _state.value.videoConfig.fps.fps,
             bitrateMbps = _state.value.videoConfig.bitrate.bitrateMbps,
-            codecMime = _state.value.videoConfig.codec.mimeType,
+            codecMime = config.codec.mimeType,
+            bitrateMode = config.bitrateMode,
+            audioBitrate = config.audioBitrate,
+            playbackFps = if (highSpeed) 30 else config.fps.fps,
+            cameraId = videoCameraKey(),
+            dynamicRangeSource = activeVideoDynamicRangeSource,
             colorConfig = VideoEncoderColorRequest(
                 logProfile = logProfile,
                 hasActiveLut = recordingLut != null && (recordingRecipe?.lutIntensity ?: 1f) > 0f
@@ -8372,7 +8655,13 @@ class Camera2Controller(private val context: Context) {
                 ?: CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN,
             sensorOrientationDegrees = _state.value.getCurrentCameraInfo()?.sensorOrientation
                 ?: cachedSensorOrientation,
-            orientationHintDegrees = resolveDedicatedVideoOrientationHintDegrees(orientationOffsetDegrees),
+            orientationHintDegrees = if (highSpeed) {
+                // The HAL writes sensor-native landscape frames directly into MediaCodec.
+                val sensor = _state.value.getCurrentCameraInfo()?.sensorOrientation ?: cachedSensorOrientation
+                resolveSensorNativeVideoOrientationDegrees(
+                    sensor, OrientationObserver.captureRotationDegrees.toInt(), isFrontCamera, orientationOffsetDegrees,
+                )
+            } else resolveDedicatedVideoOrientationHintDegrees(orientationOffsetDegrees),
             isFrameOpticallyInverted = ::isFrameOpticallyInverted,
             flipEncodedFrame = shouldFlipEncodedFrame,
             inputMode = _state.value.videoConfig.effectiveInputMode,
@@ -8385,27 +8674,53 @@ class Camera2Controller(private val context: Context) {
             recordingTreeUri = _state.value.videoConfig.recordingTreeUri,
             onError = { message ->
                 PLog.e(TAG, "Video recording error: $message")
-                onCameraError?.invoke(-1, message, false)
+                if (!highSpeed) onCameraError?.invoke(-1, message, false)
             }
         ) { uri ->
             PLog.i(TAG, "Video saved: $uri")
             val completeRecording = Runnable {
+                val stoppedUnexpectedly = _state.value.videoRecordingState.isRecording
                 _state.value = _state.value.copy(videoRecordingState = VideoRecordingState())
-                if (cameraDevice != null && previewSurface != null) {
+                if (stoppedUnexpectedly) {
+                    if (config.effectiveInputMode == VideoInputMode.OES) updateOesVideoRepeatingTarget(false)
+                    videoRecorder.releasePersistentOesInput()
+                }
+                if (cameraDevice != null && previewSurface != null &&
+                    (stoppedUnexpectedly || resetSessionAfterRecording || captureSession == null ||
+                        pendingVendorSessionParameterRestart ||
+                        configuredOesVideoSurface !== videoRecorder.activeOesInputSurface)
+                ) {
                     createPreviewSession(openGeneration = cameraOpenGeneration)
                 }
+                resetSessionAfterRecording = false
                 onVideoSaved?.invoke(uri)
             }
             cameraHandler?.post(completeRecording) ?: completeRecording.run()
         }
         if (!started) {
+            if (highSpeed) fallbackFromHighSpeed(config.fps, "cannot start hardware encoder")
             return
         }
         _state.value = _state.value.copy(
             videoRecordingState = VideoRecordingState(isRecording = true, elapsedMs = 0L)
         )
         videoRecordingPausedMs = 0L
-        createPreviewSession(openGeneration = cameraOpenGeneration)
+        val videoSurface = videoRecorder.cameraInputSurface
+        if (!pendingVendorSessionParameterRestart && !highSpeed &&
+            (config.effectiveInputMode == VideoInputMode.YUV ||
+                videoSurface != null && videoSurface === configuredOesVideoSurface &&
+                updateOesVideoRepeatingTarget(true))
+        ) {
+            if (config.effectiveInputMode == VideoInputMode.YUV) {
+                previewRequestBuilder?.let { builder ->
+                    applyBaseCameraSettings(builder, isCapture = false)
+                    updatePreview()
+                }
+            }
+            if (videoRecorder.onCameraInputStarted()) startVideoRecordingTicker()
+        } else {
+            createPreviewSession(openGeneration = cameraOpenGeneration)
+        }
     }
 
     private fun isCurrentCameraFrontFacing(): Boolean {
@@ -8415,6 +8730,7 @@ class Camera2Controller(private val context: Context) {
 
     private fun isOppoSuperStabilizationActive(): Boolean =
         oppoSuperStabilizationEnabled && DeviceUtil.isOppo &&
+            !_state.value.videoConfig.fps.isHighSpeed &&
             _state.value.videoConfig.effectiveInputMode.allowsOppoSuperStabilization()
 
     private fun resolveVideoSessionOperatingMode(): Int {
@@ -8482,6 +8798,12 @@ class Camera2Controller(private val context: Context) {
         videoRecorder.requestFrameSnapshot(onCaptured)
 
     fun pauseVideoRecording() {
+        val handler = cameraHandler ?: return
+        if (Looper.myLooper() != handler.looper) {
+            handler.post { pauseVideoRecording() }
+            return
+        }
+        if (_state.value.videoConfig.fps.isHighSpeed) return
         if (!_state.value.videoRecordingState.isRecording || _state.value.videoRecordingState.isPaused) return
         if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.OES &&
             !updateOesVideoRepeatingTarget(false)
@@ -8494,6 +8816,11 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun resumeVideoRecording() {
+        val handler = cameraHandler ?: return
+        if (Looper.myLooper() != handler.looper) {
+            handler.post { resumeVideoRecording() }
+            return
+        }
         if (!_state.value.videoRecordingState.isRecording || !_state.value.videoRecordingState.isPaused) return
         if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.OES &&
             !updateOesVideoRepeatingTarget(true)
@@ -8506,30 +8833,45 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun stopVideoRecording() {
+        val handler = cameraHandler
+        if (handler != null && Looper.myLooper() != handler.looper) {
+            handler.post { stopVideoRecording() }
+            return
+        }
         if (!_state.value.videoRecordingState.isRecording) return
         videoCaptureStatsWindowStartMs = 0L
         videoCaptureStatsFrames = 0
         videoCaptureStatsFirstTimestampNs = 0L
         stopVideoRecordingTicker()
-        _state.value = _state.value.copy(
-            videoRecordingState = _state.value.videoRecordingState.copy(
-                isRecording = false,
-                isPaused = false,
-                isProcessing = videoRecorder.isRecording()
-            )
-        )
-        previewRequestBuilder?.apply {
-            applyWhiteBalanceSettings(this, _state.value, isCapture = false)
-            updatePreview()
+        val session = captureSession
+        val sequence = lastVideoRepeatingSequence
+        val highSpeed = session is CameraConstrainedHighSpeedCaptureSession
+        val usedPersistentInput = videoRecorder.cameraInputSurface != null &&
+            videoRecorder.cameraInputSurface === configuredOesVideoSurface &&
+            configuredOesVideoSurface === videoRecorder.persistentOesInputSurface
+        _state.update {
+            it.copy(videoRecordingState = VideoRecordingState(isProcessing = videoRecorder.isRecording()))
         }
         if (_state.value.videoConfig.effectiveInputMode == VideoInputMode.OES) {
-            updateOesVideoRepeatingTarget(false)
+            val wasTargetingVideo = repeatingTargetsVideo
+            if (wasTargetingVideo && handler != null && session != null && sequence != null) {
+                // Register before replacing the request so an early sequence callback can complete EOS.
+                pendingVideoInputStop = session to sequence
+                val timeoutScheduled = handler.postDelayed(videoInputStopTimeout, 250L)
+                val updated = updateOesVideoRepeatingTarget(false)
+                resetSessionAfterRecording = !updated || !usedPersistentInput || highSpeed
+                if (!updated || !timeoutScheduled) completePendingVideoInputStop()
+                return
+            }
+            val updated = !wasTargetingVideo || updateOesVideoRepeatingTarget(false)
+            resetSessionAfterRecording = !updated || !usedPersistentInput || highSpeed
+        } else {
+            previewRequestBuilder?.let {
+                applyWhiteBalanceSettings(it, _state.value, isCapture = false)
+                updatePreview()
+            }
         }
         videoRecorder.stopRecording()
-        if (pendingVendorSessionParameterRestart && cameraDevice != null && previewSurface != null) {
-            PLog.d(TAG, "Restarting preview session after recording for pending vendor session parameter change")
-            createPreviewSession(openGeneration = cameraOpenGeneration)
-        }
     }
 
     private fun updateOesVideoRepeatingTarget(includeVideoSurface: Boolean): Boolean {
@@ -8546,7 +8888,7 @@ class Camera2Controller(private val context: Context) {
                 if (includeVideoSurface) videoTarget?.let(::addTarget)
                 applyBaseCameraSettings(this, isCapture = false)
             }
-            session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+            submitRegularPreviewRequest(session, builder, includesVideo = includeVideoSurface)
             previewRequestBuilder = builder
             defaultPreviewAperture = defaultAperture
             true
@@ -8741,7 +9083,8 @@ class Camera2Controller(private val context: Context) {
         try {
             builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-            session.capture(builder.build(), previewCallback, cameraHandler)
+            if (session is CameraConstrainedHighSpeedCaptureSession) submitHighSpeedRequest(session, builder, single = true)
+            else session.capture(builder.build(), previewCallback, cameraHandler)
             submitted = true
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to submit one-shot AF trigger for $reason", e)
@@ -10355,6 +10698,7 @@ class Camera2Controller(private val context: Context) {
             }
 
             clearCameraSessionState("closeCamera")
+            if (!keepVideoRecording) videoRecorder.releasePersistentOesInput()
             val deviceToClose = cameraDevice
             cameraDevice = null
             clearCameraCapabilityCache()
@@ -10400,6 +10744,12 @@ class Camera2Controller(private val context: Context) {
     private fun invalidateCaptureSession(session: CameraCaptureSession?, reason: String) {
         // A delayed close callback from the old session must not clear its replacement.
         if (session == null || captureSession !== session) return
+        pendingVideoInputStop?.takeIf { it.first === session }?.let { finishVideoInputSequence(it.first, it.second) }
+        lastVideoRepeatingSequence = null
+        configuredOesVideoSurface = null
+        configuredHighSpeedProfile = null
+        configuredHighSpeedFps = null
+        repeatingTargetsVideo = false
         clearStabilizationInput()
         clearRawPreview()
         captureSession = null

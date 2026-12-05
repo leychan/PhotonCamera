@@ -522,4 +522,13 @@
     <string name="depth_model_apple_download_description">Die App lädt das Modell herunter, überprüft es und speichert es im privaten App-Speicher.</string>
     <string name="depth_model_apple_research_notice">Ausschließlich für nichtkommerzielle wissenschaftliche Forschung und akademische Entwicklung.</string>
     <string name="depth_model_apple_license_action">Apple-Modelllizenz anzeigen</string>
+    <string name="settings_video_bitrate_mode">Videobitratenmodus</string>
+    <string name="settings_video_audio_bitrate">Audio-Bitrate</string>
+    <string name="settings_video_prefer_10bit_log">10-Bit-Aufnahme für Log bevorzugen</string>
+    <string name="video_audio_meter">Audiopegel</string>
+    <string name="video_audio_meter_clipping">Audiopegel: Übersteuerung</string>
+    <string name="video_high_speed_fallback">Diese Kamera unterstützt keine Hochgeschwindigkeitsaufnahme. Die Standardbildrate wurde aktiviert.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">ZEITLUPE</string>
 </resources>

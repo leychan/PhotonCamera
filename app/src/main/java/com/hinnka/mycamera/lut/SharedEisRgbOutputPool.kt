@@ -3,9 +3,20 @@ package com.hinnka.mycamera.lut
 import android.hardware.HardwareBuffer
 import android.opengl.GLES30
 import com.hinnka.mycamera.processor.GlesHardwareBufferImage
+import com.hinnka.mycamera.utils.PLog
 
 /** Recording-thread targets: one preview in flight, one pending, and one producer slot. */
-internal class SharedEisRgbOutputPool(private val width: Int, private val height: Int) : AutoCloseable {
+internal class SharedEisRgbOutputPool(
+    private val width: Int,
+    private val height: Int,
+    prefer10Bit: Boolean = false,
+) : AutoCloseable {
+    private val usage = HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+    private val formats = if (prefer10Bit) {
+        listOf(GlColorTargetFormat.RGB10_A2, GlColorTargetFormat.RGBA16F, GlColorTargetFormat.RGBA8)
+    } else listOf(GlColorTargetFormat.RGBA8)
+    private var selectedFormat: GlColorTargetFormat? = null
+
     private val slots = mutableListOf<Slot>()
     private var closed = false
 
@@ -13,7 +24,20 @@ internal class SharedEisRgbOutputPool(private val width: Int, private val height
         check(!closed)
         slots.firstOrNull { it.acquire() }?.let { return Lease(it) }
         if (slots.size == 3) return null
-        val slot = Slot()
+        val slot = selectedFormat?.let { Slot(it) } ?: formats.firstNotNullOfOrNull { format ->
+            if (!HardwareBuffer.isSupported(width, height, format.hardwareFormat, 1, usage)) {
+                return@firstNotNullOfOrNull null
+            }
+            try {
+                Slot(format).also {
+                    selectedFormat = format
+                    PLog.i("SharedEisRgbOutputPool", "EIS RGB output: ${width}x$height $format")
+                }
+            } catch (e: RuntimeException) {
+                PLog.w("SharedEisRgbOutputPool", "EIS RGB output format $format rejected: ${e.message}")
+                null
+            }
+        } ?: return null
         slots += slot
         check(slot.acquire())
         return Lease(slot)
@@ -36,10 +60,9 @@ internal class SharedEisRgbOutputPool(private val width: Int, private val height
         }
     }
 
-    internal inner class Slot {
+    internal inner class Slot(format: GlColorTargetFormat) {
         val buffer = HardwareBuffer.create(
-            width, height, HardwareBuffer.RGBA_8888, 1,
-            HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE,
+            width, height, format.hardwareFormat, 1, usage,
         )
         private var imageHandle = 0L
         private var textureId = 0
@@ -67,7 +90,9 @@ internal class SharedEisRgbOutputPool(private val width: Int, private val height
                 GLES30.glFramebufferTexture2D(
                     GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, textureId, 0,
                 )
-                check(GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+                val error = GLES30.glGetError()
+                check(status == GLES30.GL_FRAMEBUFFER_COMPLETE && error == GLES30.GL_NO_ERROR) {
                     "EIS RGB output framebuffer incomplete"
                 }
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -94,12 +119,12 @@ internal class SharedEisRgbOutputPool(private val width: Int, private val height
 
         /** Producer GL names are local; a preview lease retains its own EGLImage import. */
         @Synchronized
-        fun retire() {
+        fun retire(contextLost: Boolean = false) {
             if (retired) return
             retired = true
-            if (framebufferId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(framebufferId), 0)
-            if (textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(textureId), 0)
-            if (imageHandle != 0L) GlesHardwareBufferImage.destroy(imageHandle)
+            if (!contextLost && framebufferId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(framebufferId), 0)
+            if (!contextLost && textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(textureId), 0)
+            if (imageHandle != 0L) GlesHardwareBufferImage.destroy(imageHandle, contextLost)
             framebufferId = 0
             textureId = 0
             imageHandle = 0L
@@ -107,12 +132,16 @@ internal class SharedEisRgbOutputPool(private val width: Int, private val height
         }
     }
 
-    override fun close() {
+    override fun close() = closeInternal(contextLost = false)
+
+    fun closeAfterContextLoss() = closeInternal(contextLost = true)
+
+    private fun closeInternal(contextLost: Boolean) {
         if (closed) return
         closed = true
         // Complete any encoder sampling before retiring producer-side imports.
-        GLES30.glFinish()
-        slots.forEach { it.retire() }
+        if (!contextLost) GLES30.glFinish()
+        slots.forEach { it.retire(contextLost) }
         slots.clear()
     }
 }

@@ -1505,4 +1505,13 @@
     <string name="camera_looks_more">Plus</string>
     <string name="camera_looks_collapse">Réduire</string>
     <string name="camera_white_balance_auto">Auto</string>
+    <string name="settings_video_bitrate_mode">Mode de débit vidéo</string>
+    <string name="settings_video_audio_bitrate">Débit audio</string>
+    <string name="settings_video_prefer_10bit_log">Privilégier la capture 10 bits pour le Log</string>
+    <string name="video_audio_meter">Niveau audio</string>
+    <string name="video_audio_meter_clipping">Niveau audio : saturation</string>
+    <string name="video_high_speed_fallback">Cette caméra ne permet pas l’enregistrement à haute vitesse. Une fréquence d’images standard a été sélectionnée.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">RALENTI</string>
 </resources>

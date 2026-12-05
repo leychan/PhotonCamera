@@ -355,7 +355,7 @@ fun CameraTopSheet(
                             id = QuickSettingMenuId.CODEC,
                             title = stringResource(R.string.video_codec_chip),
                             value = videoCodec,
-                            options = VideoCodec.entries,
+                            options = if (videoLogProfile.isHdrHlg) listOf(VideoCodec.H265) else VideoCodec.entries,
                             onValueChange = onVideoCodecChange,
                             label = { it.displayName }
                         ),
@@ -726,6 +726,7 @@ private fun videoAspectRatioLabel(aspectRatio: VideoAspectRatio): String {
 private fun videoLogProfileLabel(profile: VideoLogProfile): String {
     return when (profile) {
         VideoLogProfile.OFF -> stringResource(R.string.video_log_off)
+        VideoLogProfile.HLG10 -> stringResource(R.string.video_hlg10_profile)
         else -> profile.displayName
     }
 }

@@ -24,14 +24,14 @@ object VideoColorMetadata {
     fun writeSample(muxer: MediaMuxer, track: Int, profile: VideoLogProfile) {
         val bytes = JSONObject()
             .put("version", 1)
-            .put("logProfile", profile.name)
+            .put("logProfile", profile.takeIf { it.isCustomLog }?.name ?: VideoLogProfile.OFF.name)
             .toString().toByteArray(Charsets.UTF_8)
         muxer.writeSampleData(track, ByteBuffer.wrap(bytes), MediaCodec.BufferInfo().apply {
             set(0, bytes.size, 0L, MediaCodec.BUFFER_FLAG_KEY_FRAME)
         })
     }
 
-    /** Null means the file does not identify its profile; OFF explicitly identifies display SDR. */
+    /** Null means no profile metadata; OFF means no custom Log interpretation is needed. */
     fun readProfile(context: Context, uri: Uri): VideoLogProfile? {
         val extractor = MediaExtractor()
         try {
@@ -54,7 +54,7 @@ object VideoColorMetadata {
                 require(json.getInt("version") == 1) { "Unsupported color metadata version" }
                 val profile = VideoLogProfile.valueOf(json.getString("logProfile"))
                 PLog.d(TAG, "Source profile for $uri: $profile")
-                return profile
+                return profile.takeIf { it.isCustomLog } ?: VideoLogProfile.OFF
             }
             PLog.d(TAG, "No explicit source profile in $uri; container color tags do not identify custom Log")
             return null
@@ -73,5 +73,7 @@ object VideoColorMetadata {
     ): VideoLogProfile = readProfile(context, uri) ?: manualProfile ?: VideoLogProfile.OFF
 
     fun manualProfile(properties: Map<String, String>?): VideoLogProfile? =
-        properties?.get(OVERRIDE_KEY)?.let { name -> VideoLogProfile.entries.firstOrNull { it.name == name } }
+        properties?.get(OVERRIDE_KEY)?.let { name ->
+            VideoLogProfile.entries.firstOrNull { it.name == name && !it.isHdrHlg }
+        }
 }

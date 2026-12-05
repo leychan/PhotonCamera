@@ -14,6 +14,25 @@ internal class GlSamplingFence private constructor(
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
 
+    val needsWait: Boolean get() = sync != EGL15.EGL_NO_SYNC
+
+    fun isSignaled(): Boolean {
+        check(!closed.get())
+        if (!needsWait) return true
+        return when (EGL15.eglClientWaitSync(display, sync, 0, 0L)) {
+            EGL15.EGL_CONDITION_SATISFIED -> true
+            EGL15.EGL_TIMEOUT_EXPIRED -> false
+            else -> {
+                await()
+                true
+            }
+        }
+    }
+
+    fun abandonAfterContextLoss() {
+        closed.set(true)
+    }
+
     fun await() {
         check(!closed.get())
         if (sync == EGL15.EGL_NO_SYNC) return
@@ -34,7 +53,9 @@ internal class GlSamplingFence private constructor(
     }
 
     companion object {
-        fun insert(): GlSamplingFence {
+        fun insert(): GlSamplingFence = insertWithoutFlush()
+
+        fun insertWithoutFlush(): GlSamplingFence {
             val display = EGL14.eglGetCurrentDisplay()
             val sync = if (display == EGL14.EGL_NO_DISPLAY) EGL15.EGL_NO_SYNC else {
                 EGL15.eglCreateSync(display, EGL15.EGL_SYNC_FENCE, longArrayOf(EGL14.EGL_NONE.toLong()), 0)

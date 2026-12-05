@@ -17,9 +17,17 @@ internal object PreviewColorShader {
         val needsClassifiers = variant.includeLchMixer || variant.includeLutMask
         val needsLogInput = variant.includeVideoLog ||
             variant.includeExtendedLutCurves
-        val prepareSource = if (variant.sceneLinearInput) {
-            "sampled.rgb = linearToSrgb(clamp(sampled.rgb, 0.0, 1.0));"
-        } else ""
+        val directHlgLog = variant.hlg10Input && variant.includeVideoLog &&
+            variant.recipeOps and RecipeOps.EXPOSURE.inv() == 0 &&
+            !variant.includeShadowsHighlights && !variant.includePreLogFilmGrain &&
+            !variant.includeOklchDensity && !variant.includeLchMixer && !variant.includeChromaticAberration
+        val prepareSource = when {
+            variant.hlg10PassThroughOutput -> ""
+            variant.hlg10Input && variant.includeVideoLog -> "sampled.rgb = linearToSrgb(hlgLinear709(sampled.rgb));"
+            variant.hlg10Input -> "sampled.rgb = toneMapHlgToSdr(hlgLinear709(sampled.rgb));"
+            variant.sceneLinearInput -> "sampled.rgb = linearToSrgb(clamp(sampled.rgb, 0.0, 1.0));"
+            else -> ""
+        }
         fun op(bit: Int, code: String) = if (variant.recipeOps and bit != 0) code else ""
         return """
             #version 300 es
@@ -91,6 +99,7 @@ internal object PreviewColorShader {
             const float PI = 3.14159265359;
 
             ${PreviewColorShaderModules.COLOR_TRANSFER_CORE}
+            ${if (variant.hlg10Input) PreviewColorShaderModules.HLG10_INPUT else ""}
             ${if (needsLogInput) LogInputGl.GLSL else ""}
             ${PreviewColorShaderModules.EXPOSURE}
             ${ContrastShader.GLSL}
@@ -125,6 +134,7 @@ internal object PreviewColorShader {
             }
 
             void main() {
+                ${if (variant.hlg10PassThroughOutput) "fragColor = texture(uCameraTexture, vTexCoord); return;" else ""}
                 vec2 rcCoord = vRawCoord;
                 // The vertex stage already applies crop and the SurfaceTexture transform.
                 // Only effects that change raw coordinates need a fragment-stage transform.
@@ -154,6 +164,10 @@ internal object PreviewColorShader {
                     float a = centerSample.a;
                     color = vec4(r, g, b, a);
                 }
+                """ else if (directHlgLog) """
+                vec4 rawSampled = texture(uCameraTexture, uvCoord);
+                vec3 sourceLinear709 = hlgLinear709(rawSampled.rgb);
+                vec4 color = vec4(linearToSrgb(sourceLinear709), rawSampled.a);
                 """ else "vec4 color = samplePreviewSource(uvCoord);"}
 
                 ${if (variant.includeLiteClarity) "float previewSourceLuma = getLuma(color.rgb);" else ""}
@@ -161,7 +175,9 @@ internal object PreviewColorShader {
                 if (${if (variant.includeColorRecipe) "uColorRecipeEnabled" else "false"}) {
                     ${op(RecipeOps.EXPOSURE, """
                     if (abs(uExposure) > 0.001) {
-                        color.rgb = applyExposureInLinearSpace(color.rgb, uExposure);
+                        ${if (variant.hlg10Input && variant.includeVideoLog)
+                            "color.rgb = linearToSrgb(srgbToLinear(color.rgb) * exp2(uExposure));"
+                        else "color.rgb = applyExposureInLinearSpace(color.rgb, uExposure);"}
                         color.rgb = sanitizeColor(color.rgb);
                     }
                     """)}
@@ -322,8 +338,17 @@ internal object PreviewColorShader {
 
                 ${if (variant.includeVideoLog) """
                 if (uVideoLogEnabled) {
+                    ${if (directHlgLog) """
+                    vec3 linearColor = sourceLinear709;
+                    if (uCurveEnabled) {
+                        linearColor = srgbToLinear(color.rgb);
+                    } else if (uColorRecipeEnabled) {
+                        linearColor *= exp2(uExposure);
+                    }
+                    """ else if (variant.hlg10Input) "vec3 linearColor = srgbToLinear(color.rgb);" else """
                     vec3 linearColor = srgbToLinear(max(color.rgb, vec3(0.0)));
                     linearColor = prepareLogLinearInput(linearColor);
+                    """}
                     vec3 outputColorSpace = applyLutColorSpace(linearColor, uVideoColorSpace);
                     color.rgb = sanitizeColor(applyLutCurve(outputColorSpace, uVideoLogCurve));
                 }
@@ -334,6 +359,12 @@ internal object PreviewColorShader {
                     float effectiveLutIntensity = uLutIntensity;
                     if (uVideoLogEnabled) {
                         lutInColor = color.rgb;
+                    ${if (variant.hlg10Input && !variant.includeVideoLog) """
+                    } else if (uLutCurve == ${com.hinnka.mycamera.color.TransferCurve.HLG.shaderId} &&
+                               uLutColorSpace == ${LutShaderMappings.colorSpaceId(com.hinnka.mycamera.raw.ColorSpace.BT2020)}) {
+                        // A matching monitoring LUT receives original HLG/BT.2020, not tone-mapped SDR.
+                        lutInColor = texture(uCameraTexture, uvCoord).rgb;
+                    """ else ""}
                     } else {
                         vec3 linearRGB = srgbToLinear(max(color.rgb, vec3(0.0)));
                         effectiveLutIntensity *= lutMaskWeight(uLutMaskType, linearRGB);

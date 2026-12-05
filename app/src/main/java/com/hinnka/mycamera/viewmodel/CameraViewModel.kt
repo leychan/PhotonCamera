@@ -694,6 +694,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var locationTrackingForeground = false
 
     val state: StateFlow<CameraState> = cameraController.state
+    val videoAudioMeterState = cameraController.videoAudioMeterState
     val livePhotoRecorder get() = cameraController.livePhotoRecorder
     val realtimeStabilizationCoordinator get() = cameraController.realtimeStabilizationCoordinator
     val previewYuvChannel get() = cameraController.previewYuvChannel
@@ -1597,6 +1598,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             previewGlSurfaceView = value
             value?.let { view ->
                 val prefs = userPreferencesRepository.current
+                view.setVideoHlg10Input(
+                    cameraController.activeVideoDynamicRangeSource == com.hinnka.mycamera.video.VideoDynamicRangeSource.HLG10_10BIT,
+                )
                 view.setPreviewRawChannel(cameraController.previewRawChannel)
                 view.setAdaptivePreviewMode(prefs.rawAdaptiveExposureMode, prefs.mlAeMaxHdrRatio)
             }
@@ -1832,6 +1836,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+        cameraController.onVideoDynamicRangeSourceChanged = { source ->
+            viewModelScope.launch {
+                glSurfaceView?.setVideoHlg10Input(source == com.hinnka.mycamera.video.VideoDynamicRangeSource.HLG10_10BIT)
+            }
+        }
+        cameraController.onHighSpeedUnavailable = {
+            viewModelScope.launch {
+                android.widget.Toast.makeText(
+                    getApplication<Application>(), R.string.video_high_speed_fallback, android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
         cameraController.onVideoSaved = { uri ->
             if (uri != null) {
                 viewModelScope.launch {
@@ -2000,6 +2016,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setVideoLogProfile(it.videoLogProfile)
                 cameraController.setVideoLogLutMode(it.videoLogLutMode)
                 cameraController.setVideoBitrate(it.videoBitrate)
+                cameraController.setVideoBitrateMode(it.videoBitrateMode)
+                cameraController.setVideoAudioBitrate(it.videoAudioBitrate)
+                cameraController.setPrefer10BitLogSource(it.prefer10BitLogSource)
                 cameraController.setVideoRecordingPath(it.videoRecordingPath, it.videoRecordingTreeUri)
                 cameraController.setVideoEnhancedStabilizationStrength(
                     it.videoEnhancedStabilizationStrength
@@ -2154,6 +2173,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraController.setVideoLogProfile(prefs.videoLogProfile)
                 cameraController.setVideoLogLutMode(prefs.videoLogLutMode)
                 cameraController.setVideoBitrate(prefs.videoBitrate)
+                cameraController.setVideoBitrateMode(prefs.videoBitrateMode)
+                cameraController.setVideoAudioBitrate(prefs.videoAudioBitrate)
+                cameraController.setPrefer10BitLogSource(prefs.prefer10BitLogSource)
                 cameraController.setVideoAudioInputId(userPreferencesRepository.latest().videoAudioInputId)
                 cameraController.setVideoRecordingPath(prefs.videoRecordingPath, prefs.videoRecordingTreeUri)
                 cameraController.setVideoEnhancedStabilizationStrength(
@@ -3713,9 +3735,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setVideoFps(fps: VideoFpsPreset) {
+        val previousFps = state.value.videoConfig.fps
         cameraController.setVideoFps(fps)
         val resolvedConfig = state.value.videoConfig
-        reopenCamera()
+        if (!previousFps.isHighSpeed && !resolvedConfig.fps.isHighSpeed) reopenCamera()
         viewModelScope.launch {
             userPreferencesRepository.update {
                 videoStabilizationMode = resolvedConfig.stabilizationMode
@@ -3779,7 +3802,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setVideoLogProfile(logProfile: VideoLogProfile) {
         cameraController.setVideoLogProfile(logProfile)
-        reopenCamera()
         viewModelScope.launch {
             userPreferencesRepository.update { videoLogProfile = logProfile }
         }
@@ -3808,7 +3830,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setVideoBitrate(bitrate: VideoBitratePreset) {
         cameraController.setVideoBitrate(bitrate)
-        reopenCamera()
         viewModelScope.launch {
             userPreferencesRepository.update { videoBitrate = bitrate }
         }
@@ -6370,6 +6391,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         cameraController.onEnhancedStabilizationUnavailable = null
+        cameraController.onVideoDynamicRangeSourceChanged = null
+        cameraController.onHighSpeedUnavailable = null
         cameraController.onRawPreviewFallback = null
         cameraReopenJob?.cancel()
         cameraErrorRecoveryJob?.cancel()

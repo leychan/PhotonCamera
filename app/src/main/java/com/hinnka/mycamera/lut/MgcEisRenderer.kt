@@ -38,9 +38,10 @@ internal class MgcEisRenderer(private val tag: String, private val timing: Video
         rowHomographies: FloatArray?,
         target: OutputTarget? = null,
         sceneLinearInput: Boolean = false,
+        targetFormat: GlColorTargetFormat = GlColorTargetFormat.RGBA8,
     ): Frame? {
         if (textureId == 0 || width <= 0 || height <= 0 || !ensureProgram()) return null
-        val format = if (sceneLinearInput) GLES30.GL_RGBA16F else GLES30.GL_RGBA8
+        val format = if (sceneLinearInput) GLES30.GL_RGBA16F else targetFormat.internalFormat
         if (target == null && !ensureTarget(width, height, format)) return null
         val destination = target ?: OutputTarget(outputTextureId, outputFramebufferId, width, height)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, destination.framebufferId)

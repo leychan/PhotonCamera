@@ -3,6 +3,7 @@ package com.hinnka.mycamera.lut
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.util.Log
+import com.hinnka.mycamera.BuildConfig
 import com.hinnka.mycamera.utils.PLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -14,6 +15,11 @@ import java.nio.FloatBuffer
 object GlUtils {
     
     private const val TAG = "GlUtils"
+    val glDebugCheckEnabled = BuildConfig.DEBUG
+
+    fun checkGlErrorDebug(tag: String) {
+        if (glDebugCheckEnabled) checkGlError(tag)
+    }
     
     /**
      * 编译着色器

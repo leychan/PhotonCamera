@@ -203,6 +203,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         if (currentPreviewYuvChannel === channel) return
         currentPreviewYuvChannel = channel
         queueEvent {
+            renderer.drainPreviewYuvImports()
             renderer.setPreviewYuvChannel(channel)
             requestRender()
         }
@@ -512,12 +513,18 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         renderer.livePhotoRecorder = recorder
     }
 
+    fun setVideoHlg10Input(enabled: Boolean) {
+        renderer.videoHlg10Input = enabled
+        requestRender()
+    }
+
     fun setVideoLogProfile(profile: VideoLogProfile) {
         renderer.videoLogProfile = profile
         requestRender()
     }
 
     override fun onPause() {
+        queueEvent { renderer.drainPreviewYuvImports() }
         super.onPause()
         // Stop consumers after the last draw has completed, so an in-flight draw cannot
         // re-register a stabilization session after it has been stopped.

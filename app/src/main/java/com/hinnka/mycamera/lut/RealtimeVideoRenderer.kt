@@ -2,11 +2,11 @@ package com.hinnka.mycamera.lut
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.media.Image
+import android.hardware.DataSpace
+import com.hinnka.mycamera.stabilization.StabilizationImageReader.AcquiredImage
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.EGL14
-import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
@@ -39,7 +39,7 @@ import kotlin.math.max
  * 普通 YUV 和防抖 YUV 共用颜色转换器；所有输入在专用 EGL context 中写入 MediaCodec surface，
  * 因而录像帧率不受 GLSurfaceView 调度影响。
  */
-class RealtimeVideoRenderer(
+internal class RealtimeVideoRenderer(
     context: Context,
     private val cameraInputSize: Size,
     private val encoderOutputSize: Size,
@@ -56,11 +56,23 @@ class RealtimeVideoRenderer(
     private val inputMode: VideoInputMode = VideoInputMode.YUV,
     private val sharedEisRgbFrames: SharedEisRgbFrameChannel? = null,
     private val isFrameOpticallyInverted: (Long) -> Boolean,
+    private val persistentOesInput: PersistentOesVideoInput? = null,
+    private val hlg10Input: Boolean = false,
+    private val highSpeed: Boolean = false,
 ) {
     companion object {
         private const val TAG = "RealtimeVideoRenderer"
-        private const val EGL_RECORDABLE_ANDROID = 0x3142
-        private const val EGL_OPENGL_ES3_BIT_KHR = 0x0040
+        private const val COPY_FRAGMENT = """#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+in vec2 vTexCoord;
+uniform sampler2D uInput;
+out vec4 outColor;
+void main() {
+    outColor = texture(uInput, vTexCoord);
+}
+"""
     }
 
     private data class LayerResources(
@@ -96,10 +108,10 @@ class RealtimeVideoRenderer(
     private val filmGrainAmount: Float
         get() = layers.lastOrNull { it.params.filmGrain > 0.001f }?.params?.filmGrain ?: 0f
     private val finalFilmGrainEnabled: Boolean
-        get() = filmGrainAmount > 0.001f &&
-            encoderColorConfig.pipeline != VideoEncodedColorPipeline.CUSTOM_LOG
+        get() = !highSpeed && filmGrainAmount > 0.001f &&
+            encoderColorConfig.pipeline == VideoEncodedColorPipeline.SDR_DISPLAY
     // Log 录制保留后期空间：柔光与高光扩散只作用于监看画面，不烘焙进编码。
-    private val spatialEffectsAllowed = !videoLogProfile.isEnabled
+    private val spatialEffectsAllowed = !highSpeed && !videoLogProfile.isEnabled
     private val softLightAmount = spatialEffectAmount { it.softLight }
     private val bloomAmount = spatialEffectAmount { it.bloom }
     private val redHalationAmount = spatialEffectAmount { it.redHalation }
@@ -136,6 +148,11 @@ class RealtimeVideoRenderer(
     private var cameraTransformAxesSwapped: Boolean? = null
     private val mgcEisPresentationTransform = MgcEisPresentationTransform()
 
+    private var copyProgram = 0
+    private var copyInput = -1
+    private var copyDrawVerified = false
+    private var targetFormat = GlColorTargetFormat.RGBA8
+    private var initializedDisplay = false
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -169,6 +186,16 @@ class RealtimeVideoRenderer(
         check(!initialized) { "Realtime video renderer is already initialized" }
         initializeEgl(encoderSurface)
         check(makeCurrent()) { "Cannot make realtime video EGL context current" }
+        val capabilities = GlColorTargetCapabilities.probe()
+        targetFormat = capabilities.target(encoderColorConfig.prefer10BitInputSurface)
+        if (encoderColorConfig.prefer10BitInputSurface && targetFormat == GlColorTargetFormat.RGBA8) {
+            PLog.w(TAG, "Video intermediate targets limited to RGBA8")
+        }
+        softLightGl.outputFormat = targetFormat
+        softLightGl.targetCapabilities = capabilities
+        highlightDiffusionGl.outputFormat = targetFormat
+        highlightDiffusionGl.targetCapabilities = capabilities
+        filmGrainGl.outputFormat = targetFormat
         initializeGeometry()
         initializeLayerTextures()
         if (layers.size > 1 || postProcessEnabled) {
@@ -191,16 +218,22 @@ class RealtimeVideoRenderer(
 
         check(!enhancedStabilizationEnabled || inputMode == VideoInputMode.YUV)
         if (inputMode == VideoInputMode.OES) {
-            cameraTextureId = GlUtils.createOESTexture()
-            check(cameraTextureId != 0) { "Cannot create realtime video OES texture" }
-            cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
-                setDefaultBufferSize(cameraInputSize.width, cameraInputSize.height)
-                setOnFrameAvailableListener {
-                    cameraFramePending.set(true)
-                    onFrameAvailable()
+            if (persistentOesInput != null) {
+                cameraTextureId = persistentOesInput.cameraTextureId
+                cameraSurfaceTexture = persistentOesInput.cameraSurfaceTexture
+                cameraSurface = persistentOesInput.cameraSurface
+            } else {
+                cameraTextureId = GlUtils.createOESTexture()
+                check(cameraTextureId != 0) { "Cannot create realtime video OES texture" }
+                cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
+                    setDefaultBufferSize(cameraInputSize.width, cameraInputSize.height)
                 }
+                cameraSurface = Surface(cameraSurfaceTexture)
             }
-            cameraSurface = Surface(cameraSurfaceTexture)
+            cameraSurfaceTexture?.setOnFrameAvailableListener {
+                cameraFramePending.set(true)
+                onFrameAvailable()
+            }
         } else {
             check(mgcEisPresentationTransform.captureFromSensorOrientation(sensorOrientationDegrees)) {
                 "Camera reported non-cardinal sensor orientation $sensorOrientationDegrees"
@@ -241,10 +274,11 @@ class RealtimeVideoRenderer(
      */
     fun renderLatestFrame(
         mapPresentationTimeNs: (cameraTimestampNs: Long) -> Long,
-        yuvImage: Image? = null,
+        yuvImage: AcquiredImage? = null,
         onSnapshot: ((Bitmap?) -> Unit)? = null,
     ): Long? {
-        if (!initialized || !makeCurrent()) return null
+        if (!initialized) return null
+        check(makeCurrent()) { "Lost the realtime video EGL window: ${EGL14.eglGetError()}" }
         timing?.beginFrame()
         try {
             return renderCurrentFrame(mapPresentationTimeNs, yuvImage, onSnapshot)
@@ -255,7 +289,7 @@ class RealtimeVideoRenderer(
 
     private fun renderCurrentFrame(
         mapPresentationTimeNs: (Long) -> Long,
-        yuvImage: Image?,
+        yuvImage: AcquiredImage?,
         onSnapshot: ((Bitmap?) -> Unit)?,
     ): Long? {
         var sourceTextureSource = PreviewColorTextureSource.TEXTURE_2D
@@ -264,6 +298,7 @@ class RealtimeVideoRenderer(
         var sourceStMatrix = mgcEisPresentationTransform.matrix
         var sourceCropRect = cameraCropRect
         val timestampNs: Long
+        var frameIsHlg = false
 
         val session = stabilizationSession
         val stabilizationOperational = enhancedStabilizationEnabled &&
@@ -294,12 +329,21 @@ class RealtimeVideoRenderer(
             sourceStMatrix = stMatrix
             sourceCropRect = cameraCropRect
             timestampNs = surfaceTexture.timestamp
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                val transfer = DataSpace.getTransfer(surfaceTexture.dataSpace)
+                frameIsHlg = transfer == DataSpace.TRANSFER_HLG ||
+                    transfer == DataSpace.TRANSFER_UNSPECIFIED && hlg10Input
+            }
+            if (encoderColorConfig.pipeline == VideoEncodedColorPipeline.HDR_HLG10 && !frameIsHlg) {
+                // Do not send a stale SDR buffer into a file tagged as BT.2020 HLG.
+                return null
+            }
         } else {
             if (enhancedStabilizationEnabled) return null
             val image = yuvImage ?: return null
-            sourceTextureId = timing.cpu("yuv.total") { previewYuvRenderer.render(image) }
+            sourceTextureId = timing.cpu("yuv.total") { previewYuvRenderer.render(image, targetFormat = targetFormat) }
             if (sourceTextureId == 0) return null
-            timestampNs = image.timestamp
+            timestampNs = image.timestampNs
         }
         if (timestampNs <= 0L) return null
         val presentationTimeNs = mapPresentationTimeNs(timestampNs)
@@ -312,10 +356,10 @@ class RealtimeVideoRenderer(
             firstPassMvpMatrix
         }
 
-        timing.gpu("color.draw") {
+        fun drawFrame(outputFramebuffer: Int, snapshot: Boolean = false) {
             val firstLayer = layers.first()
             val postProcess = postProcessEnabled
-            val firstTargetFbo = if (layers.size > 1 || postProcess) intermediateFboId else 0
+            val firstTargetFbo = if (layers.size > 1 || postProcess) intermediateFboId else outputFramebuffer
             drawLayer(
                 layer = firstLayer,
                 targetFboId = firstTargetFbo,
@@ -325,7 +369,9 @@ class RealtimeVideoRenderer(
                 sourceStMatrix = sourceStMatrix,
                 cropRect = sourceCropRect,
                 mvpMatrix = frameMvpMatrix,
-                enableVideoLog = videoLogProfile.isEnabled,
+                enableVideoLog = videoLogProfile.isCustomLog,
+                sourceIsHlg = frameIsHlg,
+                outputIsHlg = !snapshot && encoderColorConfig.pipeline == VideoEncodedColorPipeline.HDR_HLG10,
                 presentationTimeNs = timestampNs,
             )
 
@@ -335,7 +381,7 @@ class RealtimeVideoRenderer(
                     drawLayer(
                         layer = layer,
                         targetFboId = if (isLast) {
-                            if (postProcess) finalColorFboId else 0
+                            if (postProcess) finalColorFboId else outputFramebuffer
                         } else {
                             intermediateFboId
                         },
@@ -354,14 +400,32 @@ class RealtimeVideoRenderer(
             if (postProcess) {
                 drawPostProcess(
                     colorTextureId = if (layers.size > 1) finalColorTextureId else intermediateTextureId,
-                    colorFramebufferId = if (layers.size > 1) finalColorFboId else intermediateFboId,
+                    outputFramebuffer = outputFramebuffer,
                     timestampNs = timestampNs,
                 )
             }
 
         }
 
-        val snapshotPbo = if (onSnapshot != null) beginSnapshotReadback() else 0
+        timing.gpu("color.draw") { drawFrame(0) }
+        val snapshotPbo = if (onSnapshot == null) 0 else if (!encoderColorConfig.prefer10BitInputSurface) {
+            beginSnapshotReadback(0)
+        } else {
+            // The encoder window can reject byte readback; redraw this frame into an RGBA8 target.
+            try {
+                val (texture, framebuffer) = createColorFramebuffer("snapshot", GlColorTargetFormat.RGBA8)
+                try {
+                    drawFrame(framebuffer, snapshot = true)
+                    beginSnapshotReadback(framebuffer)
+                } finally {
+                    GLES30.glDeleteTextures(1, intArrayOf(texture), 0)
+                    GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
+                }
+            } catch (e: RuntimeException) {
+                PLog.e(TAG, "Video snapshot draw failed", e)
+                0
+            }
+        }
         try {
             timing.cpu("encoder.submit") {
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, presentationTimeNs)
@@ -378,7 +442,7 @@ class RealtimeVideoRenderer(
         return presentationTimeNs
     }
 
-    private fun beginSnapshotReadback(): Int {
+    private fun beginSnapshotReadback(framebuffer: Int): Int {
         val buffers = IntArray(1)
         val width = encoderOutputSize.width
         val height = encoderOutputSize.height
@@ -390,8 +454,8 @@ class RealtimeVideoRenderer(
         }
         var submitted = false
         try {
-            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
-            GLES30.glReadBuffer(GLES30.GL_BACK)
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
+            GLES30.glReadBuffer(if (framebuffer == 0) GLES30.GL_BACK else GLES30.GL_COLOR_ATTACHMENT0)
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
             GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, width * height * 4, null, GLES30.GL_STREAM_READ)
             val allocationError = GLES30.glGetError()
@@ -406,6 +470,7 @@ class RealtimeVideoRenderer(
             return 0
         } finally {
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
             if (!submitted) GLES30.glDeleteBuffers(1, buffers, 0)
         }
     }
@@ -436,17 +501,15 @@ class RealtimeVideoRenderer(
     }
 
     /** 与预览一致的顺序：色彩 -> 柔光 -> Halation -> Bloom -> 颗粒，最后写入编码器 Surface。 */
-    private fun drawPostProcess(colorTextureId: Int, colorFramebufferId: Int, timestampNs: Long) {
+    private fun drawPostProcess(colorTextureId: Int, outputFramebuffer: Int, timestampNs: Long) {
         val width = encoderOutputSize.width
         val height = encoderOutputSize.height
         var textureId = colorTextureId
-        var framebufferId = colorFramebufferId
         if (softLightEnabled) {
             val output = checkNotNull(
                 softLightGl.renderToTexture(textureId, width, height, softLightAmount, ::drawSimpleQuad)
             ) { "Realtime video soft light pass failed" }
             textureId = output.textureId
-            framebufferId = output.framebufferId
         }
         if (highlightDiffusionEnabled) {
             val output = checkNotNull(
@@ -455,12 +518,11 @@ class RealtimeVideoRenderer(
                 )
             ) { "Realtime video highlight diffusion pass failed" }
             textureId = output.textureId
-            framebufferId = output.framebufferId
         }
         if (finalFilmGrainEnabled) {
             check(
                 filmGrainGl.drawToFramebuffer(
-                    targetFramebufferId = 0,
+                    targetFramebufferId = outputFramebuffer,
                     sourceTextureId = textureId,
                     width = width,
                     height = height,
@@ -473,27 +535,44 @@ class RealtimeVideoRenderer(
             }
             return
         }
-        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebufferId)
-        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
-        GLES30.glBlitFramebuffer(
-            0, 0, width, height, 0, 0, width, height,
-            GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_NEAREST,
-        )
-        val error = GLES30.glGetError()
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        check(error == GLES30.GL_NO_ERROR) { "Realtime video post-process output glError=$error" }
+        if (copyProgram == 0) {
+            val vertex = GlUtils.compileShader(GLES30.GL_VERTEX_SHADER, Shaders.SIMPLE_VERTEX_SHADER)
+            val fragment = GlUtils.compileShader(GLES30.GL_FRAGMENT_SHADER, COPY_FRAGMENT)
+            try {
+                check(vertex != 0 && fragment != 0)
+                copyProgram = GlUtils.linkProgram(vertex, fragment)
+                check(copyProgram != 0) { "Cannot link video copy shader" }
+                copyInput = GLES30.glGetUniformLocation(copyProgram, "uInput")
+            } finally {
+                GLES30.glDeleteShader(vertex)
+                GLES30.glDeleteShader(fragment)
+            }
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, outputFramebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glUseProgram(copyProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
+        GLES30.glUniform1i(copyInput, 0)
+        drawSimpleQuad(copyProgram)
+        if (!copyDrawVerified || GlUtils.glDebugCheckEnabled) {
+            val error = GLES30.glGetError()
+            check(error == GLES30.GL_NO_ERROR) { "Realtime video post-process output glError=$error" }
+            copyDrawVerified = true
+        }
     }
 
     private fun renderMgcEisFrame(
         frame: com.hinnka.mycamera.stabilization.StabilizationFrame,
     ): MgcEisRenderer.Frame? {
         return frame.image.use { image ->
-            val textureId = timing.cpu("yuv.total") { previewYuvRenderer.render(image.image) }
+            val textureId = timing.cpu("yuv.total") { image.retainReaderLease().use { previewYuvRenderer.render(it, targetFormat = targetFormat) } }
             if (textureId == 0) return null
             val producer = sharedRgbProducer
             val output = timing.cpu("geometry.target") {
                 val pool = if (producer != null) {
-                    sharedRgbPool ?: SharedEisRgbOutputPool(image.width, image.height).also {
+                    sharedRgbPool ?: SharedEisRgbOutputPool(image.width, image.height, targetFormat != GlColorTargetFormat.RGBA8).also {
                         sharedRgbPool = it
                         PLog.i(TAG, "Shared EIS RGB producer configured: ${image.width}x${image.height}, slots=3")
                     }
@@ -514,6 +593,7 @@ class RealtimeVideoRenderer(
                         timestampNs = frame.timestampNs,
                         rowHomographies = frame.transform?.rowHomographies,
                         target = lease?.target,
+                        targetFormat = targetFormat,
                     )
                 }
                 if (rendered != null && lease != null) {
@@ -556,6 +636,8 @@ class RealtimeVideoRenderer(
         enableVideoLog: Boolean,
         presentationTimeNs: Long,
         toneBaseOnly: Boolean = false,
+        sourceIsHlg: Boolean = false,
+        outputIsHlg: Boolean = false,
     ) {
         val lutEnabled = layer.lutConfig != null && layer.lutTextureId != 0
         val variant = PreviewColorShaderVariant.forPass(
@@ -564,6 +646,8 @@ class RealtimeVideoRenderer(
             lutConfig = layer.lutConfig,
             lutEnabled = lutEnabled,
             videoLogEnabled = enableVideoLog,
+            hlg10Input = sourceIsHlg,
+            hlg10PassThroughOutput = outputIsHlg,
         )
         val locations = colorProgramCache.get(variant)
             ?: throw IllegalStateException("Cannot create realtime video color shader: $variant")
@@ -586,6 +670,8 @@ class RealtimeVideoRenderer(
                 enableVideoLog = enableVideoLog,
                 presentationTimeNs = presentationTimeNs,
                 toneBaseOnly = true,
+                sourceIsHlg = sourceIsHlg,
+                outputIsHlg = outputIsHlg,
             )
             toneBase.buildLevels(::drawSimpleQuad)
         }
@@ -709,7 +795,11 @@ class RealtimeVideoRenderer(
         )
         GLES30.glDisableVertexAttribArray(locations.aPositionLocation)
         GLES30.glDisableVertexAttribArray(locations.aTexCoordLocation)
-        GlUtils.checkGlError("RealtimeVideoRenderer.drawLayer")
+        if (!locations.firstDrawVerified || GlUtils.glDebugCheckEnabled) {
+            val error = GLES30.glGetError()
+            check(error == GLES30.GL_NO_ERROR) { "Realtime video color draw ($variant) glError=$error" }
+            locations.firstDrawVerified = true
+        }
     }
 
     private fun bindRecipeUniforms(
@@ -790,110 +880,36 @@ class RealtimeVideoRenderer(
     }
 
     private fun initializeEgl(encoderSurface: Surface) {
+        if (persistentOesInput != null) {
+            try {
+                persistentOesInput.drainStaleFrames()
+            } catch (e: RuntimeException) {
+                throw VideoEglSurfaceException("Cannot drain persistent OES input: ${e.message}")
+            }
+            eglDisplay = persistentOesInput.display
+            eglContext = persistentOesInput.context
+            encoderEglSurface = persistentOesInput.attachEncoderSurface(encoderSurface)
+            return
+        }
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "Cannot obtain EGL display" }
-        val major = IntArray(1)
-        val minor = IntArray(1)
-        check(EGL14.eglInitialize(eglDisplay, major, 0, minor, 0)) {
-            "Cannot initialize EGL display"
-        }
-        val candidates = buildList {
-            if (encoderColorConfig.prefer10BitInputSurface) {
-                chooseConfig(red = 10, green = 10, blue = 10, alpha = 2)
-                    ?.let { add("RGB10_A2" to it) }
-            }
-            chooseConfig(red = 8, green = 8, blue = 8, alpha = 8)
-                ?.let { add("RGBA8888" to it) }
-        }
-        check(candidates.isNotEmpty()) { "Cannot choose recordable EGL config" }
-
-        var lastError = EGL14.EGL_SUCCESS
-        candidates.forEach { (label, config) ->
-            eglContext = EGL14.eglCreateContext(
-                eglDisplay,
-                config,
-                EGL14.EGL_NO_CONTEXT,
-                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
-                0,
-            )
-            if (eglContext == EGL14.EGL_NO_CONTEXT) {
-                lastError = EGL14.eglGetError()
-                PLog.w(TAG, "$label realtime EGL context unavailable: 0x${Integer.toHexString(lastError)}")
-                return@forEach
-            }
-
-            encoderEglSurface = EGL14.eglCreateWindowSurface(
-                eglDisplay,
-                config,
-                encoderSurface,
-                intArrayOf(EGL14.EGL_NONE),
-                0,
-            )
-            if (encoderEglSurface != EGL14.EGL_NO_SURFACE && makeCurrent()) {
-                if (encoderColorConfig.prefer10BitInputSurface && label != "RGB10_A2") {
-                    PLog.w(
-                        TAG,
-                        "10-bit encoder EGL surface unavailable; using RGBA8888 for " +
-                            "${encoderColorConfig.debugName}"
-                    )
-                } else {
-                    PLog.i(TAG, "Using $label recordable EGL surface for ${encoderColorConfig.debugName}")
-                }
-                return
-            }
-
-            lastError = EGL14.eglGetError()
-            PLog.w(TAG, "$label encoder EGL surface unavailable: 0x${Integer.toHexString(lastError)}")
-            if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-                EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
-                encoderEglSurface = EGL14.EGL_NO_SURFACE
-            }
-            EGL14.eglDestroyContext(eglDisplay, eglContext)
-            eglContext = EGL14.EGL_NO_CONTEXT
-        }
-
-        if (encoderColorConfig.prefer10BitInputSurface) {
-            PLog.w(TAG, "10-bit encoder EGL surface unavailable; the Log path cannot preserve 10-bit precision")
-        }
-        throw IllegalStateException(
-            "Cannot create encoder EGL surface: 0x${Integer.toHexString(lastError)}"
+        val version = IntArray(2)
+        check(eglDisplay != EGL14.EGL_NO_DISPLAY && EGL14.eglInitialize(eglDisplay, version, 0, version, 1))
+        initializedDisplay = true
+        val config = chooseRecordableVideoConfig(eglDisplay, encoderColorConfig.prefer10BitInputSurface)
+            ?: throw VideoEglSurfaceException("Cannot choose recordable EGL config for ${encoderColorConfig.debugName}")
+        eglContext = EGL14.eglCreateContext(
+            eglDisplay, config, EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0,
         )
-    }
-
-    private fun chooseConfig(red: Int, green: Int, blue: Int, alpha: Int): EGLConfig? {
-        return chooseConfig(red, green, blue, alpha, EGL_OPENGL_ES3_BIT_KHR)
-            ?: chooseConfig(red, green, blue, alpha, EGL14.EGL_OPENGL_ES2_BIT)
-    }
-
-    private fun chooseConfig(
-        red: Int,
-        green: Int,
-        blue: Int,
-        alpha: Int,
-        renderableType: Int,
-    ): EGLConfig? {
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val count = IntArray(1)
-        val attributes = intArrayOf(
-            EGL14.EGL_RED_SIZE, red,
-            EGL14.EGL_GREEN_SIZE, green,
-            EGL14.EGL_BLUE_SIZE, blue,
-            EGL14.EGL_ALPHA_SIZE, alpha,
-            EGL14.EGL_RENDERABLE_TYPE, renderableType,
-            EGL_RECORDABLE_ANDROID, 1,
-            EGL14.EGL_NONE,
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            throw VideoEglSurfaceException("Cannot create recordable EGL context: ${EGL14.eglGetError()}")
+        }
+        encoderEglSurface = EGL14.eglCreateWindowSurface(
+            eglDisplay, config, encoderSurface, intArrayOf(EGL14.EGL_NONE), 0,
         )
-        val success = EGL14.eglChooseConfig(
-            eglDisplay,
-            attributes,
-            0,
-            configs,
-            0,
-            configs.size,
-            count,
-            0,
-        )
-        return if (success && count[0] > 0) configs[0] else null
+        if (!makeCurrent()) {
+            throw VideoEglSurfaceException("Cannot make encoder window current: ${EGL14.eglGetError()}")
+        }
     }
 
     private fun makeCurrent(): Boolean {
@@ -972,7 +988,7 @@ class RealtimeVideoRenderer(
         intermediateFboId = target.second
     }
 
-    private fun createColorFramebuffer(label: String): Pair<Int, Int> {
+    private fun createColorFramebuffer(label: String, format: GlColorTargetFormat = targetFormat): Pair<Int, Int> {
         val maxTextureSize = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTextureSize, 0)
         check(
@@ -994,16 +1010,8 @@ class RealtimeVideoRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D,
-            0,
-            GLES30.GL_RGBA8,
-            encoderOutputSize.width,
-            encoderOutputSize.height,
-            0,
-            GLES30.GL_RGBA,
-            GLES30.GL_UNSIGNED_BYTE,
-            null,
+        GLES30.glTexStorage2D(
+            GLES30.GL_TEXTURE_2D, 1, format.internalFormat, encoderOutputSize.width, encoderOutputSize.height,
         )
 
         val framebuffers = IntArray(1)
@@ -1080,61 +1088,65 @@ class RealtimeVideoRenderer(
         stabilizationSession?.stop()
         stabilizationSession = null
         stabilizationSessionStarted = false
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY &&
-            eglContext != EGL14.EGL_NO_CONTEXT &&
-            encoderEglSurface != EGL14.EGL_NO_SURFACE
-        ) {
-            makeCurrent()
-        }
+        val canReleaseGl = makeCurrent()
         cameraSurfaceTexture?.setOnFrameAvailableListener(null)
-        cameraSurface?.release()
+        if (persistentOesInput == null) cameraSurface?.release()
         cameraSurface = null
-        cameraSurfaceTexture?.release()
+        if (persistentOesInput == null) cameraSurfaceTexture?.release()
         cameraSurfaceTexture = null
-        if (cameraTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(cameraTextureId), 0)
-            cameraTextureId = 0
-        }
         cameraFramePending.set(false)
-        timing?.closeGl()
-        sharedRgbPool?.close()
+        if (canReleaseGl) {
+            if (persistentOesInput == null && cameraTextureId != 0) {
+                GLES30.glDeleteTextures(1, intArrayOf(cameraTextureId), 0)
+                cameraTextureId = 0
+            }
+            timing?.closeGl()
+            sharedRgbPool?.close()
+            layers.forEach { layer ->
+                if (layer.lutTextureId != 0) {
+                    GLES30.glDeleteTextures(1, intArrayOf(layer.lutTextureId), 0)
+                    layer.lutTextureId = 0
+                }
+                if (layer.curveTextureId != 0) {
+                    GLES30.glDeleteTextures(1, intArrayOf(layer.curveTextureId), 0)
+                    layer.curveTextureId = 0
+                }
+            }
+            if (intermediateTextureId != 0) {
+                GLES30.glDeleteTextures(1, intArrayOf(intermediateTextureId), 0)
+                intermediateTextureId = 0
+            }
+            if (intermediateFboId != 0) {
+                GLES30.glDeleteFramebuffers(1, intArrayOf(intermediateFboId), 0)
+                intermediateFboId = 0
+            }
+            if (finalColorTextureId != 0) {
+                GLES30.glDeleteTextures(1, intArrayOf(finalColorTextureId), 0)
+                finalColorTextureId = 0
+            }
+            if (finalColorFboId != 0) {
+                GLES30.glDeleteFramebuffers(1, intArrayOf(finalColorFboId), 0)
+                finalColorFboId = 0
+            }
+            filmGrainGl.release()
+            softLightGl.release()
+            highlightDiffusionGl.release()
+            mgcEisRenderer.release()
+            previewYuvRenderer.release()
+            colorProgramCache.release()
+            toneBase.release()
+            basicToneTextures.release()
+            GlUtils.deleteProgram(copyProgram)
+            copyProgram = 0
+        } else {
+            sharedRgbPool?.closeAfterContextLoss()
+            previewYuvRenderer.resetAfterContextLoss()
+        }
         sharedRgbPool = null
-        layers.forEach { layer ->
-            if (layer.lutTextureId != 0) {
-                GLES30.glDeleteTextures(1, intArrayOf(layer.lutTextureId), 0)
-                layer.lutTextureId = 0
-            }
-            if (layer.curveTextureId != 0) {
-                GLES30.glDeleteTextures(1, intArrayOf(layer.curveTextureId), 0)
-                layer.curveTextureId = 0
-            }
-        }
-        if (intermediateTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(intermediateTextureId), 0)
-            intermediateTextureId = 0
-        }
-        if (intermediateFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(intermediateFboId), 0)
-            intermediateFboId = 0
-        }
-        if (finalColorTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(finalColorTextureId), 0)
-            finalColorTextureId = 0
-        }
-        if (finalColorFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(finalColorFboId), 0)
-            finalColorFboId = 0
-        }
-        filmGrainGl.release()
-        softLightGl.release()
-        highlightDiffusionGl.release()
-        mgcEisRenderer.release()
-        previewYuvRenderer.release()
-        colorProgramCache.release()
-        toneBase.release()
-        basicToneTextures.release()
 
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+        if (persistentOesInput != null) {
+            persistentOesInput.detachEncoderSurface(encoderEglSurface)
+        } else if (initializedDisplay) {
             EGL14.eglMakeCurrent(
                 eglDisplay,
                 EGL14.EGL_NO_SURFACE,
@@ -1147,6 +1159,8 @@ class RealtimeVideoRenderer(
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
             }
+            EGL14.eglTerminate(eglDisplay)
+            initializedDisplay = false
         }
         encoderEglSurface = EGL14.EGL_NO_SURFACE
         eglContext = EGL14.EGL_NO_CONTEXT

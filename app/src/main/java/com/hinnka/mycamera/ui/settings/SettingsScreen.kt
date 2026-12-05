@@ -186,6 +186,8 @@ import com.hinnka.mycamera.ui.components.rememberBackgroundPainter
 import com.hinnka.mycamera.update.AppUpdateManager
 import com.hinnka.mycamera.utils.DeviceUtil
 import com.hinnka.mycamera.viewmodel.CameraViewModel
+import com.hinnka.mycamera.video.VideoAudioBitratePreset
+import com.hinnka.mycamera.video.VideoBitrateMode
 import com.hinnka.mycamera.video.VideoInputMode
 import com.hinnka.mycamera.video.VideoRecordingPath
 import com.hinnka.mycamera.video.VideoStabilizationMode
@@ -359,6 +361,9 @@ fun SettingsScreen(
     val retainCaptureSettings by preferenceValue { it.retainCaptureSettings }
     var videoNrLevel by rememberPreference(UserPreferences::videoNrLevel)
     var videoInputMode by rememberPreference(UserPreferences::videoInputMode)
+    var videoBitrateMode by rememberPreference(UserPreferences::videoBitrateMode)
+    var videoAudioBitrate by rememberPreference(UserPreferences::videoAudioBitrate)
+    var prefer10BitLogSource by rememberPreference(UserPreferences::prefer10BitLogSource)
     var videoEdgeLevel by rememberPreference(UserPreferences::videoEdgeLevel)
     val vendorCaptureSettingsByLens by preferenceValue { it.vendorCaptureSettingsByLens }
     val customVendorKeySettings by preferenceValue { it.customVendorKeySettings }
@@ -1648,6 +1653,36 @@ fun SettingsScreen(
                         title = stringResource(R.string.settings_section_video),
                         showTitle = false
                     ) {
+                        val audioBitrateLabels = VideoAudioBitratePreset.entries.associateWith {
+                            stringResource(R.string.settings_video_audio_bitrate_value, it.labelKbps)
+                        }
+                        DropdownSettingItem(
+                            title = stringResource(R.string.settings_video_bitrate_mode),
+                            value = videoBitrateMode.name,
+                            options = VideoBitrateMode.entries.map { it.name },
+                            isLoading = false,
+                            onExpanded = {},
+                            onOptionSelected = { label -> videoBitrateMode = VideoBitrateMode.valueOf(label) },
+                            enabled = videoSettingsEnabled,
+                        )
+                        DropdownSettingItem(
+                            title = stringResource(R.string.settings_video_audio_bitrate),
+                            value = audioBitrateLabels.getValue(videoAudioBitrate),
+                            options = audioBitrateLabels.values.toList(),
+                            isLoading = false,
+                            onExpanded = {},
+                            onOptionSelected = { label ->
+                                audioBitrateLabels.entries.firstOrNull { it.value == label }?.let { videoAudioBitrate = it.key }
+                            },
+                            enabled = videoSettingsEnabled,
+                        )
+                        SwitchSettingItem(
+                            title = stringResource(R.string.settings_video_prefer_10bit_log),
+                            checked = prefer10BitLogSource,
+                            onCheckedChange = { prefer10BitLogSource = it },
+                            enabled = videoSettingsEnabled,
+                        )
+
                         DropdownSettingItem(
                             title = stringResource(R.string.settings_video_input_mode),
                             description = stringResource(

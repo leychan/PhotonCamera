@@ -2,6 +2,7 @@ package com.hinnka.mycamera.video
 
 import android.graphics.Rect
 import android.os.Environment
+import android.util.Range
 import android.util.Size
 import com.hinnka.mycamera.raw.ColorSpace
 import com.hinnka.mycamera.color.TransferCurve
@@ -69,15 +70,35 @@ enum class VideoResolutionPreset(
     }
 }
 
-enum class VideoFpsPreset(val fps: Int) {
+enum class VideoFpsPreset(val fps: Int, val isHighSpeed: Boolean = false) {
     FPS_24(24),
     FPS_25(25),
     FPS_30(30),
     FPS_50(50),
-    FPS_60(60);
+    FPS_60(60),
+    FPS_120(120, true),
+    FPS_240(240, true);
 
     fun getDisplayName(): String = fps.toString()
 }
+
+data class HighSpeedVideoProfile(
+    val size: Size,
+    val recordingFpsRange: Range<Int>,
+    val previewFpsRange: Range<Int>,
+)
+
+enum class VideoBitrateMode { VBR, CBR }
+
+enum class VideoAudioBitratePreset(val stereoBitrateBps: Int, val monoBitrateBps: Int, val labelKbps: Int) {
+    STANDARD_192K(192_000, 96_000, 192),
+    HIGH_256K(256_000, 128_000, 256),
+    STUDIO_320K(320_000, 160_000, 320);
+
+    fun bitrateBps(stereo: Boolean) = if (stereo) stereoBitrateBps else monoBitrateBps
+}
+
+enum class VideoDynamicRangeSource { SDR_8BIT, HLG10_10BIT }
 
 enum class VideoBitratePreset(val bitrateMbps: Int) {
     P1(30),
@@ -114,10 +135,13 @@ enum class VideoLogProfile(
     V_LOG("V-Log", TransferCurve.VLOG, ColorSpace.VGamut),
     LOGC4_ARRI4("LogC4", TransferCurve.LOGC4, ColorSpace.ARRI4),
     LOG3G10_RED("Log3G10", TransferCurve.LOG3G10, ColorSpace.RED),
-    LLOG_BT2020("L-Log", TransferCurve.LLOG, ColorSpace.BT2020);
+    LLOG_BT2020("L-Log", TransferCurve.LLOG, ColorSpace.BT2020),
+    HLG10("HLG10 HDR", TransferCurve.HLG, ColorSpace.BT2020);
 
     val isEnabled: Boolean
         get() = this != OFF
+    val isHdrHlg: Boolean get() = this == HLG10
+    val isCustomLog: Boolean get() = isEnabled && !isHdrHlg
 
     fun matchesLut(curve: TransferCurve?, gamut: ColorSpace?): Boolean =
         !isEnabled || (curve == logCurve && gamut == colorSpace)
@@ -150,10 +174,14 @@ data class VideoConfig(
     val enhancedStabilizationLookahead: Int = DEFAULT_VIDEO_STABILIZATION_LOOKAHEAD,
     val torchEnabled: Boolean = false,
     val lensLockEnabled: Boolean = false,
-    val whiteBalanceLockEnabled: Boolean = false
+    val whiteBalanceLockEnabled: Boolean = false,
+    val bitrateMode: VideoBitrateMode = VideoBitrateMode.VBR,
+    val audioBitrate: VideoAudioBitratePreset = VideoAudioBitratePreset.STANDARD_192K,
+    val prefer10BitLogSource: Boolean = true,
+    val dynamicRangeSource: VideoDynamicRangeSource = VideoDynamicRangeSource.SDR_8BIT,
 ) {
     val effectiveInputMode: VideoInputMode
-        get() = inputMode.withStabilization(stabilizationMode)
+        get() = if (fps.isHighSpeed) VideoInputMode.OES else inputMode.withStabilization(stabilizationMode)
 
     fun resolveOutputSize(openGatePortraitAspectRatio: Float, cameraInputSize: Size): Size {
         if (aspectRatio == VideoAspectRatio.OPEN_GATE) {
@@ -174,7 +202,7 @@ data class VideoConfig(
     }
 
     fun shouldLockLens(captureMode: CaptureMode, isRecording: Boolean): Boolean {
-        return lensLockEnabled && captureMode == CaptureMode.VIDEO && isRecording
+        return (lensLockEnabled || fps.isHighSpeed || logProfile.isHdrHlg) && captureMode == CaptureMode.VIDEO && isRecording
     }
 
     fun shouldLockWhiteBalance(captureMode: CaptureMode, isRecording: Boolean): Boolean {
@@ -194,7 +222,10 @@ data class VideoCapabilities(
     val recordingSizesByResolution: Map<VideoResolutionPreset, Size> = emptyMap(),
     val openGatePortraitAspectRatio: Float = 3f / 4f,
     val availableStabilizationModes: List<VideoStabilizationMode> = emptyList(),
-    val supportsTorch: Boolean = false
+    val supportsTorch: Boolean = false,
+    val supportsHlg10Capture: Boolean = false,
+    val supports10BitHevcEncoder: Boolean = false,
+    val highSpeedProfilesByFps: Map<VideoFpsPreset, HighSpeedVideoProfile> = emptyMap(),
 )
 
 data class VideoRecordingState(

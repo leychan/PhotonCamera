@@ -1143,4 +1143,13 @@
     <string name="depth_model_apple_download_description">แอปจะดาวน์โหลดและตรวจสอบโมเดล จากนั้นจึงบันทึกไว้ในพื้นที่จัดเก็บส่วนตัวของแอป</string>
     <string name="depth_model_apple_research_notice">สำหรับการวิจัยทางวิทยาศาสตร์ที่ไม่ใช่เชิงพาณิชย์และการพัฒนาทางวิชาการเท่านั้น</string>
     <string name="depth_model_apple_license_action">ดูใบอนุญาตโมเดลของ Apple</string>
+    <string name="settings_video_bitrate_mode">โหมดบิตเรตวิดีโอ</string>
+    <string name="settings_video_audio_bitrate">บิตเรตเสียง</string>
+    <string name="settings_video_prefer_10bit_log">ให้ความสำคัญกับการถ่าย Log แบบ 10 บิต</string>
+    <string name="video_audio_meter">ระดับเสียง</string>
+    <string name="video_audio_meter_clipping">ระดับเสียงเกินขีดจำกัด</string>
+    <string name="video_high_speed_fallback">กล้องนี้ไม่รองรับการบันทึกความเร็วสูง จึงเปลี่ยนเป็นอัตราเฟรมมาตรฐาน</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">สโลว์โมชัน</string>
 </resources>

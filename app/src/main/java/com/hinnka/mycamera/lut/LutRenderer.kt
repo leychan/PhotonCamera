@@ -85,7 +85,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private val adaptivePreview = RawAdaptivePreviewGl(appContext)
     private val mgcEisRenderer = MgcEisRenderer(TAG)
     private val previewTiming = VideoRenderTiming.create("viewfinder")
-    private val previewYuvRenderer = PreviewYuvRenderer(TAG, previewTiming)
+    private val previewYuvRenderer = PreviewYuvRenderer(TAG, previewTiming, maxInFlight = 1)
     private val sharedRgbPreviewRenderer = SharedEisRgbPreviewRenderer(TAG)
     private val focusMagnifier = FocusMagnifierGl(context.resources.displayMetrics.density)
     private var focusMagnifierTopInsetPx: Int? = null
@@ -574,6 +574,9 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private var lastLivePhotoFrameTimestampNs = 0L
     private var lastLivePhotoRecorderRef: LivePhotoRecorder? = null
     @Volatile
+    var videoHlg10Input = false
+    private var latchedHlg10Input = false
+    @Volatile
     var videoLogProfile: VideoLogProfile = VideoLogProfile.OFF
 
     // 预览帧捕获请求仅在 GL 线程中写入和消费。
@@ -976,7 +979,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             params = params,
             lutConfig = lutConfig,
             lutEnabled = lutEnabled && lutConfig != null,
-            videoLogEnabled = enableVideoLog && videoLogProfile.isEnabled,
+            videoLogEnabled = enableVideoLog && videoLogProfile.isCustomLog,
+            hlg10Input = textureSource == PreviewColorTextureSource.EXTERNAL_OES && latchedHlg10Input,
             previewLite = previewLiteEffectsEnabled,
         )
         return colorProgramCache.get(variant.copy(sceneLinearInput = sceneLinearInput))
@@ -1101,7 +1105,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             locations.uLutColorSpaceLocation,
             LutShaderMappings.colorSpaceId(lutConfig?.colorSpace ?: ColorSpace.SRGB)
         )
-        GLES30.glUniform1i(locations.uVideoLogEnabledLocation, if (enableVideoLog && videoLogProfile.isEnabled) 1 else 0)
+        GLES30.glUniform1i(locations.uVideoLogEnabledLocation, if (enableVideoLog && videoLogProfile.isCustomLog) 1 else 0)
         GLES30.glUniform1i(locations.uVideoLogCurveLocation, LutShaderMappings.transferCurveId(videoLogProfile.logCurve))
         GLES30.glUniform1i(locations.uVideoColorSpaceLocation, LutShaderMappings.colorSpaceId(videoLogProfile.colorSpace))
 
@@ -1225,6 +1229,14 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         }
         GLES30.glDisableVertexAttribArray(locations.aPositionLocation)
         GLES30.glDisableVertexAttribArray(locations.aTexCoordLocation)
+        if (!locations.firstDrawVerified || GlUtils.glDebugCheckEnabled) {
+            val error = GLES30.glGetError()
+            if (error == GLES30.GL_NO_ERROR) {
+                locations.firstDrawVerified = true
+            } else {
+                PLog.e(TAG, "Preview first color draw failed: program=${locations.programId}, glError=$error")
+            }
+        }
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
     }
@@ -1778,7 +1790,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         }
         val size = cameraPreviewTextureSize(image.width, image.height)
         val textureId = previewTiming.cpu("yuv.total") {
-            previewYuvRenderer.render(image.image, size.width, size.height)
+            previewYuvRenderer.render(image, size.width, size.height)
         }
         if (textureId == 0) return false
         System.arraycopy(matrix, 0, previewYuvMatrix, 0, previewYuvMatrix.size)
@@ -1794,6 +1806,12 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             updateMVPMatrix()
         }
         true
+    }
+
+    fun drainPreviewYuvImports() {
+        if (android.opengl.EGL14.eglGetCurrentContext() != android.opengl.EGL14.EGL_NO_CONTEXT) {
+            previewYuvRenderer.drainPendingImports()
+        }
     }
 
     fun setPreviewYuvChannel(channel: PreviewYuvFrameChannel?) {
@@ -1832,6 +1850,14 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private fun acquireLatestCameraFrame(): Boolean {
         return try {
             surfaceTexture?.updateTexImage()
+            latchedHlg10Input = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                val dataSpace = surfaceTexture?.dataSpace ?: android.hardware.DataSpace.DATASPACE_UNKNOWN
+                when (android.hardware.DataSpace.getTransfer(dataSpace)) {
+                    android.hardware.DataSpace.TRANSFER_UNSPECIFIED -> videoHlg10Input
+                    android.hardware.DataSpace.TRANSFER_HLG -> true
+                    else -> false
+                }
+            } else false
             surfaceTexture?.getTransformMatrix(stMatrix)
             if (previewStabilizationUseCase != null &&
                 !mgcEisPresentationTransform.captureFromOes(stMatrix)
@@ -2000,7 +2026,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             runMeteringInternal()
         }
 
-        GlUtils.checkGlError("onDrawFrame")
+        GlUtils.checkGlErrorDebug("onDrawFrame")
     }
 
     /**
@@ -2486,7 +2512,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         if (abs(strength) <= 0.001f) return sourceTextureId
         if (!ensureClarityPrograms()) return sourceTextureId
 
-        val upstreamError = GLES30.glGetError()
+        val upstreamError = if (GlUtils.glDebugCheckEnabled) GLES30.glGetError() else GLES30.GL_NO_ERROR
         if (upstreamError != GLES30.GL_NO_ERROR) {
             PLog.e(TAG, "renderClarityPreview skipped after upstream glError $upstreamError")
             return sourceTextureId
@@ -2517,7 +2543,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 if (level == 0) 0 else 1,
             )
             drawSimpleQuad(clarityDownsampleProgram)
-            val error = GLES30.glGetError()
+            val error = if (GlUtils.glDebugCheckEnabled) GLES30.glGetError() else GLES30.GL_NO_ERROR
             if (error != GLES30.GL_NO_ERROR) {
                 clearClarityPreviewBindings()
                 PLog.e(TAG, "renderClarityPreview pyramid[$level] glError $error")
@@ -2553,7 +2579,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             strength.coerceIn(-1f, 1f),
         )
         drawSimpleQuad(clarityCompositeProgram)
-        val error = GLES30.glGetError()
+        val error = if (GlUtils.glDebugCheckEnabled) GLES30.glGetError() else GLES30.GL_NO_ERROR
         clearClarityPreviewBindings()
         if (error != GLES30.GL_NO_ERROR) {
             PLog.e(TAG, "renderClarityPreview glError $error")
@@ -2999,7 +3025,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     ): MgcEisRenderer.Frame? {
         return frame.image.use { image ->
             val size = cameraPreviewTextureSize(image.width, image.height)
-            val textureId = previewYuvRenderer.render(image.image, size.width, size.height)
+            val textureId = image.retainReaderLease().use { previewYuvRenderer.render(it, size.width, size.height) }
             if (textureId == 0) return null
             mgcEisRenderer.render(
                 textureId = textureId,

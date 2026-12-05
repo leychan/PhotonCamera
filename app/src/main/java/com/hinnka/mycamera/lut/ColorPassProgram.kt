@@ -65,6 +65,7 @@ internal data class ColorPassLocations(
     val aPositionLocation: Int,
     val aTexCoordLocation: Int,
     val previewBlur: Boolean,
+    var firstDrawVerified: Boolean = false,
 )
 
 internal class PreviewColorProgramCache {

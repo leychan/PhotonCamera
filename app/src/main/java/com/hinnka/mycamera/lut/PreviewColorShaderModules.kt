@@ -18,6 +18,31 @@ internal object PreviewColorShaderModules {
         }
     """.trimIndent()
 
+    val HLG10_INPUT = """
+        // BT.2100 inverse OETF, with BT.2408 reference white at 75% HLG.
+        const float HLG_REF_WHITE_SCALE = 3.774118;
+        vec3 hlgLinear709(vec3 encoded) {
+            vec3 x = clamp(encoded, 0.0, 1.0);
+            vec3 low = x * x / 3.0;
+            vec3 high = (exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+            // Retain signed Rec.709 components for the subsequent target-gamut matrix.
+            return mat3(
+                 1.660491, -0.124550, -0.018151,
+                -0.587641,  1.132900, -0.100579,
+                -0.072850, -0.008349,  1.118730
+            ) * (mix(low, high, step(vec3(0.5), x)) * HLG_REF_WHITE_SCALE);
+        }
+
+        vec3 toneMapHlgToSdr(vec3 linear709) {
+            vec3 c = max(linear709, vec3(0.0));
+            float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            if (luma <= 1e-6) return vec3(0.0);
+            const float invWhiteSquared = 1.0 / (HLG_REF_WHITE_SCALE * HLG_REF_WHITE_SCALE);
+            float scale = (1.0 + luma * invWhiteSquared) / (1.0 + luma);
+            return linearToSrgb(clamp(c * scale, 0.0, 1.0));
+        }
+    """.trimIndent()
+
     val EXPOSURE = """
         vec3 applyExposureInLinearSpace(vec3 srgbColor, float exposureEv) {
             vec3 linearColor = srgbToLinear(max(srgbColor, vec3(0.0)));

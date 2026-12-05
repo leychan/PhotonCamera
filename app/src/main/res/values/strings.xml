@@ -1586,4 +1586,13 @@
     <string name="frequent_filters">Frequent</string>
     <string name="camera_looks_more">More</string>
     <string name="camera_looks_collapse">Collapse</string>
+    <string name="settings_video_bitrate_mode">Video bitrate mode</string>
+    <string name="settings_video_audio_bitrate">Audio bitrate</string>
+    <string name="settings_video_prefer_10bit_log">Prefer 10-bit capture for Log</string>
+    <string name="video_audio_meter">Audio level</string>
+    <string name="video_audio_meter_clipping">Audio level: clipping</string>
+    <string name="video_high_speed_fallback">High-speed recording is unavailable on this camera. Switched to a standard frame rate.</string>
+    <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
+    <string name="video_hlg10_profile">HLG10 HDR</string>
+    <string name="video_slow_motion_badge">SLOW-MO</string>
 </resources>

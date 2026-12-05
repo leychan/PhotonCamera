@@ -34,12 +34,15 @@ import com.hinnka.mycamera.video.VideoLogProfile
 import com.hinnka.mycamera.video.VideoResolutionPreset
 import com.hinnka.mycamera.video.VideoStabilizationMode
 import com.hinnka.mycamera.ui.icons.AppIcons
+import com.hinnka.mycamera.video.VideoAudioMeterState
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun CameraTopBar(
     captureMode: CaptureMode,
     isRecording: Boolean,
     recordingElapsedMs: Long,
+    audioMeter: StateFlow<VideoAudioMeterState>,
     flashMode: Int,
     onFlashToggle: () -> Unit,
     timerSeconds: Int,
@@ -62,6 +65,7 @@ fun CameraTopBar(
         VideoTopBar(
             isRecording = isRecording,
             recordingElapsedMs = recordingElapsedMs,
+            audioMeter = audioMeter,
             videoConfig = videoConfig,
             videoCapabilities = videoCapabilities,
             cameraSwitchEnabled = cameraSwitchEnabled,
@@ -170,6 +174,7 @@ fun CameraTopBar(
 private fun VideoTopBar(
     isRecording: Boolean,
     recordingElapsedMs: Long,
+    audioMeter: StateFlow<VideoAudioMeterState>,
     videoConfig: VideoConfig,
     videoCapabilities: VideoCapabilities,
     cameraSwitchEnabled: Boolean,
@@ -192,6 +197,7 @@ private fun VideoTopBar(
         if (isRecording) {
             RecordingHud(
                 elapsedMs = recordingElapsedMs,
+                audioMeter = audioMeter,
                 videoConfig = videoConfig
             )
         } else {
@@ -393,9 +399,11 @@ private fun videoStabilizationModeLabel(mode: VideoStabilizationMode): String {
 @Composable
 private fun RecordingHud(
     elapsedMs: Long,
+    audioMeter: StateFlow<VideoAudioMeterState>,
     videoConfig: VideoConfig,
     modifier: Modifier = Modifier
 ) {
+    val meter by audioMeter.collectAsState()
     val infiniteTransition = rememberInfiniteTransition(label = "recBlink")
     val dotAlpha by infiniteTransition.animateFloat(
         initialValue = 1f,
@@ -435,6 +443,10 @@ private fun RecordingHud(
                         letterSpacing = 0.5.sp
                     )
                 )
+                if (meter.isActive) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    VideoAudioMeterBar(meter)
+                }
             }
         }
 
@@ -460,10 +472,16 @@ private fun RecordingHud(
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold
             )
-            if (videoConfig.logProfile != VideoLogProfile.OFF) {
+            val colorOrSpeed = when {
+                videoConfig.fps.isHighSpeed -> stringResource(R.string.video_slow_motion_badge)
+                videoConfig.logProfile.isHdrHlg -> stringResource(R.string.video_hlg10_profile)
+                videoConfig.logProfile.isCustomLog -> stringResource(R.string.video_log_chip)
+                else -> null
+            }
+            if (colorOrSpeed != null) {
                 Box(Modifier.size(3.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.4f)))
                 Text(
-                    text = "LOG",
+                    text = colorOrSpeed,
                     color = AccentColor.copy(alpha = 0.8f),
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold

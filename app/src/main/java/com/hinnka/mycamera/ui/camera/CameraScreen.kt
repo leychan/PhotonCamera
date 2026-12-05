@@ -289,7 +289,6 @@ fun CameraScreen(
     val developAnimationStyle by preferenceValue { it.developAnimationStyle }
     val phantomMode by preferenceValue { it.phantomMode }
     val topSheetAspectRatios by preferenceValue { it.topSheetAspectRatios }
-    val videoCodec by preferenceValue { it.videoCodec }
     val videoAudioInputOptions by viewModel.videoAudioInputOptions.collectAsState()
     val phantomPipPreview by preferenceValue { it.phantomPipPreview }
     val rawDcpId by preferenceValue { it.rawDcpId }
@@ -1032,6 +1031,7 @@ fun CameraScreen(
                 captureMode = state.captureMode,
                 isRecording = state.videoRecordingState.isRecording,
                 recordingElapsedMs = state.videoRecordingState.elapsedMs,
+                audioMeter = viewModel.videoAudioMeterState,
                 flashMode = state.flashMode,
                 onFlashToggle = {
                     viewModel.toggleFlash()
@@ -1996,7 +1996,7 @@ fun CameraScreen(
             onVideoLogProfileChange = { viewModel.setVideoLogProfile(it) },
             videoBitrate = state.videoConfig.bitrate,
             onVideoBitrateChange = { viewModel.setVideoBitrate(it) },
-            videoCodec = videoCodec,
+            videoCodec = state.videoConfig.codec,
             onVideoCodecChange = { preferencesRepository.updateAsync { this.videoCodec = it } },
             videoAudioInputId = state.videoConfig.audioInputId,
             videoAudioInputOptions = videoAudioInputOptions,
@@ -2323,7 +2323,7 @@ private fun Controls(
                     onLongPressEnd = { viewModel.stopContinuousCapture() },
                 )
 
-                if (isRecording) {
+                if (isRecording && !state.videoConfig.fps.isHighSpeed) {
                     // Both recording actions share the shutter's center and spacing.
                     Row(
                         modifier = Modifier.align(Alignment.Center),

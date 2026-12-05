@@ -16,11 +16,14 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Process
 import android.os.SystemClock
 import android.util.Size
 import android.view.Surface
 import androidx.core.app.ActivityCompat
+import com.hinnka.mycamera.lut.PersistentOesVideoInput
 import com.hinnka.mycamera.lut.RealtimeVideoRenderer
+import com.hinnka.mycamera.lut.VideoEglSurfaceException
 import com.hinnka.mycamera.lut.VideoColorEffectLayer
 import com.hinnka.mycamera.stabilization.DEFAULT_VIDEO_STABILIZATION_LOOKAHEAD
 import com.hinnka.mycamera.stabilization.DEFAULT_VIDEO_STABILIZATION_STRENGTH
@@ -36,6 +39,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -64,9 +69,7 @@ class VideoRecorder(
         private const val AUDIO_MONO_CHANNEL_COUNT = 1
         private const val AUDIO_STEREO_CHANNEL_COUNT = 2
         private const val AUDIO_BYTES_PER_SAMPLE = 2
-        private const val AUDIO_MONO_BITRATE = 96_000
-        private const val AUDIO_STEREO_BITRATE = 192_000
-        private const val I_FRAME_INTERVAL = 1
+        private const val DEFAULT_I_FRAME_INTERVAL = 2
         private const val UNSET_TIMESTAMP = Long.MIN_VALUE
         private const val NANOS_PER_SECOND = 1_000_000_000L
         private const val MICROS_PER_SECOND = 1_000_000L
@@ -101,13 +104,29 @@ class VideoRecorder(
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val audioManager = context.getSystemService(AudioManager::class.java)
-    private val renderDispatcher: ExecutorCoroutineDispatcher =
-        Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val renderDispatcher = recordingDispatcher("VideoRender", Process.THREAD_PRIORITY_DISPLAY)
+    private val audioRecordDispatcher = recordingDispatcher("VideoAudioRecord", Process.THREAD_PRIORITY_URGENT_AUDIO)
+    private val _audioMeterState = MutableStateFlow(VideoAudioMeterState.SILENT)
+    val audioMeterState = _audioMeterState.asStateFlow()
+
+    private fun recordingDispatcher(name: String, priority: Int): ExecutorCoroutineDispatcher =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread({
+                try {
+                    Process.setThreadPriority(priority)
+                } catch (e: SecurityException) {
+                    PLog.w(TAG, "$name priority unavailable: ${e.message}")
+                }
+                runnable.run()
+            }, name)
+        }.asCoroutineDispatcher()
+
     private val muxerLock = Any()
     private val timelineLock = Any()
     private val realtimeFrameLock = Any()
     private val videoCodecLock = Any()
     private val audioCodecLock = Any()
+    private val audioMeterLock = Any()
 
     @Volatile
     private var isRecording = false
@@ -124,6 +143,46 @@ class VideoRecorder(
     private var audioRecord: AudioRecord? = null
     private var inputSurface: Surface? = null
     private var renderer: RealtimeVideoRenderer? = null
+    @Volatile
+    private var persistentInput: PersistentOesVideoInput? = null
+    private var releasePersistentAfterStop = false
+    private var requestedDynamicRangeSource = VideoDynamicRangeSource.SDR_8BIT
+    private var requestedCameraId = ""
+    private var forceEightBitEncoder = false
+
+    val persistentOesInputSurface: Surface? get() = persistentInput?.cameraSurface
+    val activeOesInputSurface: Surface? get() = cameraInputSurface ?: persistentOesInputSurface
+
+    fun preparePersistentOesInput(size: Size, prefer10Bit: Boolean, cameraId: String): Surface? =
+        runBlocking(renderDispatcher) {
+            val input = persistentInput
+            if (input != null && input.inputSize == size && input.is10BitConfig == prefer10Bit &&
+                input.cameraId == cameraId
+            ) return@runBlocking input.cameraSurface
+            if (renderer != null) return@runBlocking null
+            releasePersistentInputOnRenderThread()
+            try {
+                PersistentOesVideoInput(size, prefer10Bit, cameraId).also { persistentInput = it }.cameraSurface
+            } catch (e: RuntimeException) {
+                PLog.w(TAG, "Persistent OES input unavailable: ${e.message}")
+                null
+            }
+        }
+
+    fun releasePersistentOesInput() {
+        runBlocking(renderDispatcher) {
+            if (renderer != null) releasePersistentAfterStop = true
+            else releasePersistentInputOnRenderThread()
+        }
+    }
+
+    private fun releasePersistentInputOnRenderThread() {
+        val input = persistentInput
+        persistentInput = null
+        input?.release()
+        releasePersistentAfterStop = false
+    }
+
     private var requestedBitrateMbps: Int = 30
     private var requestedCodecMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
     private var requestedOrientationHintDegrees: Int = 0
@@ -140,6 +199,7 @@ class VideoRecorder(
     private var requestedEnhancedStabilization = false
     private var requestedEnhancedStabilizationStrength = DEFAULT_VIDEO_STABILIZATION_STRENGTH
     private var requestedEnhancedStabilizationLookahead = DEFAULT_VIDEO_STABILIZATION_LOOKAHEAD
+    @Volatile
     private var cameraInputStarted = false
     private var requestedCameraTimestampSource = CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN
     private var requestedSensorOrientationDegrees = 0
@@ -150,6 +210,11 @@ class VideoRecorder(
 
     private var requestedSize = Size(1080, 1920)
     private var requestedFps = 30
+    private var playbackFps = 30
+    private var slowMotionFactor = 1
+    private var iFrameIntervalSeconds = DEFAULT_I_FRAME_INTERVAL
+    private var requestedBitrateMode = VideoBitrateMode.VBR
+    private var requestedAudioBitrate = VideoAudioBitratePreset.STANDARD_192K
     private var outputDateTakenMs: Long = 0L
     private var pendingVideoOutput: VideoMediaStoreWriter.PendingVideo? = null
     private var muxer: MediaMuxer? = null
@@ -188,7 +253,8 @@ class VideoRecorder(
     private var audioRecordJob: Job? = null
 
     val cameraInputSurface: Surface?
-        get() = renderer?.inputSurface.takeIf { isRecording && !stopRequested }
+        get() = (if (slowMotionFactor > 1) inputSurface else renderer?.inputSurface)
+            .takeIf { isRecording && !stopRequested }
 
     internal val acceptsYuvFrames: Boolean
         get() = isRecording && cameraInputStarted && !stopRequested && !isPaused &&
@@ -225,18 +291,33 @@ class VideoRecorder(
         recordingPath: VideoRecordingPath = VideoRecordingPath.DCIM_PHOTON,
         recordingTreeUri: String? = null,
         isFrameOpticallyInverted: (Long) -> Boolean = { false },
+        bitrateMode: VideoBitrateMode = VideoBitrateMode.VBR,
+        audioBitrate: VideoAudioBitratePreset = VideoAudioBitratePreset.STANDARD_192K,
+        playbackFps: Int = fps,
+        cameraId: String = "",
+        dynamicRangeSource: VideoDynamicRangeSource = VideoDynamicRangeSource.SDR_8BIT,
+        iFrameIntervalSeconds: Int = DEFAULT_I_FRAME_INTERVAL,
         onError: ((String) -> Unit)? = null,
         onFinished: ((Uri?) -> Unit)? = null
     ): Boolean {
-        if (isRecording) return false
+        if (isRecording || stopRequested) return false
 
         requestedOrientationHintDegrees = normalizeOrientationHint(orientationHintDegrees)
-        requestedOutputSize = Size(size.width.align16(), size.height.align16())
+        // A constrained high-speed session requires the exact advertised encoder surface dimensions.
+        requestedOutputSize = if (fps > playbackFps) size else Size(size.width.align16(), size.height.align16())
+        requestedCameraId = cameraId
+        requestedDynamicRangeSource = dynamicRangeSource
+        forceEightBitEncoder = false
         requestedCameraInputSize = cameraInputSize
         // YUV 经传感器方向矩阵呈现到自然显示方向；编码画布使用解析后的显示尺寸。
         // 片门全开使用最大相机输入尺寸，设备横竖屏差异通过容器 rotation metadata 表达。
         requestedSize = requestedOutputSize
         requestedFps = fps
+        this.playbackFps = playbackFps
+        slowMotionFactor = fps / playbackFps
+        this.iFrameIntervalSeconds = iFrameIntervalSeconds
+        requestedBitrateMode = bitrateMode
+        requestedAudioBitrate = audioBitrate
         requestedBitrateMbps = bitrateMbps
         requestedCodecMime = codecMime
         requestedColorConfig = colorConfig
@@ -267,11 +348,29 @@ class VideoRecorder(
         cameraInputStarted = false
         try {
             prepareVideoEncoder()
-            runBlocking(renderDispatcher) {
-                initializeRealtimeRenderer(isFrameOpticallyInverted)
+            if (slowMotionFactor == 1) {
+                try {
+                    runBlocking(renderDispatcher) {
+                        initializeRealtimeRenderer(isFrameOpticallyInverted)
+                    }
+                } catch (e: VideoEglSurfaceException) {
+                    if (preparedEncoderColorConfig?.prefer10BitInputSurface != true) throw e
+                    PLog.w(TAG, "10-bit EGL window unavailable, renegotiating 8-bit encoder: ${e.message}")
+                    runBlocking(renderDispatcher) {
+                        renderer?.release()
+                        renderer = null
+                    }
+                    inputSurface?.release()
+                    inputSurface = null
+                    videoEncoder?.release()
+                    videoEncoder = null
+                    forceEightBitEncoder = true
+                    prepareVideoEncoder()
+                    runBlocking(renderDispatcher) { initializeRealtimeRenderer(isFrameOpticallyInverted) }
+                }
             }
             createMuxer()
-            audioEnabled = initAudioEncoder(startLoop = false)
+            audioEnabled = slowMotionFactor == 1 && initAudioEncoder(startLoop = false)
             startDrains()
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to prepare video recording before start", e)
@@ -309,6 +408,7 @@ class VideoRecorder(
     fun stopRecording() {
         if (!isRecording || stopRequested) return
         stopRequested = true
+        clearAudioMeter()
         val completion = finishCallback
         scope.launch {
             var publishedUri: Uri? = null
@@ -338,6 +438,7 @@ class VideoRecorder(
     fun forceStop() {
         if (!isRecording || stopRequested) return
         stopRequested = true
+        clearAudioMeter()
         val completion = finishCallback
         scope.launch {
             errorCallback?.invoke("Recording stopped unexpectedly")
@@ -353,6 +454,7 @@ class VideoRecorder(
             activePauseStartTimeUs = nowUs
         }
         isPaused = true
+        clearAudioMeter()
         synchronized(realtimeFrameLock) { pendingSnapshot = null }
         renderer?.pauseStabilization()
         PLog.d(TAG, "Video recording paused")
@@ -377,7 +479,7 @@ class VideoRecorder(
 
     internal fun requestFrameSnapshot(onCaptured: (VideoFrameSnapshot) -> Unit): Boolean =
         synchronized(realtimeFrameLock) {
-            if (!isRecording || isPaused || stopRequested || pendingSnapshot != null) {
+            if (!isRecording || isPaused || stopRequested || slowMotionFactor > 1 || renderer == null || pendingSnapshot != null) {
                 return@synchronized false
             }
             pendingSnapshot = onCaptured
@@ -391,7 +493,7 @@ class VideoRecorder(
     private fun initializeRealtimeRenderer(isFrameOpticallyInverted: (Long) -> Boolean) {
         val encoderSurface = inputSurface ?: throw IllegalStateException("Video encoder input surface is not prepared")
         val encoderColorConfig = preparedEncoderColorConfig ?: VideoEncoderColorConfig.sdrDisplay()
-        val realtimeRenderer = RealtimeVideoRenderer(
+        fun create(input: PersistentOesVideoInput?) = RealtimeVideoRenderer(
             context = context,
             cameraInputSize = requestedCameraInputSize,
             encoderOutputSize = requestedSize,
@@ -410,12 +512,24 @@ class VideoRecorder(
             enhancedStabilizationStrength = requestedEnhancedStabilizationStrength,
             enhancedStabilizationLookahead = requestedEnhancedStabilizationLookahead,
             isFrameOpticallyInverted = isFrameOpticallyInverted,
+            persistentOesInput = input,
+            hlg10Input = requestedDynamicRangeSource == VideoDynamicRangeSource.HLG10_10BIT,
         )
-        renderer = realtimeRenderer
-        realtimeRenderer.initialize(
-            encoderSurface = encoderSurface,
-            onFrameAvailable = ::onRealtimeFrameAvailable,
-        )
+        val persistent = persistentInput?.takeIf {
+            requestedInputMode == VideoInputMode.OES && it.cameraId == requestedCameraId &&
+                it.inputSize == requestedCameraInputSize &&
+                it.is10BitConfig == encoderColorConfig.prefer10BitInputSurface
+        }
+        try {
+            renderer = create(persistent)
+            renderer?.initialize(encoderSurface, ::onRealtimeFrameAvailable)
+        } catch (e: VideoEglSurfaceException) {
+            if (persistent == null) throw e
+            PLog.w(TAG, "Persistent OES encoder window rejected, using independent input: ${e.message}")
+            renderer?.release()
+            renderer = create(null)
+            renderer?.initialize(encoderSurface, ::onRealtimeFrameAvailable)
+        }
         PLog.d(
             TAG,
             "Realtime video renderer initialized: ${requestedSize.width}x${requestedSize.height} @ ${requestedFps}fps"
@@ -424,7 +538,7 @@ class VideoRecorder(
 
     private fun onRealtimeFrameAvailable() {
         synchronized(realtimeFrameLock) {
-            if (!isRecording || stopRequested || isPaused) return
+            if (!isRecording || !cameraInputStarted || stopRequested || isPaused) return
             enqueueRealtimeFrameLocked()
         }
     }
@@ -444,63 +558,100 @@ class VideoRecorder(
 
     private fun prepareVideoEncoder() {
         if (videoEncoder != null && inputSurface != null) return
-        val width = requestedSize.width
-        val height = requestedSize.height
-        val videoBitrate = (requestedBitrateMbps * 1_000_000).coerceIn(2_000_000, 300_000_000)
-
-        videoEncoder = MediaCodec.createEncoderByType(requestedCodecMime).apply {
-            val capabilities = codecInfo.getCapabilitiesForType(requestedCodecMime)
-            val isCbrSupported = capabilities.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true
-            val bitrateMode = if (isCbrSupported) {
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-            } else {
-                PLog.w(TAG, "CBR bitrate mode not supported, falling back to VBR")
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-            }
-            val resolvedColorConfig = resolveVideoEncoderColorConfig(codecInfo, requestedCodecMime, requestedColorConfig)
-            preparedEncoderColorConfig = resolvedColorConfig
-            val format = MediaFormat.createVideoFormat(requestedCodecMime, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, requestedFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL)
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                resolvedColorConfig.applyTo(this)
-            }
+        val selected = VideoEncoderSelector.selectEncoder(
+            requestedCodecMime, requestedSize.width, requestedSize.height, requestedFps,
+            !forceEightBitEncoder && requestedColorConfig.logProfile.isEnabled && !requestedColorConfig.hasActiveLut,
+            requireHardwareRate = slowMotionFactor > 1,
+        )
+        val named = selected?.let { info ->
+            runCatching { MediaCodec.createByCodecName(info.name) }.onFailure {
+                PLog.w(TAG, "Cannot create video encoder ${info.name}: ${it.message}")
+            }.getOrNull()
+        }
+        if (named != null) {
             try {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                inputSurface = createInputSurface()
-                start()
+                configureVideoEncoder(named, safeOnly = false)
+                return
             } catch (e: Exception) {
-                PLog.e(TAG, "Failed to start video encoder with primary config: ${e.message}")
-                if (isCbrSupported) {
-                    PLog.i(TAG, "Retrying with VBR as fallback...")
-                    format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                    reset()
-                    configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    inputSurface = createInputSurface()
-                    start()
-                } else {
-                    throw e
+                runCatching { named.release() }
+                PLog.w(TAG, "Video encoder ${selected.name} failed, trying platform default: ${e.message}")
+            }
+        }
+        val fallback = MediaCodec.createEncoderByType(requestedCodecMime)
+        try {
+            configureVideoEncoder(fallback, safeOnly = named != null)
+        } catch (e: Exception) {
+            runCatching { fallback.release() }
+            throw e
+        }
+    }
+
+    private fun configureVideoEncoder(codec: MediaCodec, safeOnly: Boolean) {
+        val capabilities = codec.codecInfo.getCapabilitiesForType(requestedCodecMime)
+        if (slowMotionFactor > 1) {
+            check(VideoEncoderSelector.supportsHardwareRate(
+                codec.codecInfo, capabilities, requestedSize.width, requestedSize.height, requestedFps,
+            )) { "Video encoder cannot sustain the requested high-speed input" }
+        }
+        val vbr = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        val cbr = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        val supportedVbr = vbr.takeIf { capabilities.encoderCapabilities?.isBitrateModeSupported(vbr) == true }
+        val initialMode = if (requestedBitrateMode == VideoBitrateMode.CBR &&
+            capabilities.encoderCapabilities?.isBitrateModeSupported(cbr) == true
+        ) cbr else supportedVbr
+        val color = resolveVideoEncoderColorConfig(codec.codecInfo, requestedCodecMime, requestedColorConfig)
+        val safeColor = if (color.pipeline == VideoEncodedColorPipeline.HDR_HLG10) {
+            VideoEncoderColorConfig.sdrDisplay("hlg10-encoder-fallback")
+        } else {
+            color.copy(codecProfile = null, prefer10BitInputSurface = false)
+        }
+        val fallbackMode = if (initialMode == cbr) supportedVbr else null
+        val attempts = if (safeOnly || forceEightBitEncoder) listOf(null to safeColor) else
+            listOf(initialMode to color, fallbackMode to color, fallbackMode to safeColor).distinct()
+        for ((index, attempt) in attempts.withIndex()) {
+            val (mode, outputColor) = attempt
+            val format = MediaFormat.createVideoFormat(requestedCodecMime, requestedSize.width, requestedSize.height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, (requestedBitrateMbps * 1_000_000).coerceIn(2_000_000, 300_000_000))
+                setInteger(MediaFormat.KEY_FRAME_RATE, playbackFps)
+                if (slowMotionFactor > 1) {
+                    setInteger(MediaFormat.KEY_CAPTURE_RATE, requestedFps)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, requestedFps)
                 }
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSeconds)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                mode?.let { setInteger(MediaFormat.KEY_BITRATE_MODE, it) }
+                outputColor.applyTo(this)
             }
-            PLog.i(
-                TAG,
-                "Prepared video encoder: mime=$requestedCodecMime, bitrateMode=${if (bitrateMode == 2) "CBR" else "VBR"}, " +
-                    "colorPipeline=${resolvedColorConfig.pipeline}, colorStandard=${resolvedColorConfig.colorStandard}, " +
-                    "colorTransfer=${resolvedColorConfig.colorTransfer}, colorRange=${resolvedColorConfig.colorRange}, " +
-                    "codecProfile=${resolvedColorConfig.codecProfile}, prefer10BitSurface=${resolvedColorConfig.prefer10BitInputSurface}, " +
-                    "request=${requestedColorConfig.logProfile.name}, hasLut=${requestedColorConfig.hasActiveLut}"
-            )
-            if (requestedColorConfig.logProfile.isEnabled && resolvedColorConfig.codecProfile == null) {
-                PLog.w(
-                    TAG,
-                    "Selected codec does not expose a 10-bit profile for ${requestedColorConfig.logProfile.name}. " +
-                        "Recording will continue, but encoded Log compatibility may be reduced."
-                )
+            var surface: Surface? = null
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface = codec.createInputSurface()
+                codec.start()
+            } catch (e: Exception) {
+                surface?.release()
+                if (index == attempts.lastIndex) throw e
+                PLog.w(TAG, "Video encoder attempt ${index + 1} failed: ${e.message}")
+                codec.reset()
+                continue
             }
+            // Publish only the configuration accepted by the codec, including its actual bit depth.
+            inputSurface = surface
+            preparedEncoderColorConfig = outputColor
+            videoEncoder = codec
+            val bitrateMode = when (mode) {
+                cbr -> "CBR"
+                vbr -> "VBR"
+                else -> "default"
+            }
+            PLog.i(TAG, "Prepared video encoder: ${codec.name}, hardware=${codec.codecInfo.isHardwareAccelerated}, " +
+                "bitrateMode=$bitrateMode, iFrameInterval=$iFrameIntervalSeconds, " +
+                "codecProfile=${outputColor.codecProfile}, pipeline=${outputColor.pipeline}")
+            if (outputColor != color || requestedColorConfig.logProfile.isEnabled &&
+                !requestedColorConfig.hasActiveLut && !outputColor.prefer10BitInputSurface
+            ) PLog.w(TAG, "Video encoder using an 8-bit input for ${requestedColorConfig.logProfile}")
+            return
         }
     }
 
@@ -519,17 +670,31 @@ class VideoRecorder(
             }
             activeAudioConfig = preparedAudioRecord.config
 
-            audioEncoder = MediaCodec.createEncoderByType(AUDIO_MIME).apply {
+            val codec = MediaCodec.createEncoderByType(AUDIO_MIME)
+            audioEncoder = codec
+            val bitrateRange = codec.codecInfo.getCapabilitiesForType(AUDIO_MIME).audioCapabilities?.bitrateRange
+            val defaultBitrate = VideoAudioBitratePreset.STANDARD_192K.bitrateBps(
+                activeAudioConfig.channelCount == AUDIO_STEREO_CHANNEL_COUNT,
+            )
+            val bitrates = listOf(activeAudioConfig.bitrate, defaultBitrate)
+                .map { bitrateRange?.clamp(it) ?: it }.distinct()
+            for ((index, bitrate) in bitrates.withIndex()) {
                 val format = MediaFormat.createAudioFormat(
-                    AUDIO_MIME,
-                    AUDIO_SAMPLE_RATE,
-                    activeAudioConfig.channelCount
+                    AUDIO_MIME, AUDIO_SAMPLE_RATE, activeAudioConfig.channelCount,
                 ).apply {
-                    setInteger(MediaFormat.KEY_BIT_RATE, activeAudioConfig.bitrate)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 }
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
+                try {
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec.start()
+                    activeAudioConfig = activeAudioConfig.copy(bitrate = bitrate)
+                    break
+                } catch (e: Exception) {
+                    if (index == bitrates.lastIndex) throw e
+                    PLog.w(TAG, "AAC bitrate $bitrate rejected: ${e.message}")
+                    codec.reset()
+                }
             }
 
             PLog.i(
@@ -598,7 +763,7 @@ class VideoRecorder(
         return AudioCaptureConfig(
             channelMask = AudioFormat.CHANNEL_IN_STEREO,
             channelCount = AUDIO_STEREO_CHANNEL_COUNT,
-            bitrate = AUDIO_STEREO_BITRATE,
+            bitrate = requestedAudioBitrate.stereoBitrateBps,
             label = "stereo"
         )
     }
@@ -607,7 +772,7 @@ class VideoRecorder(
         return AudioCaptureConfig(
             channelMask = AudioFormat.CHANNEL_IN_MONO,
             channelCount = AUDIO_MONO_CHANNEL_COUNT,
-            bitrate = AUDIO_MONO_BITRATE,
+            bitrate = requestedAudioBitrate.monoBitrateBps,
             label = "mono"
         )
     }
@@ -647,7 +812,7 @@ class VideoRecorder(
     private fun startAudioLoop() {
         val recorder = audioRecord ?: return
         val encoder = audioEncoder ?: return
-        audioRecordJob = scope.launch {
+        audioRecordJob = scope.launch(audioRecordDispatcher) {
             try {
                 if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                     audioFallbackStartTimeNs = SystemClock.elapsedRealtimeNanos()
@@ -658,11 +823,21 @@ class VideoRecorder(
                 return@launch
             }
             val buffer = ByteArray(4096)
+            val meter = VideoAudioMeter(activeAudioConfig.channelCount == AUDIO_STEREO_CHANNEL_COUNT)
             recordingLoop@ while (isRecording && !stopRequested) {
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read <= 0) continue
                 val frameAlignedRead = read - (read % audioBytesPerFrame())
                 if (frameAlignedRead <= 0) continue
+                if (isPaused || stopRequested) {
+                    meter.reset()
+                } else {
+                    meter.sample(buffer, frameAlignedRead, SystemClock.elapsedRealtime())?.let { state ->
+                        synchronized(audioMeterLock) {
+                            if (!isPaused && !stopRequested) _audioMeterState.value = state
+                        }
+                    }
+                }
 
                 val bytesPerFrame = audioBytesPerFrame()
                 val frameCount = frameAlignedRead / bytesPerFrame
@@ -694,11 +869,16 @@ class VideoRecorder(
                     }
                 }
             }
+            clearAudioMeter()
             try {
                 recorder.stop()
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun clearAudioMeter() = synchronized(audioMeterLock) {
+        _audioMeterState.value = VideoAudioMeterState.SILENT
     }
 
     private fun queueAudioPcm(
@@ -920,7 +1100,7 @@ class VideoRecorder(
             // Ordinary FIFO leases were captured before stop and must be drained. EIS
             // notifications are wake-ups: consuming them after stop can select newer frames
             // still being produced for preview and accidentally extend the recording.
-            if (!isRecording || isPaused || (stopRequested && (requestedEnhancedStabilization || requestedInputMode == VideoInputMode.OES))) {
+            if (!isRecording || isPaused || (stopRequested && requestedEnhancedStabilization)) {
                 yuvFrame?.close()
                 continue
             }
@@ -954,7 +1134,7 @@ class VideoRecorder(
                 val presentationTimeNs = yuvFrame.use { frame ->
                     videoRenderer.renderLatestFrame(
                         mapPresentationTimeNs = ::mapCameraTimestampToBoottimeNs,
-                        yuvImage = frame?.image,
+                        yuvImage = frame,
                         onSnapshot = snapshotCallback,
                     )
                 } ?: continue
@@ -1016,7 +1196,7 @@ class VideoRecorder(
     }
 
     private fun startDrains() {
-        videoDrainJob = scope.launch {
+        videoDrainJob = scope.launch(Dispatchers.IO) {
             val bufferInfo = MediaCodec.BufferInfo()
             while (isActive) {
                 if (!drainVideoEncoderOnce(bufferInfo)) {
@@ -1026,7 +1206,7 @@ class VideoRecorder(
         }
 
         if (audioEnabled) {
-            audioDrainJob = scope.launch {
+            audioDrainJob = scope.launch(Dispatchers.IO) {
                 val bufferInfo = MediaCodec.BufferInfo()
                 while (isActive) {
                     if (!drainAudioEncoderOnce(bufferInfo)) {
@@ -1095,6 +1275,11 @@ class VideoRecorder(
                     return false
                 }
                 if (outputBuffer != null && bufferInfo.size > 0) {
+                    if (isVideo && slowMotionFactor > 1 &&
+                        bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                    ) {
+                        establishTimelineOrigin(bufferInfo.presentationTimeUs)
+                    }
                     writeSample(
                         isVideo = isVideo,
                         buffer = outputBuffer,
@@ -1219,6 +1404,8 @@ class VideoRecorder(
         } else {
             lastMuxedAudioPresentationTimeUs
         }
+        // On API 30+ the encoder's Surface source applies captureRate / frameRate to video PTS.
+        // Both its first sample and later samples already share the expanded playback timeline.
         val sanitizedPresentationTimeUs = if (lastPresentationTimeUs == Long.MIN_VALUE) {
             normalizedSourceTimeUs.coerceAtLeast(0L)
         } else {
@@ -1377,11 +1564,15 @@ class VideoRecorder(
     }
 
     private suspend fun releaseCaptureResources() {
+        clearAudioMeter()
         videoDrainJob?.cancel()
         audioDrainJob?.cancel()
         audioRecordJob?.cancel()
+        // Unblock the capture thread before joining if this is an error or forced shutdown.
+        runCatching { audioRecord?.stop() }
         videoDrainJob?.join()
         audioDrainJob?.join()
+        audioRecordJob?.join()
         videoDrainJob = null
         audioDrainJob = null
         audioRecordJob = null
@@ -1392,6 +1583,7 @@ class VideoRecorder(
             } catch (_: Exception) {
             }
             renderer = null
+            if (releasePersistentAfterStop) releasePersistentInputOnRenderThread()
             inputSurface?.release()
             inputSurface = null
             synchronized(videoCodecLock) {
@@ -1547,8 +1739,10 @@ class VideoRecorder(
                 cleanup()
             }
         }
+        releasePersistentOesInput()
         scope.cancel()
         renderDispatcher.close()
+        audioRecordDispatcher.close()
     }
 }
 

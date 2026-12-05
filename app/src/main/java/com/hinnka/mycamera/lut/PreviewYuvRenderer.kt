@@ -2,20 +2,20 @@ package com.hinnka.mycamera.lut
 
 import android.hardware.DataSpace
 import android.media.Image
-import android.opengl.EGL14
-import android.opengl.EGL15
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLES31
 import android.opengl.Matrix
 import android.os.Build
 import com.hinnka.mycamera.processor.GlesHardwareBufferImage
+import com.hinnka.mycamera.stabilization.StabilizationImageReader.AcquiredImage
 import com.hinnka.mycamera.utils.PLog
+import java.util.ArrayDeque
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Converts one YUV_420_888 preview image into an RGBA8 texture with the image's own YCbCr matrix
+ * Converts one YUV_420_888 preview image into an RGBA texture with the image's own YCbCr matrix
  * and range, in the MGC output layout (buffer row 0 at the top framebuffer row).
  *
  * HardwareBuffer EGLImage raw YCbCr sampling and CPU plane upload use the same explicit matrix
@@ -23,7 +23,11 @@ import java.nio.ByteOrder
  * Shared by ordinary preview and EIS; stabilization operates only on this converter's RGB output.
  * Readers retain their default usage: GPU_SAMPLED_IMAGE caused swapped Cb/Cr on Xiaomi 11.
  */
-internal class PreviewYuvRenderer(private val tag: String, private val timing: VideoRenderTiming? = null) {
+internal class PreviewYuvRenderer(
+    private val tag: String,
+    private val timing: VideoRenderTiming? = null,
+    private val maxInFlight: Int = 2,
+) {
     private enum class Path { RAW_YUV, PLANES }
 
     private var y2yProgram: Program? = null
@@ -32,7 +36,19 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
     private var importDisabled = false
     private var activePath: Path? = null
 
-    private var externalTextureId = 0
+    private class PendingImport(
+        val lease: AcquiredImage,
+        val handle: Long,
+        val slot: Int,
+        val fence: GlSamplingFence,
+    )
+
+    // A slot may be rebound only after its previous GPU consumer has completed.
+    private val externalTextures = IntArray(maxInFlight + 1)
+    private val occupiedSlots = BooleanArray(externalTextures.size)
+    private val pending = ArrayDeque<PendingImport>(maxInFlight)
+    private var importDrawVerified = false
+    private var outputFormat = GlColorTargetFormat.RGBA8
     private val planeTextureIds = IntArray(3)
     private val planeWidths = IntArray(3)
     private var planeHeight = 0
@@ -45,14 +61,21 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
     private val conversion = FloatArray(9)
     private val offset = FloatArray(3)
 
-    /** Borrows [image] through GPU sampling completion; the caller retains ownership. */
-    fun render(image: Image, width: Int = image.width, height: Int = image.height): Int {
+    /** Holds an independent lease until the GPU finishes reading the imported camera buffer. */
+    fun render(
+        acquired: AcquiredImage,
+        width: Int = acquired.width,
+        height: Int = acquired.height,
+        targetFormat: GlColorTargetFormat = GlColorTargetFormat.RGBA8,
+    ): Int {
         try {
+            reclaimCompletedImports()
+            val image = acquired.image
             if (image.width <= 0 || image.height <= 0) return 0
             require(width > 0 && height > 0)
-            if (!ensureTarget(width, height)) return 0
+            if (!ensureTarget(width, height, targetFormat)) return 0
             resolveConversion(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) image.dataSpace else 0)
-            val drawn = (!importDisabled && drawImported(image)) || drawPlanes(image)
+            val drawn = (!importDisabled && drawImported(acquired)) || drawPlanes(image)
             return if (drawn) outputTextureId else 0
         } catch (error: IllegalStateException) {
             // The reader may be torn down while a frame is still queued for the GL thread.
@@ -61,34 +84,105 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         }
     }
 
-    private fun drawImported(image: Image): Boolean {
+    private fun drawImported(acquired: AcquiredImage): Boolean {
         val rawYuv = yuvTargetSupported ?: queryYuvTarget().also { yuvTargetSupported = it }
         if (!rawYuv) return disableImport("GL_EXT_YUV_target unavailable")
-        val buffer = image.hardwareBuffer ?: return disableImport("Image has no HardwareBuffer")
+        if (pending.size >= maxInFlight) reclaimOldest()
+        val slot = occupiedSlots.indexOfFirst { !it }
+        val buffer = acquired.image.hardwareBuffer ?: return disableImport("Image has no HardwareBuffer")
         val handle = timing.cpu("yuv.import") { buffer.use { GlesHardwareBufferImage.create(it) } }
         if (handle == 0L) return disableImport("EGLImage import failed")
+        var retained: AcquiredImage? = null
+        var submitted = false
+        var handedOff = false
         try {
-            if (externalTextureId == 0) externalTextureId = GlUtils.createOESTexture()
-            if (!timing.cpu("yuv.bind") { GlesHardwareBufferImage.bind(handle, externalTextureId) }) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            val firstUse = externalTextures[slot] == 0
+            if (firstUse) externalTextures[slot] = GlUtils.createOESTexture()
+            val texture = externalTextures[slot]
+            val checkDraw = !importDrawVerified || GlUtils.glDebugCheckEnabled
+            if (!timing.cpu("yuv.bind") { GlesHardwareBufferImage.bind(handle, texture, firstUse || checkDraw) }) {
                 return disableImport("EGLImage bind failed")
             }
             val program = y2yProgram ?: buildProgram(Y2Y_FRAGMENT_SHADER)?.also { y2yProgram = it }
                 ?: return disableImport("External program unavailable")
+            val lease = acquired.retain()
+            retained = lease
             timing.gpu("yuv.draw") {
                 beginDraw(program)
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTextureId)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
                 GLES30.glUniform1i(program.samplers[0], 0)
+                submitted = true
                 drawQuad(program)
             }
-            // The camera recycles the buffer once the Image is closed; sampling must complete first.
-            timing.cpu("yuv.wait") { awaitGpu() }
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
             endDraw()
+            val fence = GlSamplingFence.insertWithoutFlush()
+            if (fence.needsWait) {
+                pending.addLast(PendingImport(lease, handle, slot, fence))
+                occupiedSlots[slot] = true
+                handedOff = true
+            } else {
+                fence.close() // Fence creation already finished the queue synchronously.
+                submitted = false
+            }
+            if (checkDraw) {
+                val error = GLES30.glGetError()
+                if (error != GLES30.GL_NO_ERROR) return disableImport("External draw failed: $error")
+                importDrawVerified = true
+            }
             reportPath(Path.RAW_YUV)
             return true
         } finally {
-            timing.cpu("yuv.release") { GlesHardwareBufferImage.destroy(handle) }
+            if (!handedOff) {
+                if (submitted) GLES30.glFinish()
+                GlesHardwareBufferImage.destroy(handle)
+                retained?.close()
+            }
+        }
+    }
+
+    private fun reclaimCompletedImports() {
+        while (pending.isNotEmpty()) {
+            val signaled = try {
+                pending.first.fence.isSignaled()
+            } catch (e: IllegalStateException) {
+                // await() drained this GL context before raising the failed fence status.
+                PLog.w(tag, "YUV fence poll completed with an EGL error: ${e.message}")
+                true
+            }
+            if (!signaled) return
+            releaseImport(pending.removeFirst(), contextLost = false)
+        }
+    }
+
+    private fun reclaimOldest() {
+        val oldest = pending.removeFirst()
+        try {
+            oldest.fence.await()
+        } finally {
+            releaseImport(oldest, contextLost = false)
+        }
+    }
+
+    private fun releaseImport(item: PendingImport, contextLost: Boolean) {
+        try {
+            if (contextLost) item.fence.abandonAfterContextLoss() else item.fence.close()
+            GlesHardwareBufferImage.destroy(item.handle, contextLost)
+        } finally {
+            occupiedSlots[item.slot] = false
+            item.lease.close()
+        }
+    }
+
+    fun drainPendingImports() {
+        while (pending.isNotEmpty()) {
+            try {
+                reclaimOldest()
+            } catch (e: IllegalStateException) {
+                PLog.w(tag, "YUV fence drain failed after finishing the GL queue: ${e.message}")
+            }
         }
     }
 
@@ -189,8 +283,8 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         offset[2] = 128f / 255f
     }
 
-    private fun ensureTarget(width: Int, height: Int): Boolean {
-        if (outputTextureId != 0 && outputWidth == width && outputHeight == height) return true
+    private fun ensureTarget(width: Int, height: Int, targetFormat: GlColorTargetFormat): Boolean {
+        if (outputTextureId != 0 && outputWidth == width && outputHeight == height && outputFormat == targetFormat) return true
         releaseTarget()
         if (quadBufferId == 0) {
             val quad = ByteBuffer.allocateDirect(QUAD.size * 4).order(ByteOrder.nativeOrder())
@@ -202,7 +296,7 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, QUAD.size * 4, quad, GLES30.GL_STATIC_DRAW)
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         }
-        outputTextureId = createTexture(width, height, GLES30.GL_RGBA8, GLES30.GL_RGBA)
+        outputTextureId = createTexture(width, height, targetFormat.internalFormat)
         val framebuffers = IntArray(1)
         GLES30.glGenFramebuffers(1, framebuffers, 0)
         outputFramebufferId = framebuffers[0]
@@ -216,11 +310,13 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         )
         val complete = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        if (!complete) {
+        val allocationError = GLES30.glGetError()
+        if (!complete || allocationError != GLES30.GL_NO_ERROR) {
             PLog.e(tag, "Cannot allocate preview YUV output ${width}x$height")
             releaseTarget()
             return false
         }
+        outputFormat = targetFormat
         outputWidth = width
         outputHeight = height
         return true
@@ -231,7 +327,7 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         releasePlaneTextures()
         for (index in 0..2) {
             val textureHeight = if (index == 0) height else chromaHeight
-            planeTextureIds[index] = createTexture(widths[index], textureHeight, GLES30.GL_R8, GLES30.GL_RED)
+            planeTextureIds[index] = createTexture(widths[index], textureHeight, GLES30.GL_R8)
             planeWidths[index] = widths[index]
         }
         planeHeight = height
@@ -255,7 +351,7 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         return true
     }
 
-    private fun createTexture(width: Int, height: Int, internalFormat: Int, format: Int): Int {
+    private fun createTexture(width: Int, height: Int, internalFormat: Int): Int {
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ids[0])
@@ -263,29 +359,9 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, internalFormat, width, height)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         return ids[0]
-    }
-
-    /** EGL fence before the Image returns to Camera2; glFinish only when no fence can be created. */
-    private fun awaitGpu() {
-        val display = EGL14.eglGetCurrentDisplay()
-        val fence = if (display == EGL14.EGL_NO_DISPLAY) {
-            EGL15.EGL_NO_SYNC
-        } else {
-            EGL15.eglCreateSync(display, EGL15.EGL_SYNC_FENCE, longArrayOf(EGL14.EGL_NONE.toLong()), 0)
-        }
-        if (fence == EGL15.EGL_NO_SYNC) {
-            GLES30.glFinish()
-            return
-        }
-        try {
-            val result = EGL15.eglClientWaitSync(display, fence, EGL15.EGL_SYNC_FLUSH_COMMANDS_BIT, EGL15.EGL_FOREVER)
-            if (result != EGL15.EGL_CONDITION_SATISFIED) GLES30.glFinish()
-        } finally {
-            EGL15.eglDestroySync(display, fence)
-        }
     }
 
     private fun queryYuvTarget(): Boolean {
@@ -353,9 +429,10 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
 
     /** Must run on the GL thread with the owning context current. */
     fun release() {
+        drainPendingImports()
         releaseTarget()
         releasePlaneTextures()
-        if (externalTextureId != 0) GlUtils.deleteTexture(externalTextureId)
+        externalTextures.filter { it != 0 }.forEach(GlUtils::deleteTexture)
         if (quadBufferId != 0) GLES30.glDeleteBuffers(1, intArrayOf(quadBufferId), 0)
         listOfNotNull(y2yProgram, planeProgram).forEach { GLES30.glDeleteProgram(it.id) }
         resetAfterContextLoss()
@@ -368,7 +445,9 @@ internal class PreviewYuvRenderer(private val tag: String, private val timing: V
         planeProgram = null
         yuvTargetSupported = null
         activePath = null
-        externalTextureId = 0
+        while (pending.isNotEmpty()) releaseImport(pending.removeFirst(), contextLost = true)
+        externalTextures.fill(0)
+        importDrawVerified = false
         planeTextureIds.fill(0)
         planeWidths.fill(0)
         planeHeight = 0

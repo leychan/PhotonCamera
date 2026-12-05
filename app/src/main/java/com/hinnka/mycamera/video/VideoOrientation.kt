@@ -10,3 +10,14 @@ internal fun resolveSurfaceTextureVideoOrientationDegrees(
 ): Int {
     return Math.floorMod(deviceRotationDegrees + calibrationOffsetDegrees, 360)
 }
+
+/** Camera2 writes sensor-native frames directly to the high-speed encoder surface. */
+internal fun resolveSensorNativeVideoOrientationDegrees(
+    sensorOrientationDegrees: Int,
+    deviceRotationDegrees: Int,
+    isFrontFacing: Boolean,
+    calibrationOffsetDegrees: Int,
+): Int {
+    val signedRotation = if (isFrontFacing) -deviceRotationDegrees else deviceRotationDegrees
+    return Math.floorMod(sensorOrientationDegrees + signedRotation + calibrationOffsetDegrees, 360)
+}
