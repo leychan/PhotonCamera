@@ -264,6 +264,10 @@ internal object RawHdrSidecarStore {
             rawHncsRenderIntent.name, rawHncsFilmCurveMode.name,
             RawPhotonHdrMetadata.read(customProperties), RawPhotonHdrMetadata.readFinalShortGain(customProperties),
             spectralFilmStock, spectralFilmPrint, spectralFilmParameters, fotufilmDocument,
+        ) + listOfNotNull(
+            mgcTuning?.photonSensorSizeGroup?.name,
+            mgcTuning?.imagingTuningJson,
+            mgcTuning?.sharpenAttenuationScale,
         )
         val values = buildString {
             for (field in fields) {

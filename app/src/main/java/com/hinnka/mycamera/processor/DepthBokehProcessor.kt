@@ -2,12 +2,13 @@ package com.hinnka.mycamera.processor
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import com.hinnka.mycamera.gallery.GalleryManager
-import com.hinnka.mycamera.ml.DepthModelManager
+import com.hinnka.mycamera.ml.DepthModel
 import com.hinnka.mycamera.ml.RelativeDepthMap
 import com.hinnka.mycamera.ml.RelativeDepthMapFile
 import com.hinnka.mycamera.ml.SharedDepthEstimator
-import com.hinnka.mycamera.ml.SharedSubjectMaskEstimator
+import com.hinnka.mycamera.ml.SharedPortraitMatteEstimator
 import com.hinnka.mycamera.utils.PLog
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,12 +29,15 @@ class DepthBokehProcessor(context: Context) {
 
     /**
      * Applies optical-grade computational bokeh to the high-res image.
-     * 
+     *
      * @param originalImage The high resolution RGB image (e.g. 12MP).
-     * @param focusPoint The normalized coordinates (0.0 - 1.0) where the user focused.
-     * @param aperture The simulated aperture value (e.g., 1.4 for heavy blur, 16.0 for none).
+     * @param focusX The horizontal focus coordinate, normalized to the image.
+     * @param focusY The vertical focus coordinate, normalized to the image. Focus is selected
+     * from the detected portrait or the depth map when either coordinate is missing.
+     * @param aperture The simulated f-number. Lower values increase blur.
      * @param bokehStyle The optical point-spread profile used for defocused highlights.
-     * @return A new Bitmap with the bokeh applied.
+     * @param depthModel The depth model selected for this photo.
+     * @return The rendered bitmap, or the input if bokeh is disabled or unavailable.
      */
     suspend fun applyHighQualityBokeh(
         context: Context,
@@ -43,18 +47,20 @@ class DepthBokehProcessor(context: Context) {
         focusY: Float?,
         aperture: Float,
         bokehStyle: BokehStyle = BokehStyle.DEFAULT,
+        depthModel: DepthModel = DepthModel.DEPTH_ANYTHING_V3,
     ): Bitmap = mutex.withLock {
-        if (aperture > 16.0f || aperture <= 0f) {
+        if (!aperture.isFinite() || aperture > 16.0f || aperture <= 0f) {
             return originalImage
         }
 
+        val startedAt = SystemClock.elapsedRealtime()
         var depthMap: RelativeDepthMap? = null
         val floatDepthFile = photoId?.let {
-            GalleryManager.getFloatDepthFile(context, it).takeIf { file -> file.parentFile?.isDirectory == true }
+            GalleryManager.getFloatDepthFile(context, it, depthModel).takeIf { file -> file.parentFile?.isDirectory == true }
         }
         if (floatDepthFile != null && floatDepthFile.exists()) {
             depthMap = try {
-                RelativeDepthMapFile.read(floatDepthFile, DepthModelManager.OFFICIAL_MODEL_ID)
+                RelativeDepthMapFile.read(floatDepthFile, depthModel.modelId)
             } catch (error: Exception) {
                 // Another depth model's or format's cache: replace it with this model's depth.
                 PLog.w(TAG, "Discarding depth cache: ${error.message}")
@@ -63,53 +69,43 @@ class DepthBokehProcessor(context: Context) {
             }
         }
 
+        val depthFromCache = depthMap != null
         if (depthMap == null) {
-            depthMap = SharedDepthEstimator.estimateDepth(appContext, originalImage)
+            depthMap = SharedDepthEstimator.estimateDepth(appContext, originalImage, depthModel)
 
             if (depthMap != null && floatDepthFile != null) {
                 try {
-                    RelativeDepthMapFile.write(floatDepthFile, depthMap, DepthModelManager.OFFICIAL_MODEL_ID)
+                    RelativeDepthMapFile.write(floatDepthFile, depthMap, depthModel.modelId)
                 } catch (error: Exception) {
                     PLog.w(TAG, "Unable to write floating-point depth cache", error)
                 }
             }
         }
 
-        var result: Bitmap? = null
-        if (depthMap != null) {
-            val subjectMask = SharedSubjectMaskEstimator.estimateMask(appContext, originalImage, depthMap)
-            if (subjectMask == null) {
-                PLog.e(TAG, "U2NetP subject mask unavailable; bokeh was not applied")
-                return@withLock originalImage
-            }
-            val resolvedFocusX = focusX ?: 0.5f
-            val resolvedFocusY = focusY ?: 0.5f
-            val focusMask = subjectMask.sample(resolvedFocusX, resolvedFocusY)
-            val preparedDepth = DepthBokehDepthPreprocessor.prepare(
-                depthMap,
-                resolvedFocusX,
-                resolvedFocusY,
-                subjectMask,
-            )
-            PLog.d(
-                TAG,
-                "Prepared bokeh depth: inverted=${preparedDepth.inverted} focusDepth=${preparedDepth.focusDepth} focusMask=$focusMask normalScore=${preparedDepth.normalScore} invertedScore=${preparedDepth.invertedScore}"
-            )
-            val bokehResult = processor.applyBokeh(
-                originalImage,
-                preparedDepth.depthMap,
-                subjectMask,
-                preparedDepth.focusDepth,
-                resolvedFocusX,
-                resolvedFocusY,
-                aperture,
-                bokehStyle,
-                focusOnSubject = focusMask >= 0.5f,
-            )
-            result = bokehResult
+        val baseDepth = depthMap ?: return@withLock originalImage
+        val depthReadyAt = SystemClock.elapsedRealtime()
+        val detection = DepthBokehSubject.detectWithPrior(baseDepth)
+        val matte = SharedPortraitMatteEstimator.estimateMask(appContext, originalImage, detection.coarsePrior)
+        val portrait = matte?.let {
+            val fallbackDisparity = (detection.range.minDisparity + detection.range.maxDisparity) * 0.5f
+            PortraitBokehDepth.fromMatte(baseDepth, it, fallbackDisparity)
         }
-
-        return result ?: originalImage
+        val renderStartedAt = SystemClock.elapsedRealtime()
+        val result = processor.applyBokeh(
+            originalImage,
+            baseDepth,
+            focusX,
+            focusY,
+            aperture,
+            bokehStyle,
+            automaticSubject = detection.focusRange,
+            portrait = portrait,
+        )
+        val finishedAt = SystemClock.elapsedRealtime()
+        PLog.d(TAG, "Lens blur pipeline: model=$depthModel depthCache=$depthFromCache " +
+            "depth=${depthReadyAt - startedAt}ms subjectAndMatte=${renderStartedAt - depthReadyAt}ms " +
+            "renderAndRelease=${finishedAt - renderStartedAt}ms total=${finishedAt - startedAt}ms")
+        result ?: originalImage
     }
 
     fun close() = Unit

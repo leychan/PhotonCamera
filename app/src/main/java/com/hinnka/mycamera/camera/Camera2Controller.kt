@@ -29,6 +29,8 @@ import android.util.Size
 import android.view.Surface
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
+import com.hinnka.mycamera.data.RawTuningConfiguration
+import com.hinnka.mycamera.data.RawTuningOverride
 import com.hinnka.mycamera.raw.RawEnginePreviewSource
 import com.hinnka.mycamera.raw.RawCameraCalibration
 import com.hinnka.mycamera.raw.RawCfaCorrection
@@ -8645,10 +8647,26 @@ class Camera2Controller(private val context: Context) {
         )
     }
 
-    fun setUltraHighResolutionFrameCount(frameCount: Int) {
-        _state.update {
-            it.copy(ultraHighResolutionFrameCount = MultiFrameConfig.normalizeUltraHighResolutionFrameCount(frameCount))
-        }
+    internal fun setRawTuningFrameCounts(configuration: RawTuningConfiguration) {
+        _state.update { it.withRawTuningFrameCounts(configuration) }
+    }
+
+    private fun CameraState.withRawTuningFrameCounts(configuration: RawTuningConfiguration): CameraState {
+        val common = configuration.settingsForLens(null)
+        val bundledLenses = RawTuningConfiguration.bundled.lenses
+        val scopeKeys = bundledLenses.keys + configuration.lenses.keys
+        fun effectiveFrameCount(key: String, field: (RawTuningOverride) -> Int?): Int? =
+            configuration.lenses[key]?.let(field) ?: bundledLenses[key]?.let(field)
+        return copy(
+            hdrPlusFrameCount = common.hdrPlusFrameCount,
+            ultraHighResolutionFrameCount = common.ultraHighResolutionFrameCount,
+            hdrPlusFrameCountsByCameraId = scopeKeys.mapNotNull { key ->
+                effectiveFrameCount(key, RawTuningOverride::hdrPlusFrameCount)?.let { key to it }
+            }.toMap(),
+            ultraHighResolutionFrameCountsByCameraId = scopeKeys.mapNotNull { key ->
+                effectiveFrameCount(key, RawTuningOverride::ultraHighResolutionFrameCount)?.let { key to it }
+            }.toMap(),
+        )
     }
 
     fun setHdrPlusMergeMode(mode: MgcRawMaxMode) {
@@ -8657,17 +8675,6 @@ class Camera2Controller(private val context: Context) {
             hdrPlusMergeMode = mode,
             hdrPlusBracketExposureEnabled = currentState.hdrPlusBracketExposureEnabled &&
                 mode.supportsBracketExposure,
-        )
-    }
-
-    fun setHdrPlusFrameCount(frameCount: Int) {
-        val currentState = _state.value
-        _state.value = _state.value.copy(
-            hdrPlusFrameCount = MultiFrameConfig.normalizeHdrPlusFrameCount(
-                frameCount,
-                bracketExposureEnabled = currentState.hdrPlusMergeMode.supportsBracketExposure &&
-                    currentState.hdrPlusBracketExposureEnabled,
-            ),
         )
     }
 
@@ -8680,10 +8687,6 @@ class Camera2Controller(private val context: Context) {
         val bracketExposureEnabled = enabled && currentState.hdrPlusMergeMode.supportsBracketExposure
         _state.value = currentState.copy(
             hdrPlusBracketExposureEnabled = bracketExposureEnabled,
-            hdrPlusFrameCount = MultiFrameConfig.normalizeHdrPlusFrameCount(
-                currentState.hdrPlusFrameCount,
-                bracketExposureEnabled = bracketExposureEnabled,
-            ),
         )
     }
 
@@ -8912,20 +8915,31 @@ class Camera2Controller(private val context: Context) {
     /**
      * 拍照
      */
-    fun capture(onAccepted: ((Long) -> Unit)? = null) {
+    internal fun capture(
+        cameraId: String,
+        rawTuningConfiguration: RawTuningConfiguration,
+        onAccepted: ((Long) -> Unit)? = null,
+    ) {
         val shutterElapsedNs = SystemClock.elapsedRealtimeNanos()
         val handler = cameraHandler
         if (handler != null && Looper.myLooper() != handler.looper) {
             handler.post {
-                captureAt(shutterElapsedNs, onAccepted)
+                captureAt(shutterElapsedNs, cameraId, rawTuningConfiguration, onAccepted)
             }
             return
         }
-        captureAt(shutterElapsedNs, onAccepted)
+        captureAt(shutterElapsedNs, cameraId, rawTuningConfiguration, onAccepted)
     }
 
-    private fun captureAt(shutterElapsedNs: Long, onAccepted: ((Long) -> Unit)?) {
-        val state = _state.value
+    private fun captureAt(
+        shutterElapsedNs: Long,
+        cameraId: String,
+        rawTuningConfiguration: RawTuningConfiguration,
+        onAccepted: ((Long) -> Unit)?,
+    ) {
+        val currentState = _state.value
+        if (currentState.currentCameraId != cameraId) return
+        val state = currentState.withRawTuningFrameCounts(rawTuningConfiguration)
         if (state.captureMode != CaptureMode.PHOTO) return
         if (state.ultraHighResolutionEnabled != (ultraHighResolutionAttempt != null)) return
         ultraHighResolutionAttempt?.let { attempt ->
@@ -9020,7 +9034,7 @@ class Camera2Controller(private val context: Context) {
             )
             // 只有在【自动曝光 + 单次闪光】时才使用预闪流程
             // 手动曝光模式下，AE_PRECAPTURE_TRIGGER 不生效（因为 AE_MODE=OFF），直接拍照
-            val currentState = if (shot.ultraHighResolutionAttempt != null) shot.state else _state.value
+            val currentState = if (isRawCaptureReader(reader)) shot.state else _state.value
             if (currentState.requiresMultiFrameCaptureSequence) {
                 burstGyroRecorder.start(cameraHandler)
             }
@@ -9738,7 +9752,7 @@ class Camera2Controller(private val context: Context) {
             val isRawCapture = isRawCaptureReader(reader)
             val shot = activePhotoCapture ?: error("Missing photo capture reservation")
             val isRawZslTopUp = shot.cachedFrameCount > 0
-            val currentState = if (isRawZslTopUp || shot.ultraHighResolutionAttempt != null) {
+            val currentState = if (isRawCapture) {
                 shot.state
             } else {
                 stillFlashCaptureState ?: shot.state

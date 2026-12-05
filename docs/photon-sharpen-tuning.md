@@ -1,9 +1,8 @@
 # Photon 锐化参数表
 
-锐化使用 `PhotonCoreImagingTuning.active.sharpen`。Photon 与 AGC 清晰明亮主镜头在
-[PhotonCoreImagingTuning.kt](../app/src/main/java/com/hinnka/mycamera/processor/PhotonCoreImagingTuning.kt)
-分别维护锐化响应，使用相同的参考帧线性 SNR 节点 **4 / 8 / 16 / 32 / 48 / 64** 和内核绝对对比度坐标。
-RAWmax 锐化的参考 SNR 采用参考帧的标准 Camera2 噪声模型，缺失时回退 Pixel 8 Pro 档案。
+RAWmax 的默认配置使用原始第一套 Sabre 锐化响应。参考帧锐化 SNR 与合并使用同一个专业模式噪声模型，
+缺省使用 AGC 48 号 `LGV50_IMX363`。锐化沿用参考帧线性 SNR
+节点 **4 / 8 / 16 / 32 / 48 / 64** 和内核绝对对比度坐标。[成像配置](photon-core-imaging-tuning.md)
 
 用户输出倍率在 `RawOutputPass` 中执行：原生融合 → 原生降噪 → 低频颜色处理 →
 GuidedUpsample（含锐化）恢复原生网格 → Lanczos-3 放大并裁切／旋转。
@@ -25,29 +24,49 @@ LinearRaw DNG 保存原生分辨率。相册 `customProperties.rawDisplayOutputS
 RAW 黑边裁切始终以原生像素计。分块按整张输出图的网格采样，Lanczos 支持区额外保留
 3 个原生像素。HDR 采用相同的放大后 SDR 色彩和同坐标的平滑增益。
 
+## 配置曲线
+
+从 `imaging.sharpen.fine`、`middle` 和 `coarse` 分别调节细、中、粗频段。每个频段用参考帧 SNR `"2"`、`"8"` 和 `"16"` 作为源节点。
+
+| 字段 | 曲线坐标 |
+| --- | --- |
+| `low_contrast_input` | 首个可调锚点的输入对比度 |
+| `low_contrast_gain` | 首个可调锚点的输出与输入之比 |
+| `main_contrast_gain` | 输入对比度为 0.02 时的输出与输入之比 |
+| `high_contrast_gain` | 输入对比度为 0.03 时的输出与输入之比 |
+
+从原点开始，三个锚点的输出值都由输入值乘以对应增益得到。锚点间线性连接，超过 0.03 后保持最后一个锚点的对比度增量，响应斜率为 1。增益 1 使该锚点的输出等于输入。增益小于 1 时压低对比度，大于 1 时增强对比度。对比度增量是输出减输入，允许为负，配置检查确保输出对比度在滑杆范围内保持非负。
+
+默认细频在参考帧 SNR 2 的配置片段位于 `imaging` 下。
+
+```jsonc
+{
+  "sharpen": {
+    "fine": {
+      "2": {
+        "low_contrast_input": 0.006,
+        "low_contrast_gain": 1.25,
+        "main_contrast_gain": 2.5,
+        "high_contrast_gain": 2.0
+      }
+    }
+  }
+}
+```
+
+之前的 `contrast_delta_by_reference_snr` 密集曲线仍可导入。导出通常写出生效的可读源曲线，并保留旧文件手工填写的有效密集数组及其响应。
+
 ## 共用对比度坐标
 
-`photonSharpenContrastKnots` 记录相邻亮度差绝对值的横坐标。三个频段取未抽取金字塔中的亮度差。
-每个 SNR 节点的 `band0ContrastDelta`、`band1ContrastDelta` 和 `band2ContrastDelta` 按共用坐标存储**输出对比度相对输入的增量**。
-增量为零时保持本频段对比度，正值增强，负值抑制。同一横坐标的数值可直接比较。
+GPU 使用 **4 / 8 / 16 / 32 / 48 / 64** 六个参考帧 SNR 节点。每个频段的 18 个对比度增量对应 `photonSharpenContrastKnots` 中的固定输入坐标。
 
-重算时在原曲线上先作 SNR 插值，同时插值横纵坐标，然后在六个新节点采样。共同横坐标包含这批采样曲线的所有折点。
-AGC 的前两频段 0.34375 倍增量和第三频段零增量已折进数据。共同横坐标包含 AGC Sabre 的 0.02 和 0.03，
-也包含既有 Photon 曲线的 1 和 2。SNR 节点间对固定横坐标的增量作线性插值。低于 SNR 4 和高于 SNR 64 的值取最近节点。
+共用输入坐标为 `0, 0.0001, 0.0002, 0.0005, 0.001, 0.0015, 0.00433333, 0.008, 0.0088, 0.01, 0.014, 0.02, 0.024, 0.03, 1, 1.405, 2, 3`。
 
-Photon 的细频段对比度门限、强边缘增益上限以及中粗频段响应根据本地 20 帧素材调校。参考 SNR 4 和 8 时，分别采用全响应的 25% 和 50%。
-
-| 输入对比度 | SNR | 频段 | Photon 增量 | AGC 增量 |
-| ---: | ---: | --- | ---: | ---: |
-| 0.01 | 4 | band0 | 0.002787 | 0.005143 |
-| 0.01 | 8 | band0 | 0.005573 | 0.007069 |
-| 0.01 | 16 | band0 | 0.011147 | 0.035234 |
-| 0.02 | 16 | band0 | 0.006347 | 0.070469 |
-| 0.02 | 16 | band1 | 0.004203 | −0.006488 |
+默认配置和 LMv2 p1 示例先插值源曲线的横纵坐标，再把输出相对输入的增量采样到同一张 GPU 表。LMv2 的分频锐化量已经计入源曲线。以主摄参考 SNR 16、输入对比度 0.02 为例，默认三频增量约为 `+0.084 / +0.022 / +0.008`，LMv2 为 `+0.022656 / -0.007873 / 0`。
 
 ## 曲线应用
 
-`MgcSharpenCurveBuilder` 在 SNR 节点间插值三个频段的对比度增量，再乘用户滑杆。
+`MgcSharpenCurveBuilder` 在 GPU 表的 SNR 节点间线性插值三个频段的对比度增量，再乘用户滑杆。低于 SNR 4 和高于 SNR 64 时取最近节点。
 独立锐化与 GuidedUpsample 使用同一内核，根据绝对对比度在固定横坐标间插值增量。
 超过最后一个横坐标时继续使用该处的增量，输出曲线的尾段斜率为 1。
 

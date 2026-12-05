@@ -12,6 +12,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.FileObserver
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.graphics.createBitmap
@@ -20,6 +21,7 @@ import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.CaptureInfo
 import com.hinnka.mycamera.camera.HdrBracketConfig
 import com.hinnka.mycamera.camera.MultiFrameConfig
+import com.hinnka.mycamera.camera.associatedMetadataCameraId
 import com.hinnka.mycamera.data.ContentRepository
 import com.hinnka.mycamera.data.CustomImportManager
 import com.hinnka.mycamera.gallery.db.GalleryMediaStore
@@ -35,6 +37,7 @@ import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
 import com.hinnka.mycamera.lut.ChromaDenoiseDefaults
 import com.hinnka.mycamera.lut.applyEffectsToVideoFile
 import com.hinnka.mycamera.lut.isVideoTransformerExportSupported
+import com.hinnka.mycamera.ml.DepthModel
 import com.hinnka.mycamera.model.SafeImage
 import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.processor.GpuBayerSource
@@ -43,7 +46,8 @@ import com.hinnka.mycamera.processor.GpuLinearRgbStorage
 import com.hinnka.mycamera.processor.MgcSpatialOutputMode
 import com.hinnka.mycamera.processor.MgcMergeMethod
 import com.hinnka.mycamera.processor.MultiFrameStacker
-import com.hinnka.mycamera.processor.PhotonCoreImagingTuning
+import com.hinnka.mycamera.processor.PhotonImagingProfile
+import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.processor.RawBurstCapture
 import com.hinnka.mycamera.raw.RawNoiseProfileManager
 import com.hinnka.mycamera.processor.RawStackBufferLayout
@@ -67,6 +71,7 @@ import com.hinnka.mycamera.raw.RawDemosaicProcessor
 import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
+import com.hinnka.mycamera.raw.SingleImageDenoiseTuning
 import com.hinnka.mycamera.raw.DngNoiseProfile
 import com.hinnka.mycamera.raw.RawMgcTuningSnr
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
@@ -142,7 +147,12 @@ object GalleryManager {
     private const val AI_DENOISE_FILE = "ai_denoise.jpg"
     private const val THUMBNAIL_FILE = "thumbnail.jpg"
     private const val BOKEH_FILE = "bokeh.jpg"
+    private const val DEPTH_PRO_BOKEH_FILE = "bokeh-depth-pro-2.jpg"
+    private const val EDIT_BOKEH_FILE = "bokeh-edit.jpg"
+    private const val EDIT_DEPTH_PRO_BOKEH_FILE = "bokeh-edit-depth-pro-2.jpg"
+    private const val EXTERNAL_BOKEH_EDIT_CACHE = "external-bokeh-edits"
     private const val DEPTH_CACHE_FILE = "depthmap.phdp"
+    private const val DEPTH_PRO_2_CACHE_FILE = "depthmap-depth-pro-2.phdp"
     /** 8-bit depth PNG of versions before the float cache; never read any more. */
     private const val LEGACY_DEPTH_CACHE_FILE = "depthmap.png"
     private const val DETAIL_HDR_FILE = "detail_hdr.jpg"
@@ -291,10 +301,8 @@ object GalleryManager {
         val tempDngFile = File(photoDir, "temp_mgc.dng")
         val rawSharpening = preferences?.rawMaxSharpening
             ?: RawSharpeningDefaults.DEFAULT_STRENGTH
-        val rawNoiseReduction = preferences?.rawMaxNoiseReduction
-            ?: RawDenoiseDefaults.RAW_MAX_LUMA_STRENGTH
-        val rawChromaNoiseReduction = preferences?.rawMaxChromaNoiseReduction
-            ?: RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH
+        val rawNoiseReduction = SingleImageDenoiseTuning.DEFAULT_LUMA_STRENGTH
+        val rawChromaNoiseReduction = SingleImageDenoiseTuning.DEFAULT_CHROMA_STRENGTH
 
         try {
             sourceDngFile.copyTo(tempDngFile, overwrite = true)
@@ -850,9 +858,17 @@ object GalleryManager {
         return File(getPhotoDir(context, photoId), AI_DENOISE_FILE)
     }
 
-    fun getFloatDepthFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), DEPTH_CACHE_FILE)
-    }
+    fun getFloatDepthFile(
+        context: Context,
+        photoId: String,
+        model: DepthModel = DepthModel.DEPTH_ANYTHING_V3,
+    ): File = File(
+        getPhotoDir(context, photoId),
+        when (model) {
+            DepthModel.DEPTH_ANYTHING_V3 -> DEPTH_CACHE_FILE
+            DepthModel.APPLE_DEPTH_PRO_2 -> DEPTH_PRO_2_CACHE_FILE
+        },
+    )
 
     /**
      * Removes every photo's former 8-bit depth cache and each float depth cache for which
@@ -873,8 +889,103 @@ object GalleryManager {
         return File(getPhotoDir(context, photoId), THUMBNAIL_FILE)
     }
 
-    fun getBokehFile(context: Context, photoId: String): File {
-        return File(getPhotoDir(context, photoId), BOKEH_FILE)
+    private fun getBokehFile(context: Context, photoId: String, depthModel: DepthModel): File {
+        val name = when (depthModel) {
+            DepthModel.DEPTH_ANYTHING_V3 -> BOKEH_FILE
+            DepthModel.APPLE_DEPTH_PRO_2 -> DEPTH_PRO_BOKEH_FILE
+        }
+        return File(getPhotoDir(context, photoId), name)
+    }
+
+    private fun getEditBokehFile(context: Context, photoId: String, depthModel: DepthModel): File {
+        val photoDir = getPhotoDir(context, photoId)
+        val directory = if (photoDir.isDirectory) photoDir
+            else File(context.cacheDir, EXTERNAL_BOKEH_EDIT_CACHE).resolve(photoId)
+        val name = when (depthModel) {
+            DepthModel.DEPTH_ANYTHING_V3 -> EDIT_BOKEH_FILE
+            DepthModel.APPLE_DEPTH_PRO_2 -> EDIT_DEPTH_PRO_BOKEH_FILE
+        }
+        return File(directory, name)
+    }
+
+    private fun bokehSettingsKey(metadata: MediaMetadata): String = with(metadata) {
+        "photon-bokeh-v1|${bokehDepthModel.persistedName}|${computationalAperture?.toBits()}|" +
+            "${BokehStyle.fromPersistedName(computationalBokehStyle).persistedName}|" +
+            "${focusPointX?.toBits()}|${focusPointY?.toBits()}|$hasAiDenoisedBase"
+    }
+
+    private val MediaMetadata.usesAutomaticBokehFocus: Boolean
+        get() = focusPointX?.isFinite() != true || focusPointY?.isFinite() != true
+
+    private fun bokehRenderKey(metadata: MediaMetadata, includeFocusVersion: Boolean = true): String = buildString {
+        append(bokehSettingsKey(metadata))
+        val model = metadata.bokehDepthModel
+        if (model == DepthModel.APPLE_DEPTH_PRO_2) append('|').append(model.modelId)
+        if (includeFocusVersion && metadata.usesAutomaticBokehFocus) append("|auto-v2")
+    }
+
+    private fun readBokehRenderKey(file: File): String? = try {
+        ExifInterface(file).getAttribute(ExifInterface.TAG_USER_COMMENT)
+    } catch (_: IOException) {
+        null
+    }
+
+    internal fun getCachedBokehFile(
+        context: Context,
+        photoId: String,
+        metadata: MediaMetadata,
+        includeEdit: Boolean = false,
+        requireCurrentRender: Boolean = false,
+    ): File? {
+        if ((metadata.computationalAperture ?: 0f) <= 0f) return null
+        val key = bokehRenderKey(metadata)
+        val original = getOriginalImageFile(context, photoId)
+        val source = if (metadata.hasAiDenoisedBase) {
+            getAiDenoiseFile(context, photoId).takeIf { it.isFile } ?: original
+        } else original
+        val sourceModifiedAt = source?.lastModified() ?: 0L
+        if (includeEdit) {
+            val edit = getEditBokehFile(context, photoId, metadata.bokehDepthModel)
+            if (edit.isFile && edit.lastModified() >= sourceModifiedAt && readBokehRenderKey(edit) == key) return edit
+        }
+        val committed = getBokehFile(context, photoId, metadata.bokehDepthModel)
+        if (!committed.isFile || committed.lastModified() < sourceModifiedAt) return null
+        val committedKey = readBokehRenderKey(committed)
+        if (committedKey == key) return committed
+        // Rows written before model selection can still use their original DA3 rendition.
+        val legacyDa3 = committedKey == null && metadata.computationalDepthModel == null &&
+            (!requireCurrentRender || !metadata.usesAutomaticBokehFocus)
+        if (legacyDa3) return committed
+        if (requireCurrentRender) return null
+        // Keep committed JPEGs readable after model and automatic focus updates.
+        val legacyDepthPro2 = metadata.bokehDepthModel == DepthModel.APPLE_DEPTH_PRO_2 &&
+            committedKey == bokehSettingsKey(metadata)
+        val legacyFocus = metadata.usesAutomaticBokehFocus &&
+            committedKey == bokehRenderKey(metadata, includeFocusVersion = false)
+        return committed.takeIf { legacyDepthPro2 || legacyFocus }
+    }
+
+    internal fun denoiseSourceName(file: File): String = when (file.name) {
+        EDIT_BOKEH_FILE, EDIT_DEPTH_PRO_BOKEH_FILE, DEPTH_PRO_BOKEH_FILE -> BOKEH_FILE
+        else -> file.name
+    }
+
+    internal fun deleteBokehFiles(context: Context, photoId: String) {
+        DepthModel.entries.forEach { model -> getBokehFile(context, photoId, model).delete() }
+        deleteEditBokehFile(context, photoId)
+    }
+
+    internal fun deleteEditBokehFile(context: Context, photoId: String) {
+        DepthModel.entries.forEach { model -> getEditBokehFile(context, photoId, model).delete() }
+        File(context.cacheDir, EXTERNAL_BOKEH_EDIT_CACHE).resolve(photoId).delete()
+    }
+
+    internal fun publishEditBokehFile(context: Context, photoId: String, metadata: MediaMetadata): Boolean {
+        val editFile = getEditBokehFile(context, photoId, metadata.bokehDepthModel)
+        if (getCachedBokehFile(context, photoId, metadata, includeEdit = true) != editFile) return false
+        val committed = getBokehFile(context, photoId, metadata.bokehDepthModel)
+        if (!editFile.renameTo(committed)) throw IOException("Failed to publish edited bokeh for $photoId")
+        return true
     }
 
     fun getDetailHdrFile(context: Context, photoId: String): File {
@@ -2912,17 +3023,39 @@ object GalleryManager {
         }
     }
 
-    suspend fun saveBokehPhoto(context: Context, photoId: String, bitmap: Bitmap) = withContext(Dispatchers.IO) {
-        val photoDir = getPhotoDir(context, photoId)
-        val bokehFile = File(photoDir, BOKEH_FILE)
+    suspend fun saveBokehPhoto(
+        context: Context,
+        photoId: String,
+        bitmap: Bitmap,
+        metadata: MediaMetadata,
+        forEdit: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val bokehFile = if (forEdit) getEditBokehFile(context, photoId, metadata.bokehDepthModel)
+            else getBokehFile(context, photoId, metadata.bokehDepthModel)
+        val directory = checkNotNull(bokehFile.parentFile)
+        if (forEdit && !directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+            throw IOException("Failed to create bokeh preview directory for $photoId")
+        }
         // Detail previews can read this file while capture post-processing continues.
-        val tempFile = File.createTempFile("bokeh_", ".jpg", photoDir)
+        val tempFile = File.createTempFile("bokeh_", ".jpg", directory)
         try {
+            val compressionStartedAt = SystemClock.elapsedRealtime()
             val written = FileOutputStream(tempFile).use { outputStream ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 95, outputStream)
             }
-            if (!written || !tempFile.renameTo(bokehFile)) {
+            if (!written) throw IOException("Failed to encode bokeh JPEG for $photoId")
+            val compressedAt = SystemClock.elapsedRealtime()
+            ExifInterface(tempFile).apply {
+                setAttribute(ExifInterface.TAG_USER_COMMENT, bokehRenderKey(metadata))
+                saveAttributes()
+            }
+            currentCoroutineContext().ensureActive()
+            if (!tempFile.renameTo(bokehFile)) {
                 throw IOException("Failed to publish bokeh JPEG for $photoId")
+            }
+            if (forEdit) {
+                PLog.d(TAG, "Bokeh edit cache written: model=${metadata.bokehDepthModel} photo=$photoId " +
+                    "jpeg=${compressedAt - compressionStartedAt}ms exifAndPublish=${SystemClock.elapsedRealtime() - compressedAt}ms")
             }
         } finally {
             tempFile.delete()
@@ -2934,14 +3067,16 @@ object GalleryManager {
         photoId: String,
         metadata: MediaMetadata,
         bitmap: Bitmap,
+        forEdit: Boolean = false,
     ): Bitmap {
         val aperture = metadata.computationalAperture ?: 0f
         if (aperture <= 0f) {
-            getBokehFile(context, photoId).takeIf { it.exists() }?.delete()
+            deleteBokehFiles(context, photoId)
             return bitmap
         }
         val focusPointX = metadata.focusPointX
         val focusPointY = metadata.focusPointY
+        val renderStartedAt = SystemClock.elapsedRealtime()
         val bokeh = ContentRepository.getInstance(context).depthBokehProcessor.applyHighQualityBokeh(
             context,
             photoId,
@@ -2950,8 +3085,21 @@ object GalleryManager {
             focusPointY,
             aperture,
             BokehStyle.fromPersistedName(metadata.computationalBokehStyle),
+            depthModel = metadata.bokehDepthModel,
         )
-        if (!metadata.usesSystemCaptureStorage) saveBokehPhoto(context, photoId, bokeh)
+        if (forEdit) {
+            PLog.d(TAG, "Bokeh edit render finished: model=${metadata.bokehDepthModel} photo=$photoId " +
+                "render=${SystemClock.elapsedRealtime() - renderStartedAt}ms output=${bokeh !== bitmap}")
+        }
+        if (bokeh === bitmap) return bitmap
+        try {
+            if (!metadata.usesSystemCaptureStorage) {
+                saveBokehPhoto(context, photoId, bokeh, metadata, forEdit)
+            }
+        } catch (error: Throwable) {
+            if (bokeh !== bitmap) bokeh.recycle()
+            throw error
+        }
         return bokeh
     }
 
@@ -2994,11 +3142,17 @@ object GalleryManager {
         }
     }
 
-    suspend fun generateBokehPhoto(context: Context, photoId: String, metadata: MediaMetadata, bitmap: Bitmap) {
-        val bokeh = renderAndSaveBokehPhoto(context, photoId, metadata, bitmap)
-        if (bokeh !== bitmap && !bokeh.isRecycled) {
-            bokeh.recycle()
-        }
+    suspend fun generateBokehPhoto(
+        context: Context,
+        photoId: String,
+        metadata: MediaMetadata,
+        bitmap: Bitmap,
+        forEdit: Boolean = false,
+    ): Boolean {
+        val bokeh = renderAndSaveBokehPhoto(context, photoId, metadata, bitmap, forEdit)
+        if (bokeh === bitmap) return false
+        if (!bokeh.isRecycled) bokeh.recycle()
+        return true
     }
 
     suspend fun saveYuvPhoto(
@@ -3145,6 +3299,8 @@ object GalleryManager {
         captureExposureCompensationEv: Float = 0f,
         exportDngWithRawExport: Boolean = false,
         useDynamicWhiteLevel: Boolean = false,
+        rawNoiseProfileId: String? = null,
+        imagingTuningJson: String? = null,
     ) = withContext(Dispatchers.IO + DngCaptureDiagnostics.context(photoId)) {
         val diagnostics = DngCaptureDiagnostics.currentContext()
         rawDngWriteSlots.acquire()
@@ -3224,10 +3380,16 @@ object GalleryManager {
                 userCrop = null,
                 metadataDefaultCrop = blackBorderDefaultCrop,
             )
+            val captureProperties = RawDigitalZoomResampling.resolveCaptureProperties(
+                metadata.customProperties, physicalRawCrop, metadata.rawBlackBorderCrop,
+            )
             var updatedMetadata: MediaMetadata = metadata.copy(
                 cropRegion = null,
-                customProperties = RawDigitalZoomResampling.resolveCaptureProperties(
-                    metadata.customProperties, physicalRawCrop, metadata.rawBlackBorderCrop,
+                customProperties = if (imagingTuningJson == null) captureProperties else RawMgcTuningSnr.write(
+                    captureProperties,
+                    sharpen = null,
+                    denoise = null,
+                    imagingTuningJson = imagingTuningJson,
                 ),
             )
             val rawSharpening = updatedMetadata.sharpening
@@ -3346,7 +3508,11 @@ object GalleryManager {
                 }
             }
 
-            val jpegRenderSettings = resolveRawJpegRenderSettings(context, updatedMetadata)
+            val jpegRenderSettings = resolveRawJpegRenderSettings(
+                context,
+                updatedMetadata,
+                capturedNoiseProfileId = rawNoiseProfileId,
+            )
             val needsExportHdrReference = updatedMetadata.manualHdrEffectEnabled && willExportPhoto && !isLivePhotoRequested
             suspend fun renderPersistedDng() = processor.processForHdrSources(
                 context,
@@ -3702,6 +3868,8 @@ object GalleryManager {
         captureExposureCompensationEv: Float = 0f,
         exportDngWithRawExport: Boolean = false,
         useDynamicWhiteLevel: Boolean = false,
+        rawNoiseProfileId: String? = null,
+        imagingTuningJson: String? = null,
     ) {
         // 根据图像格式处理
         when (val format = image.format) {
@@ -3741,6 +3909,8 @@ object GalleryManager {
                     captureExposureCompensationEv = captureExposureCompensationEv,
                     exportDngWithRawExport = exportDngWithRawExport,
                     useDynamicWhiteLevel = useDynamicWhiteLevel,
+                    rawNoiseProfileId = rawNoiseProfileId,
+                    imagingTuningJson = imagingTuningJson,
                 )
             }
 
@@ -4296,6 +4466,9 @@ object GalleryManager {
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
         useDynamicWhiteLevel: Boolean = false,
         frameCaptureResultsByTimestamp: Map<Long, CaptureResult> = emptyMap(),
+        rawNoiseProfileId: String,
+        imagingTuning: PhotonImagingProfile,
+        imagingTuningJson: String,
     ) = withContext(Dispatchers.IO + DngCaptureDiagnostics.context(photoId)) {
         val diagnostics = DngCaptureDiagnostics.currentContext()
         rawDngWriteSlots.acquire()
@@ -4334,6 +4507,7 @@ object GalleryManager {
             val firstImageHeight = images[0].height
             val firstImageSourceFormat = images[0].sourceFormat
             DngCaptureDiagnostics.put("capture.cameraId", metadata.cameraId)
+            DngCaptureDiagnostics.put("capture.rawMetadataCameraId", characteristics.associatedMetadataCameraId())
             DngCaptureDiagnostics.put("capture.sourceSize", "${firstImageWidth}x$firstImageHeight")
             val configuredCfa = RawCfaCorrection.patternFromMode(metadata.rawCfaCorrectionMode)
 
@@ -4358,14 +4532,23 @@ object GalleryManager {
             ).let(physicalRawCrop::rebase).copy(
                 exposureCompensation = captureExposureCompensationEv,
             )
-            val imagingPreset = PhotonCoreImagingTuning.active
-            val fixedNoiseProfileId = imagingPreset.noiseModel.fixedCaptureNoiseProfileId
+            val measuredSensorSizeGroup = PhotonSensorSizeGroup.fromPhysicalSize(
+                widthMm = captureRawMetadata.sensorPhysicalWidthMm,
+                heightMm = captureRawMetadata.sensorPhysicalHeightMm,
+            )
+            val photonSensorSizeGroup = measuredSensorSizeGroup ?: PhotonSensorSizeGroup.LARGE
+            DngCaptureDiagnostics.put("capture.photonSensorSizeGroup", photonSensorSizeGroup.name)
+            DngCaptureDiagnostics.put("capture.photonSensorSizeGroupFallback", measuredSensorSizeGroup == null)
+            DngCaptureDiagnostics.put("capture.sensorPhysicalWidthMm", captureRawMetadata.sensorPhysicalWidthMm)
+            DngCaptureDiagnostics.put("capture.sensorPhysicalHeightMm", captureRawMetadata.sensorPhysicalHeightMm)
             val noiseProfileManager = ContentRepository.getInstance(context).rawNoiseProfileManager
             val noiseProfileSelection = noiseProfileManager.resolveSelection(
-                requestedId = fixedNoiseProfileId ?: resolveRawNoiseProfileId(context, metadata),
-                metadata = captureRawMetadata,
+                requestedId = rawNoiseProfileId,
             )
-            val rawMetadata = captureRawMetadata.withNoiseProfileSelection(noiseProfileSelection)
+            val rawMetadata = captureRawMetadata.withNoiseProfileSelection(noiseProfileSelection).copy(
+                photonSensorSizeGroup = photonSensorSizeGroup,
+                photonImagingTuning = imagingTuning,
+            )
             val captureRawDefaultCrop = physicalRawCrop.outputBounds
             val captureBlackBorderCrop =
                 RawDefaultCropOverride.resolveRawBlackBorderDefaultCrop(
@@ -4496,6 +4679,10 @@ object GalleryManager {
                 enableHdrFusion = rawMaxHdrFusionEnabled,
                 mergeMethod = rawMaxMergeMethod,
                 outputMode = rawMaxSpatialOutputMode,
+                photonSensorSizeGroup = photonSensorSizeGroup,
+                imagingTuningJson = imagingTuningJson,
+                cameraId = metadata.cameraId,
+                rawMetadataCameraId = characteristics.associatedMetadataCameraId(),
             )
             val rawStackResult = processor.runStackingOnGlContext {
                 MultiFrameStacker.processBurstRaw(
@@ -4507,7 +4694,6 @@ object GalleryManager {
                     whiteBalanceGains = rawMetadata.whiteBalanceGains,
                     cameraWhite = rawMetadata.cameraWhite,
                     noiseProfileSelection = noiseProfileSelection,
-                    sharpenReferenceNoiseProfile = noiseProfileManager.systemCamera2Selection,
                     lensShading = rawMetadata.lensShadingMap,
                     lensShadingWidth = rawMetadata.lensShadingMapWidth,
                     lensShadingHeight = rawMetadata.lensShadingMapHeight,
@@ -4518,6 +4704,7 @@ object GalleryManager {
                     gpuLinearRgbStorage = GpuLinearRgbStorage.RGBA16F,
                     enableHdrFusion = rawMaxHdrFusionEnabled,
                     mergeMethod = rawMaxMergeMethod,
+                    imagingTuning = imagingTuning,
                 )
             }
 
@@ -4605,6 +4792,7 @@ object GalleryManager {
                 mgcSharpenAttenuationScale =
                     finalStackResult.mgcSharpenAttenuationScale,
             )
+            val rawMaxDenoiseTuning = mergeOutputMetadata.resolvedPhotonImagingTuning.denoise.rawMax
             val configuredRawMaxLumaStrength = RawDenoiseDefaults.normalize(
                 metadata.rawDenoiseValue ?: RawDenoiseDefaults.RAW_MAX_LUMA_STRENGTH
             )
@@ -4613,7 +4801,8 @@ object GalleryManager {
                     ?: RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH
             )
             val defaultDenoiseRequested =
-                (configuredRawMaxLumaStrength > 0f || configuredRawMaxChromaStrength > 0f)
+                (configuredRawMaxLumaStrength * rawMaxDenoiseTuning.lumaStrengthScale > 0f ||
+                    configuredRawMaxChromaStrength * rawMaxDenoiseTuning.chromaStrengthScale > 0f)
             val defaultDenoiseMode = when {
                 !defaultDenoiseRequested ->
                     MgcSpatialGpuDenoiseMode.BYPASS_DEFAULT_DENOISE
@@ -4733,7 +4922,7 @@ object GalleryManager {
             val jpegRenderSettings = resolveRawJpegRenderSettings(
                 context,
                 stackedMetadata,
-                capturedNoiseProfileId = noiseProfileSelection.id.takeIf { fixedNoiseProfileId != null },
+                capturedNoiseProfileId = noiseProfileSelection.id,
             )
             val rawSharpening = updatedMetadata.sharpening
                 ?: RawSharpeningDefaults.normalize(sharpeningValue)
@@ -4830,6 +5019,9 @@ object GalleryManager {
                         ),
                         sharpen = finalStackResult.mgcSharpenTuningSnr,
                         denoise = finalStackResult.mgcDenoiseTuningSnr,
+                        photonSensorSizeGroup = photonSensorSizeGroup,
+                        imagingTuningJson = imagingTuningJson,
+                        sharpenAttenuationScale = finalStackResult.mgcSharpenAttenuationScale,
                     ),
                 )
                 val profileElapsedMs = System.currentTimeMillis() - profileStartMs
@@ -5646,6 +5838,9 @@ object GalleryManager {
         rawMaxMergeMethod: MgcMergeMethod = MgcMergeMethod.SPATIAL_BAYER,
         useDynamicWhiteLevel: Boolean = false,
         frameCaptureResultsByTimestamp: Map<Long, CaptureResult> = emptyMap(),
+        rawNoiseProfileId: String,
+        imagingTuning: PhotonImagingProfile,
+        imagingTuningJson: String,
     ) = withContext(Dispatchers.IO) {
         when (val format = images[0].format) {
             ImageFormat.YUV_420_888, ImageFormat.YCBCR_P010, ImageFormat.NV21 -> {
@@ -5696,6 +5891,9 @@ object GalleryManager {
                     rawMaxMergeMethod = rawMaxMergeMethod,
                     useDynamicWhiteLevel = useDynamicWhiteLevel,
                     frameCaptureResultsByTimestamp = frameCaptureResultsByTimestamp,
+                    rawNoiseProfileId = rawNoiseProfileId,
+                    imagingTuning = imagingTuning,
+                    imagingTuningJson = imagingTuningJson,
                 )
             }
 
@@ -6479,15 +6677,18 @@ object GalleryManager {
         photoId
     }
 
-    fun loadBitmap(context: Context, photoId: String, maxEdge: Int? = null, preserveHdr: Boolean = false): Bitmap? {
-        val bokehFile = getBokehFile(context, photoId)
-        if (bokehFile.exists()) {
-            return loadBitmap(context, Uri.fromFile(bokehFile), maxEdge, preserveHdr)
+    suspend fun loadBitmap(
+        context: Context,
+        photoId: String,
+        maxEdge: Int? = null,
+        preserveHdr: Boolean = false,
+        metadata: MediaMetadata? = null,
+    ): Bitmap? {
+        val resolvedMetadata = metadata ?: loadMetadata(context, photoId)
+        resolvedMetadata?.let { getCachedBokehFile(context, photoId, it) }?.let { bokehFile ->
+            loadBitmap(context, Uri.fromFile(bokehFile), maxEdge, preserveHdr)?.let { return it }
         }
-        val originalFile = getOriginalImageFile(context, photoId)
-        if (originalFile != null) {
-            return loadBitmap(context, Uri.fromFile(originalFile), maxEdge, preserveHdr)
-        }
+        loadOriginalBitmap(context, photoId, maxEdge, preserveHdr)?.let { return it }
         val thumbnailFile = getThumbnailFile(context, photoId)
         if (thumbnailFile.exists()) {
             return loadBitmap(context, Uri.fromFile(thumbnailFile), maxEdge, preserveHdr)
@@ -6525,11 +6726,10 @@ object GalleryManager {
                 val resolvedMetadata = metadata ?: loadMetadata(context, photoId) ?: return@withContext
                 if (resolvedMetadata.usesSystemCaptureStorage) return@withContext
                 // Use provided bitmap or load from disk if unavailable
-                val originalBitmap = inputBitmap?.let { 
-                    createScaledThumbnail(it, THUMBNAIL_MAX_EDGE) 
-                } ?: loadOriginalBitmap(context, photoId, maxEdge = THUMBNAIL_MAX_EDGE)
-                  ?: loadBitmap(context, photoId, maxEdge = THUMBNAIL_MAX_EDGE)
-                  ?: return@withContext
+                val originalBitmap = inputBitmap?.let {
+                    createScaledThumbnail(it, THUMBNAIL_MAX_EDGE)
+                } ?: loadBitmap(context, photoId, maxEdge = THUMBNAIL_MAX_EDGE, metadata = resolvedMetadata)
+                    ?: return@withContext
 
                 // 应用所有效果（LUT、虚化、裁切、边框等）到缩略图尺寸的位图
                 val thumbnailMetadata = resolvedMetadata.copy(

@@ -9,8 +9,8 @@ import java.io.File
 /**
  * A single-input, single-output FLOAT32 model compiled for the LiteRT GPU accelerator.
  *
- * The tensor contract (shape, layout, element type) is validated by the caller with the
- * plain interpreter before compiling; this class checks the element counts it exchanges.
+ * The caller establishes the tensor contract (shape, layout, element type) before
+ * compilation. This class checks the element counts it exchanges.
  * Instances are not thread-safe and must be created, run and closed on one thread.
  */
 internal class LiteRtGpuModel private constructor(
@@ -88,7 +88,7 @@ internal class LiteRtGpuModel private constructor(
          * [precision] is part of the compiled program, so callers must use a cache name
          * that is distinct per precision.
          */
-        private fun gpuOptions(
+        internal fun gpuOptions(
             cache: MlDelegateCache?,
             precision: CompiledModel.GpuOptions.Precision,
         ): CompiledModel.Options {

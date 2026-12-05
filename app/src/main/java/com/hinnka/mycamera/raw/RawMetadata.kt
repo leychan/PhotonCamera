@@ -10,6 +10,9 @@ import android.util.Log
 import android.util.Rational
 import com.hinnka.mycamera.camera.readMetadataOrNull
 import com.hinnka.mycamera.processor.CalibratedRawNoiseProfile
+import com.hinnka.mycamera.data.RawTuningConfiguration
+import com.hinnka.mycamera.processor.PhotonImagingProfile
+import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.processor.RawNoiseModel
 import com.hinnka.mycamera.processor.RawNoiseProfileSelection
 import com.hinnka.mycamera.utils.PLog
@@ -170,7 +173,7 @@ data class RawMetadata(
     /** CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE upper bound in nanoseconds. */
     val maxExposureTimeNs: Long = 0L,
     val aperture: Float = FALLBACK_APERTURE_F_NUMBER,
-    /** CameraCharacteristics sensor geometry used only for adaptive noise-model estimation. */
+    /** Physical sensor dimensions from CameraCharacteristics, in millimeters. */
     val sensorPhysicalWidthMm: Float = 0f,
     val sensorPhysicalHeightMm: Float = 0f,
     val sensorPixelArrayWidth: Int = 0,
@@ -201,7 +204,14 @@ data class RawMetadata(
     val faceRects: List<android.graphics.RectF> = emptyList(),
     /** DNG ColorimetricReference is not scene-referred. */
     val dngOutputReferred: Boolean = false,
+    /** RAWmax detail profile selected for the sensor that supplied this capture. */
+    val photonSensorSizeGroup: PhotonSensorSizeGroup? = null,
+    /** The imaging profile selected when this RAWmax capture began. */
+    val photonImagingTuning: PhotonImagingProfile? = null,
 ) {
+    internal val resolvedPhotonImagingTuning: PhotonImagingProfile
+        get() = photonImagingTuning ?: RawTuningConfiguration.bundled.imagingForLens(null, photonSensorSizeGroup).profile
+
     fun withNoiseProfileSelection(selection: RawNoiseProfileSelection): RawMetadata {
         val profile = when (selection) {
             is RawNoiseProfileSelection.Calibrated -> selection.profile
@@ -1247,6 +1257,7 @@ data class RawMetadata(
         if (mgcDenoiseTuningSnr != other.mgcDenoiseTuningSnr) return false
         if (mgcSharpenTuningSnr != other.mgcSharpenTuningSnr) return false
         if (mgcSharpenAttenuationScale != other.mgcSharpenAttenuationScale) return false
+        if (photonImagingTuning != other.photonImagingTuning) return false
         if (rotation != other.rotation) return false
 
         return true
@@ -1288,6 +1299,7 @@ data class RawMetadata(
         result = 31 * result + (mgcDenoiseTuningSnr?.hashCode() ?: 0)
         result = 31 * result + (mgcSharpenTuningSnr?.hashCode() ?: 0)
         result = 31 * result + (mgcSharpenAttenuationScale?.hashCode() ?: 0)
+        result = 31 * result + (photonImagingTuning?.hashCode() ?: 0)
         result = 31 * result + (rotation ?: 0)
         return result
     }

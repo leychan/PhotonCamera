@@ -217,12 +217,8 @@ internal object MgcGlesProgramCache {
             GlesMgcRawSabreShaders.copyAlpha to "mgc_sabre_copy_alpha",
             GlesMgcRawSabreShaders.dehomogenize to "mgc_sabre_dehomogenize",
             GlesMgcSabreResolveShaders.convertToInt to "mgc_sabre_resolve_convert_to_int",
-            GlesMgcGreenDemosaicShaders.greenBalance to "mgc_sabre_resolve_green_balance",
-            GlesMgcGreenDemosaicShaders.greenAtColor to "mgc_sabre_resolve_green_at_color",
+            GlesMgcGreenDemosaicShaders.sabreGreenAtColor to "mgc_sabre_resolve_green_at_color",
             GlesMgcSabreResolveShaders.resolveOutput to "mgc_sabre_resolve_output",
-            GlesMgcRawChromaReconstructionShaders.sabreQuads to "mgc_sabre_chroma_quads",
-            GlesMgcRawChromaReconstructionShaders.sabreHorizontal to "mgc_sabre_chroma_horizontal",
-            GlesMgcRawChromaReconstructionShaders.sabreVertical to "mgc_sabre_chroma_vertical",
         )
         for ((fragmentSource, name) in graphicsShaders) {
             runCatching {

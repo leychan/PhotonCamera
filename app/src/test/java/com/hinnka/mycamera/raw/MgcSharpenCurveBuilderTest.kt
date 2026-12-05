@@ -10,22 +10,22 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class MgcSharpenCurveBuilderTest {
+    private val tuning = PhotonCoreImagingTuning.defaultProfile.sharpen
 
     @Test
-    fun photonUsesItsOwnResponseAtSharedSnrNodes() {
-        val photon = PhotonCoreImagingTuning.currentApp.sharpen
-        assertEquals(photonDetailSnrNodes, photon.nodes.map { it.snr })
-        val low = MgcSharpenCurveBuilder.build(4f, photon)
-        val high = MgcSharpenCurveBuilder.build(16f, photon)
-        assertEquals(.0005f, output(high, 0, .0005f), 0f)
-        assertEquals(.01f + .01114665f, output(high, 0, .01f), 1e-7f)
-        assertEquals(.01f + .25f * .01114665f, output(low, 0, .01f), 1e-7f)
-        assertEquals(1f, output(high, 0, 1f), 0f)
+    fun nativeSharpenUsesItsResponsesAtSharedSnrNodes() {
+        assertEquals(photonDetailSnrNodes, tuning.nodes.map { it.snr })
+        for (node in tuning.nodes) {
+            val expected = FloatArray(3 * photonSharpenContrastKnots.size) { index ->
+                node[index % 3][index / 3]
+            }
+            val actual = MgcSharpenCurveBuilder.build(node.snr, tuning)
+            assertArrayEquals(expected, actual.contrastDeltas, 0f)
+        }
     }
 
     @Test
     fun snrInterpolationBlendsResponsesAtFixedContrastKnots() {
-        val tuning = PhotonCoreImagingTuning.currentApp.sharpen
         val selected = MgcSharpenCurveBuilder.build(12f, tuning)
         val lower = MgcSharpenCurveBuilder.build(8f, tuning)
         val upper = MgcSharpenCurveBuilder.build(16f, tuning)
@@ -38,7 +38,6 @@ class MgcSharpenCurveBuilderTest {
 
     @Test
     fun editingEffectiveContrastDeltaChangesOnlyItsSharedKnotAndBand() {
-        val tuning = PhotonCoreImagingTuning.currentApp.sharpen
         val anchor = tuning.nodes.first()
         val changedKnot = photonSharpenContrastKnots.indexOf(.02f)
         val deltas = anchor.band0ContrastDelta.toMutableList().apply { this[changedKnot] = .002f }
@@ -52,7 +51,6 @@ class MgcSharpenCurveBuilderTest {
     @Test
     fun invalidLocalTuningIsRejectedRatherThanSilentlyClamped() {
         assertThrows(IllegalArgumentException::class.java) { PhotonSharpenTuning(emptyList()) }
-        val tuning = PhotonCoreImagingTuning.currentApp.sharpen
         val anchor = tuning.nodes.first()
         assertThrows(IllegalArgumentException::class.java) { PhotonSharpenTuning(listOf(anchor, anchor)) }
         assertThrows(IllegalArgumentException::class.java) { MgcSharpenCurveBuilder.build(-1f, tuning) }

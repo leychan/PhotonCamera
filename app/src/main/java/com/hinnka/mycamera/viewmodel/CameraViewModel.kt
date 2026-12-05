@@ -30,6 +30,9 @@ import com.hinnka.mycamera.R
 import com.hinnka.mycamera.data.DevelopAnimationStyle
 import com.hinnka.mycamera.frame.FrameRenderer
 import com.hinnka.mycamera.data.PresetPackageManager
+import com.hinnka.mycamera.data.RawTuningConfiguration
+import com.hinnka.mycamera.data.RawTuningSettings
+import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.data.UserPreferences
 import com.hinnka.mycamera.data.VolumeKeyAction
 import com.hinnka.mycamera.data.builtInPresetRevision
@@ -94,6 +97,7 @@ import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.CanonPictureStyle
 import com.hinnka.mycamera.raw.RawRenderingEngine
 import com.hinnka.mycamera.raw.RawDenoiseDefaults
+import com.hinnka.mycamera.raw.SingleImageDenoiseTuning
 import com.hinnka.mycamera.raw.RawSharpeningDefaults
 import com.hinnka.mycamera.raw.RawToneMappingParameters
 import com.hinnka.mycamera.raw.RawNoiseProfileInfo
@@ -138,6 +142,7 @@ data class MultipleExposureFrame(
 private data class PendingRawStackFrame(
     val frame: RawStackFrame,
     val captureInfo: CaptureInfo,
+    val characteristics: CameraCharacteristics?,
     val captureResult: CaptureResult?,
 )
 
@@ -149,6 +154,7 @@ private data class CaptureSettingsSnapshot(
     val recipe: ColorRecipeParams,
     val photoColorRecipeEdits: String?,
     val cameraId: String,
+    val sensorSizeGroup: PhotonSensorSizeGroup?,
     val sensorOrientation: Int,
     val lensFacing: Int,
     val deviceRotation: Int,
@@ -166,6 +172,9 @@ private data class CaptureSettingsSnapshot(
     @Volatile var processingFinished: Boolean = false,
     @Volatile var savedPhotoId: String? = null,
 ) {
+    val rawTuningSettings = preferences.rawTuningConfiguration.settingsForLens(cameraId, sensorSizeGroup)
+    val rawTuningImaging by lazy { preferences.rawTuningConfiguration.imagingForLens(cameraId, sensorSizeGroup) }
+
     fun photoOrientationOffset(captureInfo: CaptureInfo): Int {
         val manualOffset = preferences.cameraOrientationOffsets[cameraId] ?: 0
         val opticallyInverted = preferences.externalLensStabilizationConfig
@@ -227,12 +236,12 @@ private fun rawProcessingMetadataProperties(
 
 private fun resolveCaptureSharpening(
     isRawCapture: Boolean,
-    userPrefs: UserPreferences?,
+    tuning: RawTuningSettings,
     isUltraHighResolution: Boolean = false,
 ): Float = when {
     !isRawCapture -> 0f
-    isUltraHighResolution -> userPrefs?.ultraHighResolutionSharpening ?: RawSharpeningDefaults.DEFAULT_STRENGTH
-    else -> userPrefs?.rawMaxSharpening ?: RawSharpeningDefaults.DEFAULT_STRENGTH
+    isUltraHighResolution -> tuning.ultraHighResolutionSharpening
+    else -> tuning.rawMaxSharpening
 }.let(RawSharpeningDefaults::normalize)
 
 internal data class CaptureDenoiseStrengths(
@@ -243,39 +252,40 @@ internal data class CaptureDenoiseStrengths(
 )
 
 /**
- * RAW captures take the luma / chroma strengths configured for their mode. A merge bakes them into
- * its default denoise before the DNG is written, so its editable strengths start at 0; a single
- * frame has no default denoise, so the same strengths become its editable initial values and the
- * user-adjustment denoise applies them: MGC USER_ADJUSTMENT pass.
+ * A merge bakes its configured strengths before writing the DNG and starts with zero editable
+ * denoise. A single RAW starts with the fixed single-image strengths in the USER_ADJUSTMENT pass.
  */
 internal fun resolveCaptureDenoiseStrengths(
     isRawCapture: Boolean,
     isMergedCapture: Boolean,
-    userPrefs: UserPreferences?,
+    tuning: RawTuningSettings,
     isUltraHighResolution: Boolean = false,
 ): CaptureDenoiseStrengths {
     if (!isRawCapture) return CaptureDenoiseStrengths(0f, 0f, null, null)
+    if (!isMergedCapture) {
+        return CaptureDenoiseStrengths(
+            editableLuma = SingleImageDenoiseTuning.DEFAULT_LUMA_STRENGTH,
+            editableChroma = SingleImageDenoiseTuning.DEFAULT_CHROMA_STRENGTH,
+            bakedLuma = null,
+            bakedChroma = null,
+        )
+    }
     val configuredLuma = if (isUltraHighResolution) {
-        userPrefs?.ultraHighResolutionNoiseReduction
+        tuning.ultraHighResolutionNoiseReduction
     } else {
-        userPrefs?.rawMaxNoiseReduction
+        tuning.rawMaxNoiseReduction
     }
     val configuredChroma = if (isUltraHighResolution) {
-        userPrefs?.ultraHighResolutionChromaNoiseReduction
+        tuning.ultraHighResolutionChromaNoiseReduction
     } else {
-        userPrefs?.rawMaxChromaNoiseReduction
+        tuning.rawMaxChromaNoiseReduction
     }
-    val luma = RawDenoiseDefaults.normalize(
-        configuredLuma ?: RawDenoiseDefaults.RAW_MAX_LUMA_STRENGTH
+    return CaptureDenoiseStrengths(
+        editableLuma = 0f,
+        editableChroma = 0f,
+        bakedLuma = RawDenoiseDefaults.normalize(configuredLuma),
+        bakedChroma = RawDenoiseDefaults.normalize(configuredChroma),
     )
-    val chroma = RawDenoiseDefaults.normalize(
-        configuredChroma ?: RawDenoiseDefaults.RAW_MAX_CHROMA_STRENGTH
-    )
-    return if (isMergedCapture) {
-        CaptureDenoiseStrengths(editableLuma = 0f, editableChroma = 0f, bakedLuma = luma, bakedChroma = chroma)
-    } else {
-        CaptureDenoiseStrengths(editableLuma = luma, editableChroma = chroma, bakedLuma = null, bakedChroma = null)
-    }
 }
 
 private data class PresetMatchSnapshot(
@@ -1157,9 +1167,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 rawRenderingEngine = desiredRawRenderingEngine
             }
             rawToneMappingUpdate?.let { rawToneMappingParameters = it }
-            update.rawMaxSharpening?.let { rawMaxSharpening = it.value }
-            update.rawMaxNoiseReduction?.let { rawMaxNoiseReduction = it.value }
-            update.rawMaxChromaNoiseReduction?.let { rawMaxChromaNoiseReduction = it.value }
+            val bundledCommon = RawTuningConfiguration.bundled.settingsForLens(null)
+            update.rawMaxSharpening?.let {
+                val normalized = RawSharpeningDefaults.normalize(it.value)
+                rawTuningConfiguration = rawTuningConfiguration.edit(null) { scope ->
+                    scope.copy(rawMaxSharpening = normalized.takeUnless { it == bundledCommon.rawMaxSharpening })
+                }
+            }
+            update.rawMaxNoiseReduction?.let {
+                val normalized = RawDenoiseDefaults.normalize(it.value)
+                rawTuningConfiguration = rawTuningConfiguration.edit(null) { scope ->
+                    scope.copy(rawMaxNoiseReduction = normalized.takeUnless { it == bundledCommon.rawMaxNoiseReduction })
+                }
+            }
+            update.rawMaxChromaNoiseReduction?.let {
+                val normalized = RawDenoiseDefaults.normalize(it.value)
+                rawTuningConfiguration = rawTuningConfiguration.edit(null) { scope ->
+                    scope.copy(rawMaxChromaNoiseReduction = normalized.takeUnless { it == bundledCommon.rawMaxChromaNoiseReduction })
+                }
+            }
             update.rawExposureCompensation?.let { rawExposureCompensation = it.value }
             update.rawHighlightsAdjustment?.let { rawHighlightsAdjustment = it.value }
             update.rawShadowsAdjustment?.let { rawShadowsAdjustment = it.value }
@@ -1931,12 +1957,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (currentCameraState.hdrPlusMergeMode != it.hdrPlusMergeMode) {
                     cameraController.setHdrPlusMergeMode(it.hdrPlusMergeMode)
                 }
-                if (currentCameraState.hdrPlusFrameCount != it.hdrPlusFrameCount) {
-                    cameraController.setHdrPlusFrameCount(it.hdrPlusFrameCount)
-                }
-                if (currentCameraState.ultraHighResolutionFrameCount != it.ultraHighResolutionFrameCount) {
-                    cameraController.setUltraHighResolutionFrameCount(it.ultraHighResolutionFrameCount)
-                }
+                cameraController.setRawTuningFrameCounts(it.rawTuningConfiguration)
                 if (currentCameraState.useJpgMaxHdrComposition != it.useJpgMaxHdrComposition) {
                     cameraController.setUseJpgMaxHdrComposition(it.useJpgMaxHdrComposition)
                 }
@@ -2176,8 +2197,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     prefs.jpgMultiFrameDenoiseFrameCount
                 )
                 cameraController.setHdrPlusMergeMode(prefs.hdrPlusMergeMode)
-                cameraController.setHdrPlusFrameCount(prefs.hdrPlusFrameCount)
-                cameraController.setUltraHighResolutionFrameCount(prefs.ultraHighResolutionFrameCount)
+                cameraController.setRawTuningFrameCounts(prefs.rawTuningConfiguration)
                 cameraController.setUseJpgMaxHdrComposition(prefs.useJpgMaxHdrComposition)
                 cameraController.setHdrPlusBracketExposureEnabled(
                     prefs.hdrPlusBracketExposureEnabled
@@ -3152,26 +3172,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         onDevelopPreviewCaptured: ((Bitmap) -> Unit)? = null,
     ): CaptureSettingsSnapshot {
         val look = currentLutLook.value
+        val captureState = state.value
         return CaptureSettingsSnapshot(
-            state = state.value,
+            state = captureState,
             preferences = userPreferencesRepository.current,
             lutId = look.id,
             frameId = currentFrameId,
             recipe = look.recipe,
             photoColorRecipeEdits = look.photoColorRecipeEdits(),
-            cameraId = cameraController.getCurrentCameraId(),
+            cameraId = captureState.currentCameraId,
+            sensorSizeGroup = captureState.getCurrentCameraInfo()?.sensorSizeGroup,
             sensorOrientation = cameraController.getSensorOrientation(),
             lensFacing = cameraController.getLensFacing(),
             deviceRotation = OrientationObserver.captureRotationDegrees.toInt(),
             blackBorderCrop = currentRawBlackBorderCrop(),
-            multipleExposure = multipleExposureState.enabled && !state.value.ultraHighResolutionEnabled,
+            multipleExposure = multipleExposureState.enabled && !captureState.ultraHighResolutionEnabled,
             onDevelopPreviewCaptured = onDevelopPreviewCaptured,
         )
     }
 
     private fun submitPhotoCapture(onDevelopPreviewCaptured: ((Bitmap) -> Unit)? = null) {
         val settings = snapshotCaptureSettings(onDevelopPreviewCaptured)
-        cameraController.capture { id ->
+        cameraController.capture(settings.cameraId, settings.preferences.rawTuningConfiguration) { id ->
             settings.captureId = id
             pendingCaptureSettings[id] = settings
             capturePhotoThumbnails(settings)
@@ -3247,7 +3269,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         } else if (photo.state.isMultiFrameEnabled) {
             val burstPlanningStartedAtMs = SystemClock.elapsedRealtime()
             val chronologicalFrames = photo.frames.map {
-                PendingRawStackFrame(rawStackFrame(it.image, it.captureResult, it.frameMetadata), it.captureInfo, it.captureResult)
+                PendingRawStackFrame(
+                    frame = rawStackFrame(it.image, it.captureResult, it.frameMetadata),
+                    captureInfo = it.captureInfo,
+                    characteristics = it.characteristics,
+                    captureResult = it.captureResult,
+                )
             }.sortedBy { it.frame.sensorTimestampNs }
             val rawMaxMode = if (captureInfo.isUltraHighResolutionRaw) MgcRawMaxMode.SABRE else photo.state.hdrPlusMergeMode
             val rawMaxHdrFusionEnabled = photo.state.isHdrPlusBracketExposureEnabled
@@ -3308,8 +3335,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val firstNormalFrame = orderedNormalFrames.firstOrNull()
             val referenceCaptureInfo = rawZslAnchor?.captureInfo ?: firstNormalFrame?.captureInfo
                 ?: captureInfo
-            val referenceCaptureResult = rawZslAnchor?.captureResult ?: firstNormalFrame?.captureResult
-                ?: captureResult
+            val referenceMetadataFrame = rawZslAnchor?.takeIf { it.captureResult != null }
+                ?: firstNormalFrame?.takeIf { it.captureResult != null }
             val frameCaptureResultsByTimestamp = buildMap {
                 processingFrames.forEach { pending ->
                     val result = pending.captureResult ?: return@forEach
@@ -3320,8 +3347,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             processStacking(
                 frames = framesToProcess,
                 captureInfo = referenceCaptureInfo,
-                characteristics = characteristics,
-                captureResult = referenceCaptureResult,
+                characteristics = if (isRawStack) {
+                    referenceMetadataFrame?.characteristics ?: characteristics
+                } else {
+                    characteristics
+                },
+                captureResult = referenceMetadataFrame?.captureResult ?: captureResult,
                 rawMaxHdrFusionEnabled = rawMaxHdrFusionEnabled,
                 rawMaxMode = rawMaxMode,
                 settings = settings,
@@ -4562,7 +4593,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             count,
             bracketExposureEnabled = cameraController.state.value.hdrPlusBracketExposureEnabled,
         )
-        cameraController.setHdrPlusFrameCount(normalizedCount)
         viewModelScope.launch {
             userPreferencesRepository.update { hdrPlusFrameCount = normalizedCount }
         }
@@ -5162,7 +5192,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             val normalizedBaseCameraId = baseCameraId.trim()
-            if (normalizedBaseCameraId.isEmpty() || iszZoomRatio < 1f) return@launch
+            if (normalizedBaseCameraId.isEmpty() || !iszZoomRatio.isFinite() || iszZoomRatio < 1f) return@launch
 
             val baseCamera = state.value.availableCameras.firstOrNull {
                 it.cameraId == normalizedBaseCameraId && !it.isVirtualIszLens
@@ -5177,14 +5207,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ),
                 vendorCaptureProfileId = settings.toVirtualLensProfileId()
             )
-            val prefs = userPreferencesRepository.userPreferences.first()
-            val updatedConfigs = (prefs.iszLensConfigs
-                .filterNot { it.virtualCameraId == config.virtualCameraId } + config)
-                .distinctBy { it.virtualCameraId }
             userPreferencesRepository.update {
-                iszLensConfigs = updatedConfigs
-                vendorCaptureSettingsByLens = vendorCaptureSettingsByLens.withSettings(config.virtualCameraId, settings)
-                putRawDngMetadataCorrections(config.virtualCameraId, rawDngMetadataCorrections)
+                val assigned = config.withAssignedCameraId(iszLensConfigs, iszLensIdAliases)
+                iszLensConfigs = iszLensConfigs.filterNot { it.legacyCameraId == assigned.legacyCameraId } + assigned
+                iszLensIdAliases = iszLensIdAliases + (assigned.legacyCameraId to assigned.virtualCameraId)
+                vendorCaptureSettingsByLens = vendorCaptureSettingsByLens.withSettings(assigned.virtualCameraId, settings)
+                putRawDngMetadataCorrections(assigned.virtualCameraId, rawDngMetadataCorrections)
             }
             cameraController.refreshCameraList()
         }
@@ -5192,11 +5220,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun removeIszLensConfig(config: IszLensConfig) {
         viewModelScope.launch {
-            val prefs = userPreferencesRepository.userPreferences.first()
-            val updatedConfigs = prefs.iszLensConfigs
-                .filterNot { it.virtualCameraId == config.virtualCameraId }
             userPreferencesRepository.update {
-                iszLensConfigs = updatedConfigs
+                iszLensConfigs = iszLensConfigs.filterNot { it.virtualCameraId == config.virtualCameraId }
                 vendorCaptureSettingsByLens = vendorCaptureSettingsByLens.withSettings(config.virtualCameraId, VendorCaptureSettings.Empty)
                 removeRawDngMetadataCorrections(config.virtualCameraId)
             }
@@ -5306,13 +5331,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val isRawCapture = isRawCaptureFormat(image.format)
             val sharpeningValue = resolveCaptureSharpening(
                 isRawCapture = isRawCapture,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
                 isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val denoiseStrengths = resolveCaptureDenoiseStrengths(
                 isRawCapture = isRawCapture,
                 isMergedCapture = false,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
                 isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val noiseReductionValue = denoiseStrengths.editableLuma
@@ -5484,6 +5509,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             captureExposureCompensationEv = captureExposureCompensationEv,
                             exportDngWithRawExport = settings.preferences.exportDngWithRawExport,
                             useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                            rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
+                            imagingTuningJson = if (isRawCapture) settings.rawTuningImaging.json else null,
                         )
                     } finally {
                         GalleryManager.clearPendingVideoSave(photoId)
@@ -5713,13 +5740,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val userPrefs: UserPreferences? = settings.preferences
             val sharpeningValue = resolveCaptureSharpening(
                 isRawCapture = isRawStack,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
                 isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val denoiseStrengths = resolveCaptureDenoiseStrengths(
                 isRawCapture = isRawStack,
                 isMergedCapture = true,
-                userPrefs = userPrefs,
+                tuning = settings.rawTuningSettings,
                 isUltraHighResolution = captureInfo.isUltraHighResolutionRaw,
             )
             val noiseReductionValue = denoiseStrengths.editableLuma
@@ -5926,6 +5953,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             rawMaxSpatialOutputMode = rawSpatialOutputMode,
                             rawMaxMergeMethod = rawMaxMergeMethod,
                             useDynamicWhiteLevel = captureInfo.useDynamicRawWhiteLevel,
+                            rawNoiseProfileId = settings.rawTuningSettings.rawNoiseProfileId,
+                            imagingTuning = settings.rawTuningImaging.profile,
+                            imagingTuningJson = settings.rawTuningImaging.json,
                             frameCaptureResultsByTimestamp = frameCaptureResultsByTimestamp,
                         )
                     } finally {
@@ -6101,12 +6131,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val isRawCapture = isRawCaptureFormat(image.format)
         val sharpeningValue = resolveCaptureSharpening(
             isRawCapture = isRawCapture,
-            userPrefs = userPrefs,
+            tuning = settings.rawTuningSettings,
         )
         val denoiseStrengths = resolveCaptureDenoiseStrengths(
             isRawCapture = isRawCapture,
             isMergedCapture = true,
-            userPrefs = userPrefs,
+            tuning = settings.rawTuningSettings,
         )
         val noiseReductionValue = denoiseStrengths.editableLuma
         val chromaNoiseReductionValue = denoiseStrengths.editableChroma
