@@ -147,7 +147,7 @@ internal object FilmGrainShaders {
         in vec2 vTexCoord;
         out vec4 fragColor;
 
-        uniform sampler2D uInputTexture;
+        uniform highp sampler2D uInputTexture;
         uniform float uAmount;
         uniform float uFrameSeed;
         uniform float uPixelScale;

@@ -41,6 +41,7 @@ class GlesYuvStacker(
     outputScale: Float = MultiFrameConfig.DEFAULT_SUPER_RESOLUTION_SCALE,
     private val referenceOutputWidth: Int = outputWidth,
     private val referenceOutputHeight: Int = outputHeight,
+    private val mirrorHorizontal: Boolean = false,
 ) {
     data class HdrInputFrame(
         val image: SafeImage,
@@ -2380,6 +2381,14 @@ class GlesYuvStacker(
         }
         GLES31.glUniform2i(GLES31.glGetUniformLocation(program, "uInputSize"), width, height)
         val transform = if (outputUpscaleEnabled) computeOutputResampleTransform() else computeRenderTransform()
+        // Sabre mirrors in its output pass. HDR mirrors only on final reconstruction
+        // so the side frames and all levels of the fusion pyramid see the original geometry.
+        if (sabreMode && mirrorHorizontal && !cpuRotateReadback) {
+            transform[2] += transform[0] * (gpuOutputWidth - 1)
+            transform[5] += transform[3] * (gpuOutputWidth - 1)
+            transform[0] = -transform[0]
+            transform[3] = -transform[3]
+        }
         GLES31.glUniform3f(
             GLES31.glGetUniformLocation(program, "uTransformX"),
             transform[0],
@@ -2538,6 +2547,7 @@ class GlesYuvStacker(
                     currentReconstruction.width,
                     currentReconstruction.height,
                     target,
+                    mirror = isFinalLevel && mirrorHorizontal && !cpuRotateReadback,
                 )
                 currentReconstruction.release()
                 base.release()
@@ -2658,12 +2668,17 @@ class GlesYuvStacker(
         nextWidth: Int,
         nextHeight: Int,
         target: MertensRenderTarget,
+        mirror: Boolean,
     ) {
         timing.beginPass("renderMertensReconstruct")
         GLES30.glUseProgram(mertensReconstructProgram)
         bindMertensTarget(target)
         bindTexture(mertensReconstructProgram, "uBaseTexture", 0, baseTexture)
         bindTexture(mertensReconstructProgram, "uNextTexture", 1, nextTexture)
+        GLES31.glUniform1i(
+            GLES31.glGetUniformLocation(mertensReconstructProgram, "uMirrorWidth"),
+            if (mirror) target.width else 0,
+        )
         GLES31.glUniform2i(GLES31.glGetUniformLocation(mertensReconstructProgram, "uNextSize"), nextWidth, nextHeight)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         finishMertensPass("renderMertensReconstruct")
@@ -2674,6 +2689,10 @@ class GlesYuvStacker(
         GLES30.glUseProgram(mertensCopyProgram)
         bindMertensTarget(target)
         bindTexture(mertensCopyProgram, "uInputTexture", 0, sourceTexture)
+        GLES31.glUniform1i(
+            GLES31.glGetUniformLocation(mertensCopyProgram, "uMirrorWidth"),
+            if (mirrorHorizontal && !cpuRotateReadback) target.width else 0,
+        )
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         finishMertensPass("renderMertensCopy")
     }
@@ -2803,6 +2822,10 @@ class GlesYuvStacker(
             gpuOutputHeight,
         )
         GLES31.glUniform1i(GLES31.glGetUniformLocation(readbackResolveProgram, "uRotation"), normalizedRotation)
+        GLES31.glUniform1i(
+            GLES31.glGetUniformLocation(readbackResolveProgram, "uMirrorWidth"),
+            if (mirrorHorizontal) renderOutputWidth else 0,
+        )
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         finishFramebufferPass(label)
         return rotatedTexture
@@ -4128,9 +4151,11 @@ class GlesYuvStacker(
             uniform sampler2D uBaseTexture;
             uniform sampler2D uNextTexture;
             uniform ivec2 uNextSize;
+            uniform int uMirrorWidth;
             $MERTENS_COMMON_PYRAMID_GLSL
             void main() {
                 ivec2 coord = ivec2(gl_FragCoord.xy);
+                if (uMirrorWidth > 0) coord.x = uMirrorWidth - 1 - coord.x;
                 vec4 base = texelFetch(uBaseTexture, coord, 0);
                 vec4 up = pyrUpSample(uNextTexture, coord, uNextSize);
                 fragColor = vec4(base.rgb + up.rgb, 1.0);
@@ -4144,8 +4169,11 @@ class GlesYuvStacker(
             in vec2 vTexCoord;
             out vec4 fragColor;
             uniform sampler2D uInputTexture;
+            uniform highp int uMirrorWidth;
             void main() {
-                fragColor = vec4(clamp(texture(uInputTexture, vTexCoord).rgb, 0.0, 1.0), 1.0);
+                highp ivec2 coord = ivec2(gl_FragCoord.xy);
+                if (uMirrorWidth > 0) coord.x = uMirrorWidth - 1 - coord.x;
+                fragColor = vec4(clamp(texelFetch(uInputTexture, coord, 0).rgb, 0.0, 1.0), 1.0);
             }
         """.trimIndent()
 
@@ -4153,13 +4181,16 @@ class GlesYuvStacker(
             #version 300 es
             precision highp float;
             precision highp int;
+            precision highp sampler2D;
             uniform sampler2D uInputTexture;
             uniform ivec2 uInputSize;
             uniform int uRotation;
+            uniform int uMirrorWidth;
             out vec4 fragColor;
 
             void main() {
                 ivec2 dst = ivec2(gl_FragCoord.xy);
+                if (uMirrorWidth > 0) dst.x = uMirrorWidth - 1 - dst.x;
                 ivec2 src;
                 if (uRotation == 90) {
                     src = ivec2(dst.y, uInputSize.y - 1 - dst.x);
@@ -4176,6 +4207,7 @@ class GlesYuvStacker(
             precision highp float;
             // Keep integer-to-float pixel transforms exact beyond the FP16 integer range.
             precision highp int;
+            precision highp sampler2D;
             uniform sampler2D uAccumulator;
             uniform ivec2 uInputSize;
             uniform vec3 uTransformX;

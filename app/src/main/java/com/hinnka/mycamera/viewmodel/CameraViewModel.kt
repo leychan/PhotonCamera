@@ -1713,6 +1713,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         cameraController.initialize()
         viewModelScope.launch {
+            captureProcessingState.collect {
+                cameraController.onBackgroundCaptureQueueChanged()
+            }
+        }
+        viewModelScope.launch {
             cameraController.state.collect { cameraState ->
                 if (cameraState.isPreviewActive) {
                     cameraOpenInFlight = false
@@ -6082,7 +6087,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         sharpeningValue,
                         noiseReductionValue,
                         chromaNoiseReductionValue,
-                        photoQualityValue
+                        photoQualityValue,
+                        ownsBitmap = true,
                     )
                     PLog.d(TAG, "HDR bracket image saved: $photoId, characteristics=${characteristics != null}, result=${captureResult != null}")
                 } catch (e: Exception) {

@@ -2,6 +2,7 @@ package com.hinnka.mycamera.gallery
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.BitmapFactory
 import android.graphics.Gainmap
 import android.graphics.Matrix
@@ -9,6 +10,10 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.Size
 import com.hinnka.mycamera.camera.AspectRatio
+import com.hinnka.mycamera.lut.GlesYuvColorContract
+import com.hinnka.mycamera.lut.isEffective
+import com.hinnka.mycamera.model.SafeImage
+import com.hinnka.mycamera.utils.YuvProcessor
 import com.hinnka.mycamera.data.UserPreferencesRepository
 import com.hinnka.mycamera.frame.FrameManager
 import com.hinnka.mycamera.frame.FrameRenderer
@@ -393,6 +398,42 @@ class PhotoProcessor(
         return null
     }
 
+    suspend fun decodeYuvPhoto(
+        image: SafeImage,
+        aspectRatio: AspectRatio?,
+        rotation: Int,
+        mirrorHorizontal: Boolean,
+        colorSpace: ColorSpace,
+    ): Bitmap {
+        lutImageProcessor.decodeYuvToBitmap(image, aspectRatio, rotation, mirrorHorizontal, colorSpace)?.let { return it }
+        val dataSpace = GlesYuvColorContract.dataSpace(image.image)
+        val color = GlesYuvColorContract(image.format, dataSpace)
+        if (loggedNativeYuvFormats.add(image.format)) {
+            PLog.i("PhotoProcessor", "YUV photo format=${image.format} ${color.describe()} path=NATIVE")
+        }
+        return YuvProcessor.processAndToBitmap(image.image, aspectRatio, rotation, mirrorHorizontal, dataSpace, colorSpace)
+    }
+
+    private val loggedNativeYuvFormats = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    fun canFuseYuvAndLut(metadata: MediaMetadata): Boolean =
+        metadata.usesSystemCaptureStorage && (metadata.computationalAperture ?: 0f) <= 0f
+
+    suspend fun renderYuvPhotoWithLut(
+        image: SafeImage,
+        aspectRatio: AspectRatio?,
+        rotation: Int,
+        metadata: MediaMetadata,
+    ): Bitmap? {
+        if (!canFuseYuvAndLut(metadata)) return null
+        val stack = resolveColorCorrection(metadata)
+        if (!stack.baselineLayer.isEffective() && !stack.creativeLayer.isEffective()) return null
+        return lutImageProcessor.renderYuvWithLutStack(
+            image, aspectRatio, rotation, metadata.isMirrored, ColorSpace.get(metadata.colorSpace),
+            stack.baselineLayer, stack.creativeLayer,
+        )
+    }
+
     /**
      * Builds the SDR-backed HDR source from an in-memory capture result that has
      * already received computational bokeh. This keeps detail-HDR generation and
@@ -404,18 +445,28 @@ class PhotoProcessor(
         processedSdr: Bitmap,
         metadata: MediaMetadata,
         sharpening: Float = 0f,
+        lutAlreadyApplied: Boolean = false,
+        recycleInput: Boolean = false,
     ): GainmapSourceSet? {
         if (!metadata.manualHdrEffectEnabled) return null
 
-        val sdrBase = processBitmap(
-            context = context,
-            photoId = photoId,
-            input = processedSdr,
-            metadata = metadata,
-            sharpening = sharpening,
-            useComputationalAperture = false,
-            applyFrameWatermark = false,
-        )
+        val sdrBase = if (lutAlreadyApplied) {
+            // The YUV/LUT pass already produced the display-referred pixels.
+            applyPostEditGeometry(processedSdr, metadata, "fused YUV", recycleIntermediates = true).also {
+                if (recycleInput && it !== processedSdr && !processedSdr.isRecycled) processedSdr.recycle()
+            }
+        } else {
+            processBitmap(
+                context = context,
+                photoId = photoId,
+                input = processedSdr,
+                metadata = metadata,
+                sharpening = sharpening,
+                useComputationalAperture = false,
+                applyFrameWatermark = false,
+                recycleInput = recycleInput,
+            )
+        }
         return GainmapSourceSet(
             sdrBase = sdrBase,
             hdrReference = null,
@@ -1097,16 +1148,50 @@ class PhotoProcessor(
         lutLuminanceGainDownsample: Int = 1,
         persistBokeh: Boolean = true,
         forDetailTiles: Boolean = false,
-    ): Bitmap = withContext(Dispatchers.IO) {
+        lutAlreadyApplied: Boolean = false,
+        recycleInput: Boolean = false,
+    ): Bitmap {
+        var completed: Bitmap? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                processBitmapInternal(
+                    context, photoId, input, metadata, useComputationalAperture, applyFrameWatermark,
+                    onLutLuminanceGainMap, lutLuminanceGainDownsample, persistBokeh, forDetailTiles,
+                    lutAlreadyApplied, recycleInput,
+                ).also { completed = it }
+            }
+        } catch (error: Throwable) {
+            // Dispatch cancellation can discard a completed result before it reaches the caller.
+            val abandoned = completed ?: input.takeIf { recycleInput }
+            if (abandoned != null && (abandoned !== input || recycleInput) && !abandoned.isRecycled) {
+                abandoned.recycle()
+            }
+            throw error
+        }
+    }
+
+    private suspend fun processBitmapInternal(
+        context: Context,
+        photoId: String?,
+        input: Bitmap,
+        metadata: MediaMetadata,
+        useComputationalAperture: Boolean,
+        applyFrameWatermark: Boolean,
+        onLutLuminanceGainMap: ((Bitmap?) -> Unit)?,
+        lutLuminanceGainDownsample: Int,
+        persistBokeh: Boolean,
+        forDetailTiles: Boolean,
+        lutAlreadyApplied: Boolean,
+        recycleInput: Boolean,
+    ): Bitmap {
         var result = input
         fun replaceBitmap(next: Bitmap) {
             val previous = result
             result = next
-            if (forDetailTiles && previous !== input && previous !== next) previous.recycle()
+            if ((previous !== input || recycleInput) && previous !== next && !previous.isRecycled) previous.recycle()
         }
 
         try {
-            val colorCorrection = resolveColorCorrection(metadata)
             if (useComputationalAperture) {
                 metadata.computationalAperture?.let { aperture ->
                     val unblurred = result
@@ -1122,30 +1207,36 @@ class PhotoProcessor(
                 }
             }
 
-            if (onLutLuminanceGainMap != null) {
-                val lutStackResult = lutImageProcessor.applyLutStackWithLuminanceGain(
-                    result,
-                    colorCorrection.baselineLayer,
-                    colorCorrection.creativeLayer,
-                    luminanceGainDownsample = lutLuminanceGainDownsample,
-                    forDetailTiles = forDetailTiles,
-                )
-                replaceBitmap(lutStackResult.bitmap)
-                onLutLuminanceGainMap(lutStackResult.luminanceGainMap)
+            if (!lutAlreadyApplied) {
+                val colorCorrection = resolveColorCorrection(metadata)
+                if (onLutLuminanceGainMap != null) {
+                    val lutStackResult = lutImageProcessor.applyLutStackWithLuminanceGain(
+                        result,
+                        colorCorrection.baselineLayer,
+                        colorCorrection.creativeLayer,
+                        luminanceGainDownsample = lutLuminanceGainDownsample,
+                        forDetailTiles = forDetailTiles,
+                    )
+                    replaceBitmap(lutStackResult.bitmap)
+                    onLutLuminanceGainMap(lutStackResult.luminanceGainMap)
+                } else {
+                    replaceBitmap(lutImageProcessor.applyLutStack(
+                        result,
+                        colorCorrection.baselineLayer,
+                        colorCorrection.creativeLayer,
+                        forDetailTiles = forDetailTiles,
+                    ))
+                }
+
             } else {
-                replaceBitmap(lutImageProcessor.applyLutStack(
-                    result,
-                    colorCorrection.baselineLayer,
-                    colorCorrection.creativeLayer,
-                    forDetailTiles = forDetailTiles,
-                ))
+                require(onLutLuminanceGainMap == null) { "Luminance gain requires the pre-LUT image" }
             }
 
-            replaceBitmap(applyPostEditGeometry(result, metadata, "bitmap", recycleIntermediates = forDetailTiles))
+            replaceBitmap(applyPostEditGeometry(result, metadata, "bitmap", recycleIntermediates = true))
             if (applyFrameWatermark) replaceBitmap(applyFrame(result, metadata))
-            result
+            return result
         } catch (error: Throwable) {
-            if (forDetailTiles && result !== input) result.recycle()
+            if ((result !== input || recycleInput) && !result.isRecycled) result.recycle()
             throw error
         }
     }

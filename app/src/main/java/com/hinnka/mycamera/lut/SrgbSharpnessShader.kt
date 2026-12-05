@@ -17,7 +17,7 @@ internal object SrgbSharpnessShader {
         in vec2 vTexCoord;
         out vec4 fragColor;
 
-        uniform sampler2D uInputTexture;
+        uniform highp sampler2D uInputTexture;
         uniform vec2 uTexelSize;
         uniform float uSharpening;
         uniform float uRadius;

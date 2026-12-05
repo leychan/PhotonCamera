@@ -2303,7 +2303,7 @@ private fun Controls(
                 CaptureButton(
                     captureMode = state.captureMode,
                     isProfessionalMode = state.isRawCaptureEnabled,
-                    isCapturing = state.isCapturing,
+                    isShutterBlocked = state.isShutterBlocked,
                     photoCaptureProgress = state.photoCaptureProgress,
                     isBurstCapturing = state.burstCapturing,
                     isVideoRecording = state.videoRecordingState.isRecording,
@@ -2517,7 +2517,7 @@ private fun GalleryProcessingOverlay(
 fun CaptureButton(
     captureMode: CaptureMode,
     isProfessionalMode: Boolean,
-    isCapturing: Boolean,
+    isShutterBlocked: Boolean,
     photoCaptureProgress: PhotoCaptureProgress?,
     isBurstCapturing: Boolean,
     isVideoRecording: Boolean,
@@ -2536,7 +2536,7 @@ fun CaptureButton(
 ) {
     val progressColor = AccentColor
     val showMultipleExposureProgress = captureMode == CaptureMode.PHOTO && multipleExposureEnabled
-    val showCaptureProgress = captureMode == CaptureMode.PHOTO && isCapturing
+    val showCaptureProgress = captureMode == CaptureMode.PHOTO && isShutterBlocked
     val showVideoProcessingProgress = captureMode == CaptureMode.VIDEO && isVideoProcessing
     val showActivityProgress = showCaptureProgress || showVideoProcessingProgress
     val progressRingCount = (if (showMultipleExposureProgress) 1 else 0) +
@@ -2550,7 +2550,7 @@ fun CaptureButton(
     }
 
     val scale by animateFloatAsState(
-        targetValue = if (isPressed || isCapturing || isVideoRecording || isVideoProcessing) 0.95f else 1f,
+        targetValue = if (isPressed || isShutterBlocked || isVideoRecording || isVideoProcessing) 0.95f else 1f,
         animationSpec = spring(dampingRatio = 0.5f),
         label = "captureScale"
     )
@@ -2573,15 +2573,15 @@ fun CaptureButton(
     )
 
     val captureProgress = rememberPhotoCaptureProgress(
-        photoCaptureProgress.takeIf { isCapturing && captureMode == CaptureMode.PHOTO }
+        photoCaptureProgress.takeIf { isShutterBlocked && captureMode == CaptureMode.PHOTO }
     )
 
     val currentDisabled by rememberUpdatedState(
-        isCapturing ||
+        isShutterBlocked ||
             isVideoProcessing ||
             (captureMode == CaptureMode.VIDEO && isVideoRecording)
     )
-    val currentCanTriggerTap by rememberUpdatedState(!isCapturing && !isVideoProcessing)
+    val currentCanTriggerTap by rememberUpdatedState(!isShutterBlocked && !isVideoProcessing)
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnLongPressStart by rememberUpdatedState(onLongPressStart)
     val currentOnLongPressEnd by rememberUpdatedState(onLongPressEnd)

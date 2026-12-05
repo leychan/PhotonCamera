@@ -11,6 +11,7 @@ internal object ClarityShaders {
     val DOWNSAMPLE = """
         #version 300 es
         precision highp float;
+        precision highp sampler2D;
 
         in vec2 vTexCoord;
         out vec4 fragColor;
@@ -62,6 +63,7 @@ internal object ClarityShaders {
     val COMPOSITE = """
         #version 300 es
         precision highp float;
+        precision highp sampler2D;
 
         in vec2 vTexCoord;
         out vec4 fragColor;

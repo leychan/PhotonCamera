@@ -1719,6 +1719,7 @@ object GalleryManager {
         preparedUltraHdrSource: GainmapSourceSet? = null,
         preparedGainmapResult: GainmapResult? = null,
         expectedGeneration: Long = currentDetailHdrBuildGeneration(photoId),
+        gainmapAlreadyPrepared: Boolean = false,
     ): Boolean = withContext(Dispatchers.IO) {
         var notifyReady = false
         beginHdrWork(photoId)
@@ -1772,10 +1773,11 @@ object GalleryManager {
                 return@withContext false
             }
 
-            val gainmapResult = preparedGainmapResult ?: gainmapProducer.build(
-                ultraHdrSource,
-                HdrGainmapStrength.coerce(resolvedMetadata.hdrEffectStrength)
-            )
+            val gainmapResult = if (gainmapAlreadyPrepared || preparedGainmapResult != null) {
+                preparedGainmapResult
+            } else {
+                gainmapProducer.build(ultraHdrSource, HdrGainmapStrength.coerce(resolvedMetadata.hdrEffectStrength))
+            }
             if (preparedGainmapResult != null) {
                 PLog.d(TAG, "buildDetailHdrCache reused prepared gainmap for $photoId")
             }
@@ -1803,6 +1805,11 @@ object GalleryManager {
             } finally {
                 if (hdrOutput.bitmap !== ultraHdrSource.sdrBase && !hdrOutput.bitmap.isRecycled) {
                     hdrOutput.bitmap.recycle()
+                }
+                if (gainmapAlreadyPrepared && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val original = gainmapResult?.gainmap?.gainmapContents
+                    val framed = hdrOutput.gainmapResult?.gainmap?.gainmapContents
+                    if (framed != null && framed !== original && !framed.isRecycled) framed.recycle()
                 }
             }
 
@@ -2251,14 +2258,32 @@ object GalleryManager {
         preferJpeg444Export: Boolean? = null,
         bitmapComputationalBokehApplied: Boolean = false,
         bitmapIsRenderedRaw: Boolean = false,
+        lutAlreadyApplied: Boolean = false,
+        recycleInputBitmap: Boolean = false,
+        gainmapAlreadyPrepared: Boolean = false,
     ): Boolean {
         return withContext(Dispatchers.IO) {
-            if (metadata.isFinalizedCapture) return@withContext true
+            if (metadata.isFinalizedCapture) {
+                if (recycleInputBitmap && bitmap?.isRecycled == false) bitmap.recycle()
+                return@withContext true
+            }
             val tempExportFile = File(context.cacheDir, "temp_export_${System.nanoTime()}.jpg")
             var encodedBitmap: Bitmap? = null
             var framedBitmap: Bitmap? = null
             var ownedHdrSource: GainmapSourceSet? = null
             var storedRawHdrSource: GainmapSourceSet? = null
+            var ownedGainmap: GainmapResult? = null
+            var framedGainmap: GainmapResult? = null
+
+            fun releaseOwnedBitmap(candidate: Bitmap?) {
+                if (candidate == null || candidate.isRecycled) return
+                if (candidate === bitmap && !recycleInputBitmap) return
+                if (candidate !== bitmap && candidate === preparedUltraHdrSource?.sdrBase) return
+                if (candidate === preparedUltraHdrSource?.hdrReference?.bitmap ||
+                    candidate === preparedUltraHdrSource?.lutLuminanceGainMap?.bitmap
+                ) return
+                candidate.recycle()
+            }
             try {
                 val hasEncodingOverride =
                     preferHeicExport != null || preferJpeg444Export != null
@@ -2292,20 +2317,27 @@ object GalleryManager {
                     val embeddedBitmap = loadOriginalBitmap(context, id)
                     if (embeddedBitmap != null && hasBitmapGainmap(embeddedBitmap)) {
                         PLog.d(TAG, "Reusing embedded gainmap for export: $id")
-                        return@withContext exportBitmapToMediaStore(
-                            context = context,
-                            id = id,
-                            bitmap = embeddedBitmap,
-                            metadata = metadata,
-                            photoQuality = photoQuality,
-                            suffix = suffix,
-                            destination = exportDestination
-                        )
+                        return@withContext try {
+                            exportBitmapToMediaStore(
+                                context = context,
+                                id = id,
+                                bitmap = embeddedBitmap,
+                                metadata = metadata,
+                                photoQuality = photoQuality,
+                                suffix = suffix,
+                                destination = exportDestination,
+                            )
+                        } finally {
+                            embeddedBitmap.recycle()
+                        }
                     }
+                    embeddedBitmap?.recycle()
                 }
 
                 var ultraHdrSource = preparedUltraHdrSource
-                if (ultraHdrSource == null && !metadata.usesSystemCaptureStorage) {
+                if (ultraHdrSource == null && !metadata.usesSystemCaptureStorage &&
+                    !(exportInputBitmap != null && bitmapComputationalBokehApplied && !bitmapIsRenderedRaw)
+                ) {
                     val ultraHdrPrepareElapsed = measureTimeMillis {
                         ultraHdrSource = photoProcessor.prepareUltraHdrSource(
                             context = context,
@@ -2334,15 +2366,16 @@ object GalleryManager {
                 }
                 val bitmapSharpeningValue = if (isRawPhoto) 0f else sharpeningValue
                 var gainmapResult: GainmapResult? = preparedGainmapResult
-                if (preparedGainmapResult == null) {
+                if (preparedGainmapResult == null && !gainmapAlreadyPrepared) {
                     val gainmapElapsed = measureTimeMillis {
                         gainmapResult = ultraHdrSource?.let {
                             gainmapProducer.build(it, HdrGainmapStrength.coerce(metadata.hdrEffectStrength))
                         }
                     }
+                    ownedGainmap = gainmapResult
                     PLog.d(TAG, "gainmapProducer.build took ${gainmapElapsed}ms, enabled=${gainmapResult != null}")
                 } else {
-                    PLog.d(TAG, "gainmapProducer.build reused prepared result, enabled=true")
+                    PLog.d(TAG, "gainmapProducer.build reused prepared result, enabled=${gainmapResult != null}")
                 }
 
                 // 读取照片
@@ -2362,6 +2395,8 @@ object GalleryManager {
                         metadata = bitmapPostMetadata,
                         sharpening = bitmapSharpeningValue,
                         useComputationalAperture = !bitmapComputationalBokehApplied,
+                        lutAlreadyApplied = lutAlreadyApplied,
+                        recycleInput = recycleInputBitmap,
                     )
                 } ?: photoProcessor.process(
                     context, id, metadata,
@@ -2384,6 +2419,11 @@ object GalleryManager {
                 val outputBitmap = hdrOutput?.bitmap ?: processedBitmap
                 framedBitmap = outputBitmap
                 val outputGainmapResult = hdrOutput?.gainmapResult ?: gainmapResult
+                framedGainmap = outputGainmapResult?.takeUnless { it === gainmapResult }
+                if (recycleInputBitmap) {
+                    if (exportInputBitmap !== outputBitmap) releaseOwnedBitmap(exportInputBitmap)
+                    if (processedBitmap !== outputBitmap) releaseOwnedBitmap(processedBitmap)
+                }
 
                 pendingLivePhotoVideoSaves.remove(id)?.await()
                 val videoFile = File(getPhotoDir(context, id), VIDEO_FILE)
@@ -2454,12 +2494,6 @@ object GalleryManager {
                             "jpeg444=$shouldPreferJpeg444, success=$jpegEncoded"
                     )
                     if (!jpegEncoded) {
-                        if (outputBitmap !== processedBitmap && !outputBitmap.isRecycled) {
-                            outputBitmap.recycle()
-                        }
-                        if (!processedBitmap.isRecycled) {
-                            processedBitmap.recycle()
-                        }
                         return@withContext false
                     }
                 }
@@ -2631,6 +2665,8 @@ object GalleryManager {
 
                     return@withContext true
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 PLog.e(TAG, "Failed to export photo", e)
             } finally {
@@ -2639,15 +2675,21 @@ object GalleryManager {
                     if (!source.sdrBase.isRecycled) source.sdrBase.recycle()
                 }
                 tempExportFile.delete()
-                // 调用方持有输入和预先准备的 HDR 数据，这里只释放本次导出分配的位图。
                 listOfNotNull(
-                    framedBitmap, encodedBitmap, ownedHdrSource?.sdrBase,
+                    framedBitmap, encodedBitmap, bitmap.takeIf { recycleInputBitmap }, ownedHdrSource?.sdrBase,
                     ownedHdrSource?.hdrReference?.bitmap, ownedHdrSource?.lutLuminanceGainMap?.bitmap,
-                ).forEach { candidate ->
-                    if (candidate !== bitmap && candidate !== preparedUltraHdrSource?.sdrBase &&
-                        candidate !== preparedUltraHdrSource?.hdrReference?.bitmap &&
-                        candidate !== preparedUltraHdrSource?.lutLuminanceGainMap?.bitmap && !candidate.isRecycled) {
-                        candidate.recycle()
+                ).forEach(::releaseOwnedBitmap)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val preparedContents = preparedGainmapResult?.gainmap?.gainmapContents
+                    // Bitmap.compress may attach the gainmap to a bitmap the caller still owns.
+                    val borrowedInputContents = bitmap?.takeUnless { it.isRecycled }?.gainmap?.gainmapContents
+                    val borrowedSdrContents = preparedUltraHdrSource?.sdrBase
+                        ?.takeUnless { it.isRecycled }?.gainmap?.gainmapContents
+                    listOfNotNull(ownedGainmap, framedGainmap).forEach {
+                        val contents = it.gainmap.gainmapContents
+                        if (!contents.isRecycled && contents !== preparedContents &&
+                            contents !== borrowedInputContents && contents !== borrowedSdrContents
+                        ) contents.recycle()
                     }
                 }
             }
@@ -3113,20 +3155,25 @@ object GalleryManager {
         noiseReduction: Float,
         chromaNoiseReduction: Float,
         photoQuality: Int,
+        lutAlreadyApplied: Boolean = false,
+        ownsBitmap: Boolean = false,
     ) {
-        val bokeh = renderAndSaveBokehPhoto(context, photoId, metadata, bitmap)
-        val isLivePhotoRequested = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
-        var source: GainmapSourceSet? = null
+        var workingBitmap = bitmap
         try {
-            if (!isLivePhotoRequested) {
-                source = photoProcessor.prepareUltraHdrSourceFromProcessedSdr(
-                    context, photoId, bokeh, metadata, sharpening,
-                )
-            }
+            val bokeh = renderAndSaveBokehPhoto(context, photoId, metadata, bitmap)
+            if (ownsBitmap && bokeh !== bitmap && !bitmap.isRecycled) bitmap.recycle()
+            workingBitmap = bokeh
+            val isLivePhotoRequested = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
+            val source = if (isLivePhotoRequested) null else photoProcessor.prepareUltraHdrSourceFromProcessedSdr(
+                context, photoId, bokeh, metadata, sharpening,
+                lutAlreadyApplied = lutAlreadyApplied,
+                recycleInput = ownsBitmap || bokeh !== bitmap,
+            )
+            if (source != null) workingBitmap = source.sdrBase
             check(exportPhoto(
                 context = context,
                 id = photoId,
-                bitmap = bokeh,
+                bitmap = workingBitmap,
                 photoProcessor = photoProcessor,
                 metadata = metadata,
                 sharpeningValue = sharpening,
@@ -3135,10 +3182,100 @@ object GalleryManager {
                 photoQuality = photoQuality,
                 preparedUltraHdrSource = source,
                 bitmapComputationalBokehApplied = true,
+                lutAlreadyApplied = lutAlreadyApplied,
+                recycleInputBitmap = ownsBitmap || workingBitmap !== bitmap,
             )) { "拍摄成片保存失败: $photoId" }
         } finally {
-            source?.sdrBase?.let { if (it !== bitmap && it !== bokeh && !it.isRecycled) it.recycle() }
-            if (bokeh !== bitmap && !bokeh.isRecycled) bokeh.recycle()
+            if ((ownsBitmap || workingBitmap !== bitmap) && !workingBitmap.isRecycled) workingBitmap.recycle()
+        }
+    }
+
+    private data class DecodedYuvCapture(val bitmap: Bitmap, val lutApplied: Boolean)
+
+    private suspend fun decodeYuvCapture(
+        image: SafeImage,
+        aspectRatio: AspectRatio?,
+        rotation: Int,
+        metadata: MediaMetadata,
+        photoProcessor: PhotoProcessor,
+    ): DecodedYuvCapture = image.use {
+        val fused = photoProcessor.renderYuvPhotoWithLut(it, aspectRatio, rotation, metadata)
+        if (fused != null) DecodedYuvCapture(fused, lutApplied = true)
+        else DecodedYuvCapture(
+            photoProcessor.decodeYuvPhoto(it, aspectRatio, rotation, metadata.isMirrored, ColorSpace.get(metadata.colorSpace)),
+            lutApplied = false,
+        )
+    }
+
+    /** The original is already on disk. Reuse its in-memory pixels for bokeh, detail HDR and export. */
+    private suspend fun finalizeInternalYuvBitmap(
+        context: Context,
+        photoId: String,
+        bitmap: Bitmap,
+        metadata: MediaMetadata,
+        photoProcessor: PhotoProcessor,
+        shouldAutoSave: Boolean,
+        sharpening: Float,
+        noiseReduction: Float,
+        chromaNoiseReduction: Float,
+        photoQuality: Int,
+        ownsBitmap: Boolean,
+        updateThumbnail: Boolean = false,
+    ) {
+        var workingBitmap = bitmap
+        var gainmap: GainmapResult? = null
+        try {
+            val bokeh = renderAndSaveBokehPhoto(context, photoId, metadata, bitmap)
+            if (ownsBitmap && bokeh !== bitmap && !bitmap.isRecycled) bitmap.recycle()
+            workingBitmap = bokeh
+            if (updateThumbnail) updateThumbnail(context, photoId, photoProcessor, metadata, bokeh)
+
+            val livePhoto = metadata.customProperties[CaptureStorage.LIVE_REQUESTED_KEY] == "true"
+            val source = if (livePhoto) null else photoProcessor.prepareUltraHdrSourceFromProcessedSdr(
+                context, photoId, bokeh, metadata, sharpening,
+                recycleInput = ownsBitmap || bokeh !== bitmap,
+            )
+            if (source != null) {
+                workingBitmap = source.sdrBase
+                gainmap = gainmapProducer.build(source, HdrGainmapStrength.coerce(metadata.hdrEffectStrength))
+                buildDetailHdrCache(
+                    context = context,
+                    photoId = photoId,
+                    metadata = metadata,
+                    sharpening = sharpening,
+                    noiseReduction = noiseReduction,
+                    chromaNoiseReduction = chromaNoiseReduction,
+                    preparedUltraHdrSource = source,
+                    preparedGainmapResult = gainmap,
+                    gainmapAlreadyPrepared = true,
+                )
+            } else {
+                deleteDetailHdrFile(context, photoId)
+            }
+            if (shouldAutoSave) {
+                exportPhoto(
+                    context = context,
+                    id = photoId,
+                    bitmap = workingBitmap,
+                    photoProcessor = photoProcessor,
+                    metadata = metadata,
+                    sharpeningValue = sharpening,
+                    noiseReductionValue = noiseReduction,
+                    chromaNoiseReductionValue = chromaNoiseReduction,
+                    photoQuality = photoQuality,
+                    preparedUltraHdrSource = source,
+                    preparedGainmapResult = gainmap,
+                    bitmapComputationalBokehApplied = true,
+                    recycleInputBitmap = ownsBitmap || workingBitmap !== bitmap,
+                    gainmapAlreadyPrepared = true,
+                )
+            }
+        } finally {
+            if ((ownsBitmap || workingBitmap !== bitmap) && !workingBitmap.isRecycled) workingBitmap.recycle()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val retainedContents = bitmap.takeUnless { it.isRecycled }?.gainmap?.gainmapContents
+                gainmap?.gainmap?.gainmapContents?.takeUnless { it.isRecycled || it === retainedContents }?.recycle()
+            }
         }
     }
 
@@ -3169,114 +3306,36 @@ object GalleryManager {
         photoQuality: Int = 95
     ) = withContext(Dispatchers.IO) {
         beginHdrWork(photoId)
-        var previewBitmap: Bitmap? = null
-        var bokehBitmap: Bitmap? = null
-        var preparedUltraHdrSource: GainmapSourceSet? = null
+        var bitmap: Bitmap? = null
         try {
             val photoDir = getPhotoDir(context, photoId)
-
             deleteDeprecatedJxlStorage(photoDir)
-
             val metadata = loadMetadata(context, photoId) ?: return@withContext
-
-            PLog.d(TAG, "saveYuvPhoto: ${metadata.width} ${metadata.height} ${metadata.colorSpace.name}")
-
-            var processedPreview: Bitmap? = null
-            val nativeProcessElapsed = measureTimeMillis {
-                processedPreview = image.use {
-                    YuvProcessor.processAndToBitmap(it.image, aspectRatio, rotation)
-                }
-            }
-            PLog.d(TAG, "saveYuvPhoto processAndToBitmap took ${nativeProcessElapsed}ms, success=${processedPreview != null}")
-
-            previewBitmap = processedPreview ?: return@withContext
-
-            if (metadata.isMirrored) {
-                val sourcePreview = checkNotNull(previewBitmap)
-                val mirroredPreview = BitmapUtils.flipHorizontal(sourcePreview)
-                if (mirroredPreview !== sourcePreview && !sourcePreview.isRecycled) {
-                    sourcePreview.recycle()
-                }
-                previewBitmap = mirroredPreview
-            }
-
+            val decoded = decodeYuvCapture(image, aspectRatio, rotation, metadata, photoProcessor)
+            bitmap = decoded.bitmap
             if (metadata.usesSystemCaptureStorage) {
                 saveCaptureBitmap(
-                    context, photoId, checkNotNull(previewBitmap), metadata, photoProcessor,
+                    context, photoId, decoded.bitmap, metadata, photoProcessor,
                     sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality,
-                )
-                return@withContext
-            }
-            val originalFile = writeInternalOriginalPhoto(photoDir, checkNotNull(previewBitmap), photoQuality)
-                ?: return@withContext
-            PLog.d(TAG, "saveYuvPhoto internal original saved=${originalFile.name}")
-            markProcessingPhotoDisplayReady(photoId, originalFile, metadata)
-            bokehBitmap = renderAndSaveBokehPhoto(context, photoId, metadata, checkNotNull(previewBitmap))
-
-            preparedUltraHdrSource = photoProcessor.prepareUltraHdrSourceFromProcessedSdr(
-                context = context,
-                photoId = photoId,
-                processedSdr = checkNotNull(bokehBitmap),
-                metadata = metadata,
-                sharpening = sharpeningValue,
-            )
-            val preparedGainmapResult = preparedUltraHdrSource?.let { source ->
-                gainmapProducer.build(source, HdrGainmapStrength.coerce(metadata.hdrEffectStrength))
-            }
-            if (preparedUltraHdrSource != null) {
-                PLog.d(TAG, "saveYuvPhoto reusing one in-memory bokeh/HDR source: $photoId")
-                buildDetailHdrCache(
-                    context = context,
-                    photoId = photoId,
-                    metadata = metadata,
-                    sharpening = sharpeningValue,
-                    noiseReduction = noiseReductionValue,
-                    chromaNoiseReduction = chromaNoiseReductionValue,
-                    preparedUltraHdrSource = preparedUltraHdrSource,
-                    preparedGainmapResult = preparedGainmapResult,
+                    lutAlreadyApplied = decoded.lutApplied, ownsBitmap = true,
                 )
             } else {
-                deleteDetailHdrFile(context, photoId)
-            }
-//                updateThumbnail(context, photoId, photoProcessor, metadata)
-            if (shouldAutoSave) {
-                exportPhoto(
-                    context = context,
-                    id = photoId,
-                    bitmap = bokehBitmap,
-                    photoProcessor = photoProcessor,
-                    metadata = metadata,
-                    sharpeningValue = sharpeningValue,
-                    noiseReductionValue = noiseReductionValue,
-                    chromaNoiseReductionValue = chromaNoiseReductionValue,
-                    photoQuality = photoQuality,
-                    preparedUltraHdrSource = preparedUltraHdrSource,
-                    preparedGainmapResult = preparedGainmapResult,
-                    bitmapComputationalBokehApplied = true,
+                val original = writeInternalOriginalPhoto(photoDir, decoded.bitmap, photoQuality) ?: return@withContext
+                markProcessingPhotoDisplayReady(photoId, original, metadata)
+                finalizeInternalYuvBitmap(
+                    context, photoId, decoded.bitmap, metadata, photoProcessor, shouldAutoSave,
+                    sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality, ownsBitmap = true,
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            PLog.e(TAG, "Failed to savePhoto", e)
+            PLog.e(TAG, "Failed to save YUV photo", e)
         } finally {
-            preparedUltraHdrSource?.hdrReference?.bitmap?.let { bitmap ->
-                if (!bitmap.isRecycled) bitmap.recycle()
-            }
-            preparedUltraHdrSource?.lutLuminanceGainMap?.bitmap?.let { bitmap ->
-                if (!bitmap.isRecycled) bitmap.recycle()
-            }
-            preparedUltraHdrSource?.sdrBase?.let { bitmap ->
-                if (bitmap !== bokehBitmap && bitmap !== previewBitmap && !bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
-            }
-            bokehBitmap?.let { bitmap ->
-                if (bitmap !== previewBitmap && !bitmap.isRecycled) bitmap.recycle()
-            }
-            previewBitmap?.let { bitmap ->
-                if (!bitmap.isRecycled) bitmap.recycle()
-            }
+            image.close()
+            bitmap?.takeUnless { it.isRecycled }?.recycle()
             endHdrWork(photoId)
-            discardUnpublishedCapture(context, photoId)
+            withContext(NonCancellable) { discardUnpublishedCapture(context, photoId) }
         }
     }
 
@@ -3929,8 +3988,10 @@ object GalleryManager {
         sharpeningValue: Float,
         noiseReductionValue: Float,
         chromaNoiseReductionValue: Float,
-        photoQuality: Int = 95
+        photoQuality: Int = 95,
+        ownsBitmap: Boolean = false
     ) = withContext(Dispatchers.IO) {
+        beginHdrWork(photoId)
         try {
             val photoDir = getPhotoDir(context, photoId)
             val photoFile = File(photoDir, PHOTO_FILE)
@@ -3941,6 +4002,7 @@ object GalleryManager {
                 saveCaptureBitmap(
                     context, photoId, bitmap, metadata, photoProcessor,
                     sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality,
+                    ownsBitmap = ownsBitmap,
                 )
                 return@withContext
             }
@@ -3952,34 +4014,19 @@ object GalleryManager {
                 throw IOException("Failed to publish final bitmap JPEG for $photoId")
             }
             markProcessingPhotoDisplayReady(photoId, photoFile, metadata)
-//            generateBokehPhoto(context, photoId, metadata, bitmap)
-            buildDetailHdrCache(
-                context = context,
-                photoId = photoId,
-                metadata = metadata,
-                sharpening = sharpeningValue,
-                noiseReduction = noiseReductionValue,
-                chromaNoiseReduction = chromaNoiseReductionValue
+            finalizeInternalYuvBitmap(
+                context, photoId, bitmap, metadata, photoProcessor, shouldAutoSave,
+                sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality,
+                ownsBitmap = ownsBitmap, updateThumbnail = true,
             )
-            updateThumbnail(context, photoId, photoProcessor, metadata, bitmap)
-
-            if (shouldAutoSave) {
-                exportPhoto(
-                    context,
-                    photoId,
-                    bitmap,
-                    photoProcessor,
-                    metadata,
-                    sharpeningValue,
-                    noiseReductionValue,
-                    chromaNoiseReductionValue,
-                    photoQuality
-                )
-            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to save bitmap photo", e)
         } finally {
-            discardUnpublishedCapture(context, photoId)
+            if (ownsBitmap && !bitmap.isRecycled) bitmap.recycle()
+            endHdrWork(photoId)
+            withContext(NonCancellable) { discardUnpublishedCapture(context, photoId) }
         }
     }
 
@@ -4203,7 +4250,7 @@ object GalleryManager {
         shouldMirror: Boolean,
         colorSpace: ColorSpace,
     ): Bitmap {
-        val stackResult = MultiFrameStacker.processHdrBurstYuv(
+        return MultiFrameStacker.processHdrBurstYuv(
             frames = buildYuvHdrStackFrames(
                 images = images,
                 frameSelection = frameSelection,
@@ -4212,9 +4259,8 @@ object GalleryManager {
             rotation = rotation,
             aspectRatio = aspectRatio,
             colorSpace = colorSpace,
+            mirrorHorizontal = shouldMirror,
         ) ?: throw IllegalStateException("Failed to stack and compose aligned HDR YUV frames")
-
-        return mirrorBitmapIfNeeded(stackResult, shouldMirror)
     }
 
     private fun buildYuvHdrStackFrames(
@@ -4371,70 +4417,45 @@ object GalleryManager {
         superResolutionScale: Float = 1.0f,
         frameGyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?> = emptyList(),
     ) = withContext(Dispatchers.IO) {
+        beginHdrWork(photoId)
+        var bitmap: Bitmap? = null
         try {
             val photoDir = getPhotoDir(context, photoId)
             val metadata = loadMetadata(context, photoId) ?: return@withContext
-
             deleteDeprecatedJxlStorage(photoDir)
-
-            var result = MultiFrameStacker.processBurst(
+            val result = MultiFrameStacker.processBurst(
                 images = images,
                 rotation = rotation,
                 aspectRatio = aspectRatio,
                 outputScale = if (useSuperResolution) superResolutionScale else 1f,
                 colorSpace = ColorSpace.get(metadata.colorSpace),
                 frameGyroWindows = frameGyroWindows,
-            )
-
-            if (result == null) return@withContext
-
-            if (metadata.isMirrored) {
-                result = BitmapUtils.flipHorizontal(result)
-            }
-
-            val previewBitmap = result
-
+                mirrorHorizontal = metadata.isMirrored,
+            ) ?: return@withContext
+            bitmap = result
             if (metadata.usesSystemCaptureStorage) {
-                try {
-                    saveCaptureBitmap(
-                        context, photoId, result, metadata, photoProcessor,
-                        sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality,
-                    )
-                } finally {
-                    if (!result.isRecycled) result.recycle()
-                }
-                return@withContext
-            }
-            val originalFile = writeInternalOriginalPhoto(photoDir, previewBitmap, photoQuality) ?: return@withContext
-            PLog.d(TAG, "saveYuvStackedPhoto internal original saved=${originalFile.name}")
-            markProcessingPhotoDisplayReady(photoId, originalFile, metadata)
-            generateBokehPhoto(context, photoId, metadata, previewBitmap)
-            // Auto Save
-            if (shouldAutoSave) {
-                val metadata = loadMetadata(context, photoId) ?: return@withContext
-                val exportBitmap = if (hasHighQualityPhoto(context, photoId)) {
-                    null
-                } else {
-                    PLog.w(TAG, "Internal HEIC unavailable; exporting stacked preview bitmap")
-                    result
-                }
-                exportPhoto(
-                    context,
-                    photoId,
-                    exportBitmap,
-                    photoProcessor,
-                    metadata,
-                    sharpeningValue,
-                    noiseReductionValue,
-                    chromaNoiseReductionValue,
-                    photoQuality
+                saveCaptureBitmap(
+                    context, photoId, result, metadata, photoProcessor,
+                    sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality,
+                    ownsBitmap = true,
+                )
+            } else {
+                val original = writeInternalOriginalPhoto(photoDir, result, photoQuality) ?: return@withContext
+                markProcessingPhotoDisplayReady(photoId, original, metadata)
+                finalizeInternalYuvBitmap(
+                    context, photoId, result, metadata, photoProcessor, shouldAutoSave,
+                    sharpeningValue, noiseReductionValue, chromaNoiseReductionValue, photoQuality, ownsBitmap = true,
                 )
             }
-            result.recycle()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            PLog.e(TAG, "Failed to savePhoto", e)
+            PLog.e(TAG, "Failed to save stacked YUV photo", e)
         } finally {
-            discardUnpublishedCapture(context, photoId)
+            images.forEach(SafeImage::close)
+            bitmap?.takeUnless { it.isRecycled }?.recycle()
+            endHdrWork(photoId)
+            withContext(NonCancellable) { discardUnpublishedCapture(context, photoId) }
         }
     }
 
@@ -6007,22 +6028,18 @@ object GalleryManager {
     ) {
         val metadata = loadMetadata(context, photoId) ?: run { image.close(); return }
         if (metadata.usesSystemCaptureStorage) {
-            val bitmap = image.use {
-                YuvProcessor.processAndToBitmap(it.image, metadata.ratio ?: AspectRatio.RATIO_4_3, metadata.rotation)
-            }
+            val decoded = decodeYuvCapture(
+                image, metadata.ratio ?: AspectRatio.RATIO_4_3, metadata.rotation, metadata, photoProcessor,
+            )
             try {
-                val oriented = if (metadata.isMirrored) BitmapUtils.flipHorizontal(bitmap) else bitmap
-                try {
-                    saveSystemBurstFrame(
-                        context, photoId, oriented, metadata, photoProcessor,
-                        metadata.sharpening ?: 0f, metadata.noiseReduction ?: 0f,
-                        metadata.chromaNoiseReduction ?: 0f, photoQuality,
-                    )
-                } finally {
-                    if (oriented !== bitmap && !oriented.isRecycled) oriented.recycle()
-                }
+                saveSystemBurstFrame(
+                    context, photoId, decoded.bitmap, metadata, photoProcessor,
+                    metadata.sharpening ?: 0f, metadata.noiseReduction ?: 0f,
+                    metadata.chromaNoiseReduction ?: 0f, photoQuality,
+                    lutAlreadyApplied = decoded.lutApplied, ownsBitmap = true,
+                )
             } finally {
-                if (!bitmap.isRecycled) bitmap.recycle()
+                if (!decoded.bitmap.isRecycled) decoded.bitmap.recycle()
             }
             return
         }
@@ -6160,6 +6177,8 @@ object GalleryManager {
         noiseReduction: Float,
         chromaNoiseReduction: Float,
         photoQuality: Int,
+        lutAlreadyApplied: Boolean = false,
+        ownsBitmap: Boolean = false,
     ) {
         // 每帧都是可独立查看、分享和删除的成片，不再保存额外的私有连拍副本。
         val frameId = if (metadata.isFinalizedCapture) UUID.randomUUID().toString() else groupId
@@ -6175,9 +6194,10 @@ object GalleryManager {
             saveCaptureBitmap(
                 context, frameId, bitmap, frameMetadata, photoProcessor,
                 sharpening, noiseReduction, chromaNoiseReduction, photoQuality,
+                lutAlreadyApplied = lutAlreadyApplied, ownsBitmap = ownsBitmap,
             )
         } finally {
-            discardUnpublishedCapture(context, frameId)
+            withContext(NonCancellable) { discardUnpublishedCapture(context, frameId) }
         }
     }
 

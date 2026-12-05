@@ -358,6 +358,7 @@ data class CameraState(
 
     // 是否正在拍照
     val isCapturing: Boolean = false,
+    val isShutterBlocked: Boolean = false,
     val photoCaptureProgress: PhotoCaptureProgress? = null,
 
     // LUT 设置

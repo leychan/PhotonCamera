@@ -180,6 +180,7 @@ object MultiFrameStacker {
         outputScale: Float = MultiFrameConfig.DEFAULT_SUPER_RESOLUTION_SCALE,
         colorSpace: ColorSpace,
         frameGyroWindows: List<com.hinnka.mycamera.camera.GyroExposureWindow?> = emptyList(),
+        mirrorHorizontal: Boolean = false,
     ): Bitmap? {
         if (images.isEmpty()) return null
 
@@ -214,6 +215,7 @@ object MultiFrameStacker {
                 outputWidth = outputDimensions.width(),
                 outputHeight = outputDimensions.height(),
                 rotation = rotation,
+                mirrorHorizontal = mirrorHorizontal,
                 colorSpace = colorSpace,
                 inputFormat = inputFormat,
                 outputScale = scale,
@@ -236,6 +238,7 @@ object MultiFrameStacker {
         rotation: Int,
         aspectRatio: AspectRatio?,
         colorSpace: ColorSpace,
+        mirrorHorizontal: Boolean = false,
     ): Bitmap? {
         if (frames.size < 3) return null
         val images = frames.map { it.image }
@@ -257,6 +260,7 @@ object MultiFrameStacker {
                 outputWidth = dimensions.width(),
                 outputHeight = dimensions.height(),
                 rotation = rotation,
+                mirrorHorizontal = mirrorHorizontal,
                 colorSpace = colorSpace,
                 inputFormat = inputFormat,
             ).processHdr(

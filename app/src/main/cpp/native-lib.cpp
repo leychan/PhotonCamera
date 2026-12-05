@@ -2213,157 +2213,113 @@ Java_com_hinnka_mycamera_utils_YuvProcessor_processToFile(
   return JNI_TRUE;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_hinnka_mycamera_utils_YuvProcessor_getInterleavedChromaOrder(
+    JNIEnv *env, jobject /* this */, jobject uBuffer, jobject vBuffer) {
+  const auto u = reinterpret_cast<uintptr_t>(env->GetDirectBufferAddress(uBuffer));
+  const auto v = reinterpret_cast<uintptr_t>(env->GetDirectBufferAddress(vBuffer));
+  if (u == 0 || v == 0) return 0;
+  return u + 1 == v ? 1 : v + 1 == u ? -1 : 0;
+}
+
 /**
  * 仅处理预览：旋转、裁切，并输出为 8-bit Bitmap
  */
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_hinnka_mycamera_utils_YuvProcessor_processToBitmap(
     JNIEnv *env, jobject /* this */, jobject yBuffer, jobject uBuffer,
-    jobject vBuffer, jint width, jint height, jint yRowStride, jint uvRowStride,
-    jint uvPixelStride, jint rotation, jint targetWR, jint targetHR,
-    jint format, jobject outBitmap8) {
+    jobject vBuffer, jint width, jint height, jint yRowStride, jint yPixelStride,
+    jint uRowStride, jint uPixelStride, jint vRowStride, jint vPixelStride,
+    jint rotation, jboolean mirrorHorizontal, jboolean isP010, jfloat codeMax,
+    jfloatArray matrix, jfloatArray offset, jobject outBitmap8) {
+  const auto *yData = static_cast<const uint8_t *>(env->GetDirectBufferAddress(yBuffer));
+  const auto *uData = static_cast<const uint8_t *>(env->GetDirectBufferAddress(uBuffer));
+  const auto *vData = static_cast<const uint8_t *>(env->GetDirectBufferAddress(vBuffer));
+  AndroidBitmapInfo info;
+  if (!yData || !uData || !vData || AndroidBitmap_getInfo(env, outBitmap8, &info) < 0) {
+    return JNI_FALSE;
+  }
+
+  // Use exactly the same column-major conversion and offsets as the GL shader.
+  float m[9], o[3];
+  env->GetFloatArrayRegion(matrix, 0, 9, m);
+  env->GetFloatArrayRegion(offset, 0, 3, o);
+  if (env->ExceptionCheck()) return JNI_FALSE;
+
+  const bool swapped = rotation == 90 || rotation == 270;
+  const int rotatedWidth = swapped ? height : width;
+  const int rotatedHeight = swapped ? width : height;
+  const int outWidth = static_cast<int>(info.width);
+  const int outHeight = static_cast<int>(info.height);
+  if (outWidth > rotatedWidth || outHeight > rotatedHeight ||
+      info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+    return JNI_FALSE;
+  }
+  const int cropX = ((rotatedWidth - outWidth) / 4) * 2;
+  const int cropY = ((rotatedHeight - outHeight) / 4) * 2;
+  const int uvMaxX = (width - 1) / 2;
+  const int uvMaxY = (height - 1) / 2;
+  const float invCodeMax = 1.0f / codeMax;
+  const int stride = info.stride / 4;
 
   void *bitmapPixels;
-  if (AndroidBitmap_lockPixels(env, outBitmap8, &bitmapPixels) < 0) {
-    LOGE("Failed to lock bitmap pixels");
-    return;
-  }
-  auto *ptr8 = static_cast<uint32_t *>(bitmapPixels);
+  if (AndroidBitmap_lockPixels(env, outBitmap8, &bitmapPixels) < 0) return JNI_FALSE;
+  auto *output = static_cast<uint32_t *>(bitmapPixels);
 
-  AndroidBitmapInfo info;
-  AndroidBitmap_getInfo(env, outBitmap8, &info);
+  const auto code = [isP010](const uint8_t *sample) -> float {
+    return isP010 ? static_cast<float>(readValue<uint16_t>(sample, false) >> 6) : *sample;
+  };
+  const auto toByte = [](float value) -> uint32_t {
+    return static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, value)) * 255.0f + 0.5f);
+  };
 
-  auto *yData = static_cast<uint8_t *>(env->GetDirectBufferAddress(yBuffer));
-  auto *uData = static_cast<uint8_t *>(env->GetDirectBufferAddress(uBuffer));
-  auto *vData = static_cast<uint8_t *>(env->GetDirectBufferAddress(vBuffer));
+  // Tiling keeps the source rows hot when the output walks columns (90° or 270°).
+  constexpr int tileSize = 32;
+#pragma omp parallel for collapse(2) num_threads(4)
+  for (int tileY = 0; tileY < outHeight; tileY += tileSize) {
+    for (int tileX = 0; tileX < outWidth; tileX += tileSize) {
+      for (int y = tileY; y < std::min(tileY + tileSize, outHeight); ++y) {
+        for (int x = tileX; x < std::min(tileX + tileSize, outWidth); ++x) {
+          const int rx = (mirrorHorizontal ? outWidth - 1 - x : x) + cropX;
+          const int ry = y + cropY;
+          int sx = rx, sy = ry;
+          if (rotation == 90) {
+            sx = ry;
+            sy = height - 1 - rx;
+          } else if (rotation == 180) {
+            sx = width - 1 - rx;
+            sy = height - 1 - ry;
+          } else if (rotation == 270) {
+            sx = width - 1 - ry;
+            sy = rx;
+          }
 
-  if (yData == nullptr || uData == nullptr || vData == nullptr) {
-    LOGE("Failed to get buffer addresses");
-    AndroidBitmap_unlockPixels(env, outBitmap8);
-    return;
-  }
-
-  bool isP010 = (format == 0x36);
-  int rotatedWidth = (rotation == 90 || rotation == 270) ? height : width;
-  int rotatedHeight = (rotation == 90 || rotation == 270) ? width : height;
-
-  // === 裁切计算 ===
-  bool currentIsLandscape = (rotatedWidth >= rotatedHeight);
-  int tw, th;
-  if (currentIsLandscape) {
-    tw = (targetWR >= targetHR) ? targetWR : targetHR;
-    th = (targetWR >= targetHR) ? targetHR : targetWR;
-  } else {
-    tw = (targetWR >= targetHR) ? targetHR : targetWR;
-    th = (targetWR >= targetHR) ? targetWR : targetHR;
-  }
-
-  int finalWidth, finalHeight;
-  if ((long long)rotatedWidth * th > (long long)tw * rotatedHeight) {
-    finalHeight = (rotatedHeight / 2) * 2;
-    finalWidth = (int)(((long long)finalHeight * tw / th) / 2) * 2;
-  } else {
-    finalWidth = (rotatedWidth / 2) * 2;
-    finalHeight = (int)(((long long)finalWidth * th / tw) / 2) * 2;
-  }
-
-  // 匹配 Bitmap 尺寸
-  finalWidth = std::min(finalWidth, (int)info.width);
-  finalHeight = std::min(finalHeight, (int)info.height);
-
-  int cropX = ((rotatedWidth - finalWidth) / 4) * 2;
-  int cropY = ((rotatedHeight - finalHeight) / 4) * 2;
-
-  int stride = info.stride / 4;
-
-#pragma omp parallel for num_threads(4)
-  for (int y = 0; y < finalHeight; y++) {
-    for (int x = 0; x < finalWidth; x++) {
-      int rx = x + cropX;
-      int ry = y + cropY;
-      int sx, sy;
-      if (rotation == 90) {
-        sx = ry;
-        sy = height - 1 - rx;
-      } else if (rotation == 180) {
-        sx = width - 1 - rx;
-        sy = height - 1 - ry;
-      } else if (rotation == 270) {
-        sx = width - 1 - ry;
-        sy = rx;
-      } else { // 0
-        sx = rx;
-        sy = ry;
+          const float fx = std::clamp((sx - 0.5f) * 0.5f, 0.0f, static_cast<float>(uvMaxX));
+          const float fy = std::clamp((sy - 0.5f) * 0.5f, 0.0f, static_cast<float>(uvMaxY));
+          const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
+          const int x1 = std::min(x0 + 1, uvMaxX), y1 = std::min(y0 + 1, uvMaxY);
+          const float wx = fx - x0, wy = fy - y0;
+          const auto chroma = [&](const uint8_t *plane, int rowStride, int pixelStride) {
+            const float a = code(plane + y0 * rowStride + x0 * pixelStride);
+            const float b = code(plane + y0 * rowStride + x1 * pixelStride);
+            const float c = code(plane + y1 * rowStride + x0 * pixelStride);
+            const float d = code(plane + y1 * rowStride + x1 * pixelStride);
+            return ((a + (b - a) * wx) * (1.0f - wy) + (c + (d - c) * wx) * wy) * invCodeMax;
+          };
+          const float luma = code(yData + sy * yRowStride + sx * yPixelStride) * invCodeMax - o[0];
+          const float cb = chroma(uData, uRowStride, uPixelStride) - o[1];
+          const float cr = chroma(vData, vRowStride, vPixelStride) - o[2];
+          const uint32_t r = toByte(m[0] * luma + m[6] * cr);
+          const uint32_t g = toByte(m[1] * luma + m[4] * cb + m[7] * cr);
+          const uint32_t b = toByte(m[2] * luma + m[5] * cb);
+          output[y * stride + x] = (255u << 24) | (b << 16) | (g << 8) | r;
+        }
       }
-
-      // 使用双线性色度插值替代最近邻，消除彩色边缘锯齿与彩边发虚
-      const int uvMaxX = std::max(0, (width + 1) / 2 - 1);
-      const int uvMaxY = std::max(0, (height + 1) / 2 - 1);
-      const float uvFx = std::max(0.0f, std::min(static_cast<float>(uvMaxX), (static_cast<float>(sx) - 0.5f) * 0.5f));
-      const float uvFy = std::max(0.0f, std::min(static_cast<float>(uvMaxY), (static_cast<float>(sy) - 0.5f) * 0.5f));
-      const int uvX0 = static_cast<int>(uvFx);
-      const int uvY0 = static_cast<int>(uvFy);
-      const int uvX1 = std::min(uvMaxX, uvX0 + 1);
-      const int uvY1 = std::min(uvMaxY, uvY0 + 1);
-      const float wx = uvFx - static_cast<float>(uvX0);
-      const float wy = uvFy - static_cast<float>(uvY0);
-      const float w00 = (1.0f - wx) * (1.0f - wy);
-      const float w10 = wx * (1.0f - wy);
-      const float w01 = (1.0f - wx) * wy;
-      const float w11 = wx * wy;
-
-      float Y_val, U_val, V_val;
-      if (isP010) {
-        Y_val = (float)readValue<uint16_t>(yData + sy * yRowStride + sx * 2,
-                                           false) /
-                65535.0f;
-        const float u00 = static_cast<float>(readValue<uint16_t>(uData + uvY0 * uvRowStride + uvX0 * uvPixelStride, false));
-        const float u10 = static_cast<float>(readValue<uint16_t>(uData + uvY0 * uvRowStride + uvX1 * uvPixelStride, false));
-        const float u01 = static_cast<float>(readValue<uint16_t>(uData + uvY1 * uvRowStride + uvX0 * uvPixelStride, false));
-        const float u11 = static_cast<float>(readValue<uint16_t>(uData + uvY1 * uvRowStride + uvX1 * uvPixelStride, false));
-        const float v00 = static_cast<float>(readValue<uint16_t>(vData + uvY0 * uvRowStride + uvX0 * uvPixelStride, false));
-        const float v10 = static_cast<float>(readValue<uint16_t>(vData + uvY0 * uvRowStride + uvX1 * uvPixelStride, false));
-        const float v01 = static_cast<float>(readValue<uint16_t>(vData + uvY1 * uvRowStride + uvX0 * uvPixelStride, false));
-        const float v11 = static_cast<float>(readValue<uint16_t>(vData + uvY1 * uvRowStride + uvX1 * uvPixelStride, false));
-        U_val = (u00 * w00 + u10 * w10 + u01 * w01 + u11 * w11 - 32768.0f) / 65535.0f;
-        V_val = (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11 - 32768.0f) / 65535.0f;
-      } else {
-        Y_val = (float)yData[sy * yRowStride + sx] / 255.0f;
-        const float u00 = static_cast<float>(uData[uvY0 * uvRowStride + uvX0 * uvPixelStride]);
-        const float u10 = static_cast<float>(uData[uvY0 * uvRowStride + uvX1 * uvPixelStride]);
-        const float u01 = static_cast<float>(uData[uvY1 * uvRowStride + uvX0 * uvPixelStride]);
-        const float u11 = static_cast<float>(uData[uvY1 * uvRowStride + uvX1 * uvPixelStride]);
-        const float v00 = static_cast<float>(vData[uvY0 * uvRowStride + uvX0 * uvPixelStride]);
-        const float v10 = static_cast<float>(vData[uvY0 * uvRowStride + uvX1 * uvPixelStride]);
-        const float v01 = static_cast<float>(vData[uvY1 * uvRowStride + uvX0 * uvPixelStride]);
-        const float v11 = static_cast<float>(vData[uvY1 * uvRowStride + uvX1 * uvPixelStride]);
-        U_val = (u00 * w00 + u10 * w10 + u01 * w01 + u11 * w11 - 128.0f) / 255.0f;
-        V_val = (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11 - 128.0f) / 255.0f;
-      }
-
-      float R, G, B;
-      if (isP010) {
-        R = Y_val + 1.4746f * V_val;
-        G = Y_val - 0.16455f * U_val - 0.57135f * V_val;
-        B = Y_val + 1.8814f * U_val;
-      } else {
-        R = Y_val + 1.402f * V_val;
-        G = Y_val - 0.344136f * U_val - 0.714136f * V_val;
-        B = Y_val + 1.772f * U_val;
-      }
-
-      // 四舍五入避免 8-bit 向下截断导致的暗部轻微阶梯损失
-      uint32_t r8 =
-          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, R)) * 255.0f + 0.5f);
-      uint32_t g8 =
-          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, G)) * 255.0f + 0.5f);
-      uint32_t b8 =
-          static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, B)) * 255.0f + 0.5f);
-      ptr8[y * stride + x] = (255u << 24) | (b8 << 16) | (g8 << 8) | r8;
     }
   }
 
   AndroidBitmap_unlockPixels(env, outBitmap8);
+  return JNI_TRUE;
 }
 
 struct ExifData {

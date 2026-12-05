@@ -12,6 +12,9 @@ data class LutRenderLayer(
     val colorRecipeParams: ColorRecipeParams?
 )
 
+fun LutRenderLayer?.isEffective(): Boolean =
+    this != null && (lutConfig != null || colorRecipeParams?.hasVisualAdjustments() == true)
+
 data class ResolvedColorCorrectionStack(
     val target: BaselineColorCorrectionTarget?,
     val baselineLutId: String? = null,
@@ -69,7 +72,7 @@ class ColorCorrectionPipelineResolver(
         lutId: String?,
         colorRecipeParams: ColorRecipeParams?,
     ): LutRenderLayer? {
-        if (lutId == null && colorRecipeParams == null) return null
+        if (lutId == null && colorRecipeParams?.hasVisualAdjustments() != true) return null
         return LutRenderLayer(
             lutConfig = lutId?.let { lutManager.loadLut(it) },
             colorRecipeParams = colorRecipeParams ?: ColorRecipeParams.DEFAULT,

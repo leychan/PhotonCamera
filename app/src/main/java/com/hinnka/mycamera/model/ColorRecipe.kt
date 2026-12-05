@@ -4,6 +4,7 @@ import androidx.annotation.Keep
 import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.hinnka.mycamera.R
+import com.hinnka.mycamera.lut.CurveUtils
 
 /**
  * 色彩配方参数数据类
@@ -93,7 +94,14 @@ data class ColorRecipeParams(
     /**
      * 检查参数是否为默认值（无任何调整）
      */
-    fun isDefault(): Boolean {
+    fun isDefault(): Boolean = remarks.isNullOrEmpty() && hasDefaultColorValues() &&
+        masterCurvePoints == null && redCurvePoints == null && greenCurvePoints == null && blueCurvePoints == null
+
+    /** Use the renderer's identity-curve test and ignore metadata such as remarks. */
+    fun hasVisualAdjustments(): Boolean = !hasDefaultColorValues() ||
+        !CurveUtils.isIdentity(masterCurvePoints, redCurvePoints, greenCurvePoints, blueCurvePoints)
+
+    private fun hasDefaultColorValues(): Boolean {
         return exposure == 0f &&
                 contrast == 1f &&
                 tonality == 0f &&
@@ -162,12 +170,7 @@ data class ColorRecipeParams(
                 gradingHighlightAmount == 0f &&
                 gradingHighlightLuminance == 0f &&
                 gradingBalance == 0f &&
-                gradingBlending == 0.5f &&
-                remarks.isNullOrEmpty() &&
-                masterCurvePoints == null &&
-                redCurvePoints == null &&
-                greenCurvePoints == null &&
-                blueCurvePoints == null
+                gradingBlending == 0.5f
     }
 
     /**
