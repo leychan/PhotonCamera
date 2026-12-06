@@ -82,6 +82,20 @@ internal class RawForwardPreviewEngineGl(
         }
     }
 
+    /** Prepare at most one high-resolution color target while this camera frame still renders at 1280. */
+    fun warmLiveTargets(width: Int, height: Int): Boolean {
+        val targets = gl.live
+        val next = when {
+            !targets.profile.matches(width, height) -> targets.profile
+            !targets.tone.matches(width, height) -> targets.tone
+            preparedCache?.frame?.let { it.toneInput.colorEngine.isHncs || it.adjustments.isActive } == true &&
+                !targets.postTone.matches(width, height) -> targets.postTone
+            else -> return true
+        }
+        next.ensure(width, height)
+        return false
+    }
+
     /** Returns linear ProPhoto after forward color calibration, with RAW exposure coverage in alpha. */
     fun prepare(
         cameraTextureId: Int,
@@ -89,6 +103,7 @@ internal class RawForwardPreviewEngineGl(
         height: Int,
         metadata: RawMetadata,
     ): PreparedFrame? {
+        gl.active = if (maxOf(width, height) > 1280) gl.live else gl.standard
         val assets = selection?.assets ?: return null
         preparedCache?.let { cached ->
             if (cached.assets === assets && cached.metadata === metadata && cached.cameraTextureId == cameraTextureId &&
@@ -377,6 +392,12 @@ internal class RawForwardPreviewEngineGl(
         lastFailure = message
     }
 
+    fun releaseLiveTargets() {
+        gl.live.release()
+        gl.active = gl.standard
+        preparedCache = null
+    }
+
     fun resetAfterContextLoss() {
         gl = Gl()
         preparedCache = null
@@ -409,9 +430,24 @@ internal class RawForwardPreviewEngineGl(
         val hncs = HncsOutputLinearPass(quad)
         val adjustment = RawAdjustmentPass(quad, logDiagnostics = false)
         private val filmic = DarktableFilmicHighlightReconstructionAlgorithm(quad)
-        val profile = Target("RAW preview ProPhoto")
-        val tone = Target("RAW preview engine")
-        val postTone = Target("RAW preview post-tone output")
+        class Targets {
+            val profile = PreviewColorTarget("RAW preview ProPhoto")
+            val tone = PreviewColorTarget("RAW preview engine")
+            val postTone = PreviewColorTarget("RAW preview post-tone output")
+
+            fun release() {
+                profile.release()
+                tone.release()
+                postTone.release()
+            }
+        }
+
+        val standard = Targets()
+        val live = Targets()
+        var active = standard
+        val profile get() = active.profile
+        val tone get() = active.tone
+        val postTone get() = active.postTone
         private var neutralGain = 0
         private var activeEngine: RawRenderingEngine? = null
 
@@ -472,42 +508,10 @@ internal class RawForwardPreviewEngineGl(
             linear.release()
             dcp.release()
             curves.release()
-            profile.release()
-            tone.release()
-            postTone.release()
+            standard.release()
+            live.release()
             MgcGlesSurfaces.deleteTextures(neutralGain)
             neutralGain = 0
-        }
-    }
-
-    private class Target(private val label: String) {
-        var texture = 0
-            private set
-        var framebuffer = 0
-            private set
-        private var width = 0
-        private var height = 0
-
-        fun ensure(width: Int, height: Int) {
-            if (texture != 0 && this.width == width && this.height == height) return
-            release()
-            val color = MgcGlesSurfaces.texture(GLES30.GL_RGBA16F, width, height, label, GLES30.GL_LINEAR)
-            try {
-                framebuffer = MgcGlesSurfaces.framebuffer(label, color)
-            } catch (failure: RuntimeException) {
-                MgcGlesSurfaces.deleteTextures(color)
-                throw failure
-            }
-            texture = color
-            this.width = width
-            this.height = height
-        }
-
-        fun release() {
-            MgcGlesSurfaces.deleteFramebuffers(framebuffer)
-            MgcGlesSurfaces.deleteTextures(texture)
-            texture = 0
-            framebuffer = 0
         }
     }
 

@@ -28,6 +28,8 @@ internal class RawPreviewDemosaicGl {
         val metadata: RawMetadata,
         val crop: RawPhysicalCrop,
         val faceSamplingArea: PhotonPgtmSamplingArea?,
+        val warmingLiveTargets: Boolean,
+        val highResolutionReady: Boolean,
     )
 
     private data class CropKey(
@@ -47,8 +49,10 @@ internal class RawPreviewDemosaicGl {
         private var width = 0
         private var height = 0
 
+        fun matches(width: Int, height: Int) = id != 0 && this.width == width && this.height == height
+
         fun ensure(width: Int, height: Int) {
-            if (id != 0 && this.width == width && this.height == height) return
+            if (matches(width, height)) return
             release()
             id = MgcGlesSurfaces.texture(format, width, height, label, filter)
             this.width = width
@@ -88,8 +92,11 @@ internal class RawPreviewDemosaicGl {
     private val raw = Texture(GLES30.GL_R16UI, GLES30.GL_NEAREST, "RAW preview input")
     private val packedRaw = Texture(GLES30.GL_R8UI, GLES30.GL_NEAREST, "Packed RAW preview input")
     private val shading = Texture(GLES30.GL_RGBA16F, GLES30.GL_LINEAR, "RAW preview shading")
+    private val liveOutput = Texture(GLES30.GL_RGBA16F, GLES30.GL_LINEAR, "Live RAW preview output")
     private val output = Texture(GLES30.GL_RGBA16F, GLES30.GL_LINEAR, "RAW preview output")
     private var program: Program? = null
+    private var mhcProgram: Program? = null
+    private var mhcAttempted = false
     private var initializationAttempted = false
     private var maxTextureSize = 0
     private var cropKey: CropKey? = null
@@ -105,6 +112,7 @@ internal class RawPreviewDemosaicGl {
         frame: PreviewRawFrame,
         maxLongEdge: Int = 1280,
         streamAspectRatio: Float? = null,
+        warmLiveTargets: ((Int, Int) -> Boolean)? = null,
     ): Frame? {
         require(maxLongEdge > 0)
         try {
@@ -126,7 +134,7 @@ internal class RawPreviewDemosaicGl {
                 ?: characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
                 ?: return null
             if (cfa !in CFA_OFFSETS.indices) return null
-            val activeProgram = getProgram() ?: return null
+            val cellProgram = getProgram() ?: return null
             val crop = resolveCrop(width, height, characteristics, frame.result, streamAspectRatio, frame.rawBlackBorderCrop)
             val source = crop.sourceBounds
             // Packed rows must start on a whole group. The shader skips any leading sites.
@@ -150,21 +158,38 @@ internal class RawPreviewDemosaicGl {
 
             val cellWidth = crop.width / 2
             val cellHeight = crop.height / 2
-            val scale = (maxLongEdge.toDouble() / maxOf(cellWidth, cellHeight)).coerceAtMost(1.0)
-            val previewWidth = (cellWidth * scale).roundToInt().coerceAtLeast(1)
-            val previewHeight = (cellHeight * scale).roundToInt().coerceAtLeast(1)
+            val cellLongEdge = maxOf(cellWidth, cellHeight)
+            val sensorLongEdge = maxOf(crop.width, crop.height)
+            val highResolution = maxLongEdge > 1280 && sensorLongEdge > 1280
+            val mhc = if (highResolution) getMhcProgram() else null
+            val desiredScale = minOf(1.0, minOf(maxLongEdge, 1920).toDouble() / sensorLongEdge)
+            val desiredWidth = ((crop.width * desiredScale / 2).roundToInt() * 2).coerceAtLeast(2)
+            val desiredHeight = ((crop.height * desiredScale / 2).roundToInt() * 2).coerceAtLeast(2)
+            val warming = when {
+                mhc == null -> false
+                !liveOutput.matches(desiredWidth, desiredHeight) -> {
+                    liveOutput.ensure(desiredWidth, desiredHeight)
+                    true
+                }
+                else -> warmLiveTargets?.invoke(desiredWidth, desiredHeight) == false
+            }
+            val useMhc = mhc != null && !warming
+            val cellScale = minOf(1.0, minOf(1280, maxLongEdge).toDouble() / cellLongEdge)
+            val previewWidth = if (useMhc) desiredWidth else (cellWidth * cellScale).roundToInt().coerceAtLeast(1)
+            val previewHeight = if (useMhc) desiredHeight else (cellHeight * cellScale).roundToInt().coerceAtLeast(1)
             GLES31.glActiveTexture(GLES31.GL_TEXTURE0)
             // A zoom change only modifies the uploaded rectangle, so RAW storage is reused.
             val inputTexture = if (isPacked) packedRaw else raw
             inputTexture.ensure(inputWidth, inputHeight)
-            output.ensure(previewWidth, previewHeight)
+            val target = if (useMhc) liveOutput else output
+            target.ensure(previewWidth, previewHeight)
             uploadRaw(image, inputTexture.id, inputRegion, sourceRowWidth, isPacked)
             val useShading = uploadShading(metadata)
             checkGl("upload")
             val packedXOffset = source.left and (groupPixels - 1)
             dispatch(
-                activeProgram, inputTexture.id, groupShift, packedXOffset, metadata, crop, previewWidth,
-                previewHeight, useShading,
+                if (useMhc) checkNotNull(mhc) else cellProgram, inputTexture.id, groupShift, packedXOffset, metadata, crop, previewWidth,
+                previewHeight, useShading, target.id,
             )
             checkGl("demosaic")
             val faceSamplingArea = if (frame.rawBlackBorderCrop != null && metadata.faceRects.isNotEmpty()) {
@@ -178,7 +203,7 @@ internal class RawPreviewDemosaicGl {
             } else {
                 null
             }
-            return Frame(output.id, previewWidth, previewHeight, metadata, crop, faceSamplingArea)
+            return Frame(target.id, previewWidth, previewHeight, metadata, crop, faceSamplingArea, warming, useMhc)
         } catch (error: IllegalStateException) {
             PLog.w(TAG, "RAW preview frame unavailable: ${error.message}")
             return null
@@ -336,6 +361,11 @@ internal class RawPreviewDemosaicGl {
             return false
         }
         if (lastShadingWidth == width && lastShadingHeight == height && map.contentEquals(lastShadingMap)) return true
+        // Reject invalid HAL gains before converting to half: infinity times a dark site produces NaN.
+        if (map.any { !it.isFinite() || it !in 0f..65504f }) {
+            if (shading.id == 0) shading.ensure(1, 1)
+            return false
+        }
         shading.ensure(width, height)
         val staging = packedShadingMap?.takeIf { it.capacity() >= map.size }
             ?: ByteBuffer.allocateDirect(map.size * Short.SIZE_BYTES).order(ByteOrder.nativeOrder())
@@ -367,6 +397,7 @@ internal class RawPreviewDemosaicGl {
         previewWidth: Int,
         previewHeight: Int,
         useShading: Boolean,
+        outputId: Int,
     ) {
         val source = crop.sourceBounds
         val active = crop.activeSourceBounds
@@ -389,7 +420,7 @@ internal class RawPreviewDemosaicGl {
         GLES31.glUniform2f(program.shadingActiveSize, active.width().toFloat(), active.height().toFloat())
         GLES31.glUniform2i(program.shadingOrigin, source.left - active.left, source.top - active.top)
         GLES31.glUniform1i(program.sensorRowPhase, crop.sensorOriginY and 1)
-        GLES31.glBindImageTexture(0, output.id, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
+        GLES31.glBindImageTexture(0, outputId, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES30.GL_RGBA16F)
         // Complete previous shader reads of the reusable output before its next image writes.
         GLES31.glMemoryBarrier(GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
         GLES31.glDispatchCompute(
@@ -426,6 +457,15 @@ internal class RawPreviewDemosaicGl {
         return Program(id).also { program = it }
     }
 
+    private fun getMhcProgram(): Program? {
+        if (!mhcAttempted) {
+            mhcAttempted = true
+            val id = RawGlesProgram.compileCompute(MHC_SHADER, "RAW preview MHC develop")
+            if (id != 0) mhcProgram = Program(id)
+        }
+        return mhcProgram
+    }
+
     private fun configureUnpack(alignment: Int = 4, rowLength: Int = 0) {
         GLES31.glBindBuffer(GLES31.GL_PIXEL_UNPACK_BUFFER, 0)
         GLES31.glPixelStorei(GLES31.GL_UNPACK_ALIGNMENT, alignment)
@@ -439,22 +479,29 @@ internal class RawPreviewDemosaicGl {
         check(error == GLES31.GL_NO_ERROR) { "$operation GL error 0x${error.toString(16)}" }
     }
 
+    fun releaseLiveTarget() = liveOutput.release()
+
     fun release() {
         program?.let { GLES31.glDeleteProgram(it.id) }
+        mhcProgram?.let { GLES31.glDeleteProgram(it.id) }
         raw.release()
         packedRaw.release()
         shading.release()
+        liveOutput.release()
         output.release()
         resetAfterContextLoss()
     }
 
     fun resetAfterContextLoss() {
         program = null
+        mhcProgram = null
+        mhcAttempted = false
         initializationAttempted = false
         maxTextureSize = 0
         raw.reset()
         packedRaw.reset()
         shading.reset()
+        liveOutput.reset()
         output.reset()
         cropKey = null
         lastCrop = null
@@ -477,7 +524,7 @@ internal class RawPreviewDemosaicGl {
             }
         }
 
-        internal val SHADER = """
+        private val BAYER_INPUT = """
             #version 310 es
             layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
             precision highp float;
@@ -551,9 +598,16 @@ internal class RawPreviewDemosaicGl {
                 );
             }
 
+        """.trimIndent()
+
+        internal val SHADER = BAYER_INPUT + "\n" + """
             void main() {
                 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
                 if (any(greaterThanEqual(p, uPreviewSize))) return;
+                if (uPreviewSize == uCellSize) {
+                    imageStore(uOutput, ivec2(p.x, uPreviewSize.y - 1 - p.y), bayerCell(p));
+                    return;
+                }
                 vec2 ratio = vec2(uCellSize) / vec2(uPreviewSize);
                 vec2 lo = vec2(p) * ratio;
                 vec2 hi = min(vec2(p + 1) * ratio, vec2(uCellSize));
@@ -569,6 +623,148 @@ internal class RawPreviewDemosaicGl {
                 }
                 vec4 rgbAndCoverage = integrated / ((hi.x - lo.x) * (hi.y - lo.y));
                 imageStore(uOutput, ivec2(p.x, uPreviewSize.y - 1 - p.y), rgbAndCoverage);
+            }
+        """.trimIndent()
+
+        // Separate compute programs keep shared memory and MHC work out of ordinary preview.
+        internal val MHC_SHADER = BAYER_INPUT + "\n" + """
+            // 6728 bytes of Bayer data plus 3072 bytes of packed reconstructions and rounding residuals.
+            shared vec2 tile[29 * 29];
+            shared uint reconstructed[16 * 16 * 3];
+            ivec2 tileOrigin;
+            bool cached;
+
+            int phase(ivec2 p) {
+                return (p.x & 1) + 2 * (p.y & 1);
+            }
+
+            vec2 readSite(ivec2 p) {
+                // RAW upload starts at the crop origin. Extend each CFA phase separately so
+                // border taps stay inside that crop and never substitute red for green.
+                ivec2 parity = p & ivec2(1);
+                ivec2 cell = clamp(p >> 1, ivec2(0), uCellSize - 1);
+                int offset = phase(parity);
+                int channel = offset == uCfaOffsets.r ? 0 : offset == uCfaOffsets.g ? 1 :
+                              offset == uCfaOffsets.b ? 2 : 3;
+                return site(2 * cell, channel, offset);
+            }
+
+            vec2 sampleSite(ivec2 p) {
+                if (!cached) return readSite(p);
+                ivec2 local = p - tileOrigin;
+                return tile[local.y * 29 + local.x];
+            }
+
+            vec4 reconstruct(ivec2 p) {
+                float c = sampleSite(p).x;
+                float h = sampleSite(p + ivec2(-1,0)).x + sampleSite(p + ivec2(1,0)).x;
+                float v = sampleSite(p + ivec2(0,-1)).x + sampleSite(p + ivec2(0,1)).x;
+                float hh = sampleSite(p + ivec2(-2,0)).x + sampleSite(p + ivec2(2,0)).x;
+                float vv = sampleSite(p + ivec2(0,-2)).x + sampleSite(p + ivec2(0,2)).x;
+                float d = sampleSite(p + ivec2(-1,-1)).x + sampleSite(p + ivec2(1,1)).x +
+                          sampleSite(p + ivec2(-1,1)).x + sampleSite(p + ivec2(1,-1)).x;
+                vec3 rgb;
+                int offset = phase(p);
+                if (offset == uCfaOffsets.r || offset == uCfaOffsets.a) {
+                    float green = (4.0*c + 2.0*(h+v) - hh-vv) * 0.125;
+                    float opposite = (6.0*c + 2.0*d - 1.5*(hh+vv)) * 0.125;
+                    rgb = offset == uCfaOffsets.r ? vec3(c,green,opposite) : vec3(opposite,green,c);
+                } else {
+                    float horizontal = (5.0*c + 4.0*h - hh - d + 0.5*vv) * 0.125;
+                    float vertical = (5.0*c + 4.0*v - vv - d + 0.5*hh) * 0.125;
+                    bool redRow = (p.y & 1) == (uCfaOffsets.r >> 1);
+                    rgb = redRow ? vec3(horizontal,c,vertical) : vec3(vertical,c,horizontal);
+                }
+                // Use normalized, unshaded sensor signals for the original Bayer-cell exposure coverage.
+                ivec2 base = p - (p & ivec2(1));
+                float peak = max(max(sampleSite(base).y, sampleSite(base + ivec2(1,0)).y),
+                                 max(sampleSite(base + ivec2(0,1)).y, sampleSite(base + ivec2(1)).y));
+                return vec4(rgb, 1.0 - smoothstep(0.95, 1.0, peak));
+            }
+
+            vec2 sensorPosition(ivec2 outputPixel) {
+                // Both paths cover the same crop edges. Integer sensor coordinates denote pixel centers.
+                return (vec2(outputPixel) + 0.5) * (vec2(2 * uCellSize) / vec2(uPreviewSize)) - 0.5;
+            }
+
+            void storeRgb(ivec2 slot, ivec2 site) {
+                vec4 v = reconstruct(site) * vec4(0.25,0.25,0.25,1.0);
+                int i = (slot.y * 16 + slot.x) * 3;
+                // Explicitly split the float mantissa. A pack/unpack round trip in this
+                // expression can be folded by a driver before the shared store rounds it.
+                vec4 approx = uintBitsToFloat(floatBitsToUint(v) & uvec4(0xffffe000u));
+                uvec2 bits = uvec2(packHalf2x16(approx.rg), packHalf2x16(approx.ba));
+                reconstructed[i] = bits.x;
+                reconstructed[i + 1] = bits.y;
+                // Preserve the low bits across interpolation and the final RGBA16F store.
+                reconstructed[i + 2] = packSnorm4x8((v - approx) * (1024.0 / max(abs(approx), vec4(0.25))));
+            }
+
+            vec4 loadRgb(ivec2 p) {
+                int i = (p.y * 16 + p.x) * 3;
+                uvec2 bits = uvec2(reconstructed[i], reconstructed[i + 1]);
+                vec4 approx = vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y));
+                vec4 low = unpackSnorm4x8(reconstructed[i + 2]) * (max(abs(approx), vec4(0.25)) / 1024.0);
+                return (approx + low) * vec4(4.0,4.0,4.0,1.0);
+            }
+
+            void main() {
+                ivec2 group = ivec2(gl_WorkGroupID.xy) * 8;
+                ivec2 first = ivec2(floor(sensorPosition(group)));
+                tileOrigin = first - 2;
+                ivec2 last = min(group + 7, uPreviewSize - 1);
+                ivec2 end = ivec2(floor(sensorPosition(last)));
+                ivec2 extent = end + 4 - tileOrigin;
+                cached = all(lessThanEqual(extent, ivec2(29)));
+                int lane = int(gl_LocalInvocationIndex);
+                if (cached) {
+                    for (int i = lane; i < extent.x * extent.y; i += 64) {
+                        ivec2 local = ivec2(i % extent.x, i / extent.x);
+                        tile[local.y * 29 + local.x] = readSite(tileOrigin + local);
+                    }
+                }
+                barrier();
+
+                // Below 2:1, adjacent source pairs overlap or touch. Above it they can have gaps:
+                // compact the required pairs instead of reconstructing unused pixels in those gaps.
+                bvec2 sparse = greaterThanEqual(uCellSize, uPreviewSize);
+                // Integer odd ratios map to exact Bayer centers, so their second tap has zero weight.
+                ivec2 sensorSize = 2 * uCellSize;
+                ivec2 ratio = sensorSize / uPreviewSize;
+                ivec2 taps = ivec2(2);
+                if (ratio.x * uPreviewSize.x == sensorSize.x && (ratio.x & 1) != 0) taps.x = 1;
+                if (ratio.y * uPreviewSize.y == sensorSize.y && (ratio.y & 1) != 0) taps.y = 1;
+                ivec2 count = mix(end - first + taps, taps * (last - group + 1), sparse);
+                if (cached) {
+                    // A fixed 16-column lane grid avoids integer division by a variable tile width.
+                    int x = lane & 15;
+                    for (int y = lane >> 4; y < count.y; y += 4) {
+                        if (x < count.x) {
+                            ivec2 slot = ivec2(x,y);
+                            ivec2 pairIndex = mix(slot, slot >> 1, equal(taps, ivec2(2)));
+                            ivec2 pair = ivec2(floor(sensorPosition(group + pairIndex))) + (slot & (taps - 1));
+                            storeRgb(slot, mix(first + slot, pair, sparse));
+                        }
+                    }
+                }
+                // Edge lanes must participate even when their own output coordinate is out of bounds.
+                barrier();
+                ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+                if (any(greaterThanEqual(p, uPreviewSize))) return;
+                vec2 pos = sensorPosition(p);
+                ivec2 q = ivec2(floor(pos));
+                vec2 f = fract(pos);
+                vec4 value;
+                if (cached) {
+                    ivec2 k = mix(q - first, taps * ivec2(gl_LocalInvocationID.xy), sparse);
+                    ivec2 step = taps - 1;
+                    value = mix(mix(loadRgb(k), loadRgb(k + ivec2(step.x,0)), f.x),
+                                mix(loadRgb(k + ivec2(0,step.y)), loadRgb(k + step), f.x), f.y);
+                } else {
+                    value = mix(mix(reconstruct(q), reconstruct(q + ivec2(1,0)), f.x),
+                                mix(reconstruct(q + ivec2(0,1)), reconstruct(q + ivec2(1)), f.x), f.y);
+                }
+                imageStore(uOutput, ivec2(p.x, uPreviewSize.y - 1 - p.y), clamp(value, 0.0, 65504.0));
             }
         """.trimIndent()
     }

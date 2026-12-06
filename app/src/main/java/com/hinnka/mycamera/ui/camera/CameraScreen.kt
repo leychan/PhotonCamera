@@ -256,7 +256,15 @@ fun CameraScreen(
     val preferencesRepository = rememberUserPreferencesRepository()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val state by viewModel.state.collectAsState()
+    val cameraSnapshot = viewModel.state.collectAsState()
+    val livePhotoEnabled = remember(cameraSnapshot) {
+        derivedStateOf { cameraSnapshot.value.isLivePhotoEnabled }
+    }
+    // Only the toolbar, viewfinder badge and shutter gesture depend on the Live Photo switch.
+    // Subscribe those readers separately so a switch alone does not recompose the preview and panels.
+    val state by remember(cameraSnapshot) {
+        derivedStateOf(CameraScreenStatePolicy) { cameraSnapshot.value }
+    }
     val isCameraInitialized by viewModel.isInitialized.collectAsState()
     val latestPhoto by galleryViewModel.latestPhoto.collectAsState()
     var showLevelIndicator by rememberPreference(UserPreferences::showLevelIndicator)
@@ -1025,8 +1033,14 @@ fun CameraScreen(
         }
         val viewfinderTopOverlayPadding = (topBarBottom - viewfinderTop).coerceAtLeast(0.dp)
 
+        val toggleLivePhoto = remember(viewModel) {
+            { viewModel.setUseLivePhoto(!viewModel.state.value.useLivePhoto) }
+        }
         val topBar = @Composable {
             val targetLensType = if (state.currentLensType == LensType.FRONT) LensType.BACK_MAIN else LensType.FRONT
+            val switchLensAvailable = remember(state.availableCameras, targetLensType) {
+                state.availableCameras.any { it.lensType == targetLensType }
+            }
             CameraTopBar(
                 captureMode = state.captureMode,
                 isRecording = state.videoRecordingState.isRecording,
@@ -1041,11 +1055,11 @@ fun CameraScreen(
                 cameraSwitchEnabled = !state.videoRecordingState.isRecording &&
                     !state.videoRecordingState.isProcessing &&
                     !previewTransitionActive && !lensSwitchTransition.isActive &&
-                    state.availableCameras.any { it.lensType == targetLensType },
+                    switchLensAvailable,
                 onSwitchCameraClick = ::switchCameraWithPreviewTransition,
-                useLivePhoto = state.isLivePhotoEnabled,
+                useLivePhoto = livePhotoEnabled.value,
                 livePhotoToggleEnabled = !state.ultraHighResolutionEnabled,
-                onLivePhotoToggle = { viewModel.setUseLivePhoto(!state.useLivePhoto) },
+                onLivePhotoToggle = toggleLivePhoto,
                 videoConfig = state.videoConfig,
                 videoCapabilities = state.videoCapabilities,
                 onVideoTorchToggle = { videoTorchEnabled = !state.videoConfig.torchEnabled },
@@ -1382,6 +1396,8 @@ fun CameraScreen(
                             aspectRatio = previewAspectRatio,
                             previewSize = previewSize,
                             captureSize = state.currentCaptureSize,
+                            isUltraHighResolution = state.ultraHighResolutionEnabled,
+                            isRawCaptureEnabled = state.isRawCaptureEnabled,
                             captureMode = state.captureMode,
                             sensorOrientation = state.getCurrentCameraInfo()?.sensorOrientation
                                 ?: 0,
@@ -1513,59 +1529,12 @@ fun CameraScreen(
 
                     LensSwitchTransitionOverlay(lensSwitchTransition, Modifier.fillMaxSize())
 
-                    val showLivePhotoIndicator = state.isLivePhotoEnabled
-                    val showVirtualApertureIndicator =
-                        state.captureMode != CaptureMode.VIDEO &&
-                            state.isVirtualApertureEnabled
-                    if (showLivePhotoIndicator || showVirtualApertureIndicator) {
-                        Column(
-                            modifier = Modifier
-                                .padding(
-                                    top = viewfinderTopOverlayPadding + 8.dp,
-                                    end = 12.dp
-                                )
-                                .align(Alignment.TopEnd),
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (showLivePhotoIndicator) {
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.8f),
-                                    shape = CircleShape
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_live_photo),
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier
-                                            .padding(4.dp)
-                                            .size(18.dp)
-                                    )
-                                }
-                            }
-                            if (showVirtualApertureIndicator) {
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.2f),
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(
-                                            R.string.virtual_aperture_viewfinder_hint,
-                                            formatVirtualApertureFStop(state.virtualAperture)
-                                        ),
-                                        color = Color.White,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        style = TextStyle(shadow = ViewfinderTextShadow),
-                                        modifier = Modifier.padding(
-                                            horizontal = 6.dp,
-                                            vertical = 3.dp
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    ViewfinderIndicators(
+                        livePhotoEnabled = livePhotoEnabled,
+                        aperture = state.virtualAperture.takeIf { state.captureMode != CaptureMode.VIDEO && state.isVirtualApertureEnabled },
+                        modifier = Modifier.padding(top = viewfinderTopOverlayPadding + 8.dp, end = 12.dp)
+                            .align(Alignment.TopEnd),
+                    )
 
                     Box(
                         modifier = Modifier.fillMaxSize()
@@ -1803,6 +1772,7 @@ fun CameraScreen(
         val controls = @Composable { modifier: Modifier ->
             Controls(
                 state = state,
+                livePhotoEnabled = livePhotoEnabled,
                 viewModel = viewModel,
                 galleryViewModel = galleryViewModel,
                 latestPhoto = latestPhoto,
@@ -2202,9 +2172,63 @@ fun MultipleExposureOverlay(
     }
 }
 
+private object CameraScreenStatePolicy : SnapshotMutationPolicy<CameraState> {
+    override fun equivalent(a: CameraState, b: CameraState): Boolean =
+        if (a.useLivePhoto == b.useLivePhoto) a == b else a.copy(useLivePhoto = b.useLivePhoto) == b
+}
+
+@Composable
+private fun ViewfinderIndicators(livePhotoEnabled: State<Boolean>, aperture: Float?, modifier: Modifier) {
+    if (livePhotoEnabled.value || aperture != null) {
+        Column(
+            modifier = modifier,
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (livePhotoEnabled.value) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.8f),
+                    shape = CircleShape
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_live_photo),
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier
+                            .padding(4.dp)
+                            .size(18.dp)
+                    )
+                }
+            }
+            if (aperture != null) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.virtual_aperture_viewfinder_hint,
+                            formatVirtualApertureFStop(aperture)
+                        ),
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = TextStyle(shadow = ViewfinderTextShadow),
+                        modifier = Modifier.padding(
+                            horizontal = 6.dp,
+                            vertical = 3.dp
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun Controls(
     state: CameraState,
+    livePhotoEnabled: State<Boolean>,
     viewModel: CameraViewModel,
     galleryViewModel: GalleryViewModel,
     latestPhoto: com.hinnka.mycamera.gallery.MediaData?,
@@ -2310,7 +2334,7 @@ private fun Controls(
                     isVideoProcessing = state.videoRecordingState.isProcessing,
                     isPaused = state.videoRecordingState.isPaused,
                     allowLongPress = state.captureMode == CaptureMode.PHOTO &&
-                        !state.isRawCaptureEnabled && !state.isLivePhotoEnabled &&
+                        !state.isRawCaptureEnabled && !livePhotoEnabled.value &&
                         !useMultipleExposure && !state.ultraHighResolutionEnabled,
                     multipleExposureEnabled = useMultipleExposure && state.captureMode == CaptureMode.PHOTO,
                     multipleExposureProgress = multipleExposureState.capturedCount.toFloat() /

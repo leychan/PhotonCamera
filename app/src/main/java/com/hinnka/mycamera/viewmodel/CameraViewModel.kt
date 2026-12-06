@@ -712,6 +712,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _captureCompletedEvent = MutableSharedFlow<MediaMetadata>()
     val captureCompletedEvent = _captureCompletedEvent.asSharedFlow()
 
+    private val livePhotoToggleGeneration = java.util.concurrent.atomic.AtomicLong()
+    private val settledLivePhotoGeneration = MutableStateFlow(0L)
+
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized = _isInitialized.asStateFlow()
 
@@ -1004,9 +1007,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         // 专业模式与 HDR+ 是同一个拍摄能力，不再保留可独立关闭的状态。
         desiredUseRawMax = desiredUseRaw
         val activeUseJpgMax = desiredUseJpgMax && !desiredUseRaw
-        if (activeUseJpgMax && prefs.useLivePhoto) {
-            cameraController.setUseLivePhoto(false)
-            userPreferencesRepository.update { useLivePhoto = false }
+        val livePhotoWritePending = settledLivePhotoGeneration.value != livePhotoToggleGeneration.get()
+        if ((activeUseJpgMax || desiredUseMultipleExposure) &&
+            (prefs.useLivePhoto || state.value.useLivePhoto || livePhotoWritePending)
+        ) {
+            val generation = livePhotoToggleGeneration.incrementAndGet()
+            try {
+                cameraController.setUseLivePhoto(false)
+                userPreferencesRepository.update {
+                    if (generation == livePhotoToggleGeneration.get()) useLivePhoto = false
+                }
+            } finally {
+                settleLivePhotoGeneration(generation)
+            }
         }
         val desiredMultiFrameOutputScale = resolveMultiFrameOutputScale(
             useJpgMax = activeUseJpgMax,
@@ -1160,6 +1173,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (update.useMultipleExposure != null || desiredUseMultipleExposure != prefs.useMultipleExposure) {
                 useMultipleExposure = desiredUseMultipleExposure
             }
+            // Keep the mode and its exclusive setting consistent in the same DataStore transaction.
+            if (effectiveUseJpgMax || useMultipleExposure) useLivePhoto = false
             update.frameId?.let { frameId = it.value }
             update.rawDcpId?.let { rawDcpId = it.value }
             update.rawDcpIdsByLens?.let { rawDcpIdsByLens = it.value }
@@ -1913,6 +1928,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         syncPreference({ it.videoLensLockEnabled }, cameraController::setVideoLensLockEnabled)
         syncPreference({ it.videoWhiteBalanceLockEnabled }, cameraController::setVideoWhiteBalanceLockEnabled)
 
+        // Restart from the committed DataStore snapshot after each local write. A buffered
+        // emission from an older collection must not undo a newer tap, even after edit returns.
+        viewModelScope.launch {
+            settledLivePhotoGeneration.collectLatest { generation ->
+                userPreferencesRepository.userPreferences.collect { prefs ->
+                    if (generation == livePhotoToggleGeneration.get()) {
+                        cameraController.setUseLivePhoto(livePhotoAllowed(prefs) && prefs.useLivePhoto)
+                    } else if (!livePhotoAllowed(prefs) &&
+                        (state.value.useMultipleExposure || state.value.captureMode != CaptureMode.PHOTO ||
+                            state.value.isJpgMaxEnabled)) {
+                        cameraController.setUseLivePhoto(false)
+                    }
+                }
+            }
+        }
+
         // 监听快门声音文件和软件处理设置
         viewModelScope.launch {
             var firstPreferencesLogged = false
@@ -2007,7 +2038,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (it.useLivePhoto && effectiveUseJpgMax) {
                     viewModelScope.launch {
-                        userPreferencesRepository.update { useLivePhoto = false }
+                        userPreferencesRepository.update {
+                            if (this.effectiveUseJpgMax) useLivePhoto = false
+                        }
                     }
                 }
                 if (cameraController.state.value.meteringMode != it.meteringMode) {
@@ -2039,8 +2072,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 cameraController.setVideoCodec(it.videoCodec)
                 multipleExposureState = multipleExposureState.copy(enabled = it.useMultipleExposure)
-                // 同步 Live Photo 设置到相机控制器
-                cameraController.setUseLivePhoto(shouldEnableLivePhoto(it))
             }
         }
 
@@ -2231,7 +2262,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 cameraController.setHdrPlusLongFrameExposureEv(prefs.hdrPlusLongFrameExposureEv)
                 cameraController.setHdrPlusShortFrameExposureEv(prefs.hdrPlusShortFrameExposureEv)
-                cameraController.setUseLivePhoto(shouldEnableLivePhoto(prefs))
                 // 应用保存的虚拟光圈
                 applyDefaultVirtualAperture(userPreferencesRepository.latest().defaultVirtualAperture)
             } else {
@@ -2953,10 +2983,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             applyCameraFeatureUpdate(
                 CameraFeatureUpdate(useMultipleExposure = SettingValue(enabled))
             )
-            if (enabled) {
-                userPreferencesRepository.update { useLivePhoto = false }
-                cameraController.setUseLivePhoto(false)
-            }
         }
     }
 
@@ -4678,28 +4704,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun shouldEnableLivePhoto(prefs: UserPreferences): Boolean {
-        // RAWmax supports Live Photo. A saved JPGmax preference is inactive in RAW mode.
-        val activeUseJpgMax = prefs.useJpgMax && !prefs.useRaw
-        return prefs.useLivePhoto && !activeUseJpgMax && !prefs.useMultipleExposure &&
-            prefs.captureMode == CaptureMode.PHOTO
+    private fun livePhotoAllowed(prefs: UserPreferences): Boolean =
+        !prefs.effectiveUseJpgMax && !prefs.useMultipleExposure && prefs.captureMode == CaptureMode.PHOTO
+
+    private fun settleLivePhotoGeneration(generation: Long) {
+        settledLivePhotoGeneration.update { maxOf(it, generation) }
     }
 
-    /**
-     * 设置是否启用 Live Photo
-     */
     fun setUseLivePhoto(enabled: Boolean) {
-        viewModelScope.launch {
-            if (enabled) {
-                applyCameraFeatureUpdate(
-                    CameraFeatureUpdate(
-                        useJpgMax = SettingValue(false),
-                        useMultipleExposure = SettingValue(false),
+        val generation = livePhotoToggleGeneration.incrementAndGet()
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val prefs = userPreferencesRepository.current
+                if (enabled && (prefs.effectiveUseJpgMax || prefs.useMultipleExposure)) {
+                    applyCameraFeatureUpdate(
+                        CameraFeatureUpdate(useJpgMax = SettingValue(false), useMultipleExposure = SettingValue(false))
                     )
-                )
+                }
+                if (livePhotoToggleGeneration.get() != generation) return@launch
+                cameraController.setUseLivePhoto(enabled)
+                // The tap is already visible. Finish its preference write even if the view closes.
+                withContext(Dispatchers.IO + NonCancellable) {
+                    userPreferencesRepository.update {
+                        if (livePhotoToggleGeneration.get() == generation) {
+                            useLivePhoto = enabled && livePhotoAllowed(this)
+                        }
+                    }
+                }
+            } finally {
+                settleLivePhotoGeneration(generation)
             }
-            cameraController.setUseLivePhoto(enabled)
-            userPreferencesRepository.update { useLivePhoto = enabled }
         }
     }
 

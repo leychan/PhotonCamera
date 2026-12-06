@@ -17,6 +17,7 @@ import androidx.core.app.ActivityCompat
 import com.hinnka.mycamera.lut.LutConfig
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.utils.PLog
+import com.hinnka.mycamera.video.VideoEncoderSelector
 import com.hinnka.mycamera.video.VideoEncoderColorConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,11 +31,11 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
@@ -48,17 +49,16 @@ import kotlin.math.sqrt
 class LivePhotoRecorder(
     private val context: Context,
     private val bufferDurationMs: Long = 1500L,
-    private val postCaptureDurationMs: Long = 1500L,
-    private val frameRateHz: Int = 30
+    private val postCaptureDurationMs: Long = 1500L
 ) {
     companion object {
         private const val TAG = "LivePhotoRecorder"
         private const val MIME_TYPE_VIDEO = MediaFormat.MIMETYPE_VIDEO_AVC
-        private const val MAX_VIDEO_LONG_EDGE = 1920
-        private const val BITS_PER_PIXEL_AT_30FPS = 6L
-        private const val MIN_VIDEO_BITRATE = 8_000_000
-        private const val MAX_VIDEO_BITRATE = 24_000_000
-        private const val I_FRAME_INTERVAL = 1
+        internal const val ENCODE_FPS = 30
+        private const val MAX_VIDEO_LONG_EDGE = LivePhotoDimensions.MAX_LIVE_PHOTO_ENCODE_LONG_EDGE
+        private const val MIN_VIDEO_BITRATE = 6_000_000
+        private const val MAX_VIDEO_BITRATE = 36_000_000
+        private const val I_FRAME_INTERVAL = 2
         private const val KEYFRAME_INTERVAL_US = 500_000L
         private const val CLOCK_DOMAIN_DIFF_THRESHOLD_US = 1_000_000L
         private const val CAPTURE_START_TIMEOUT_MS = 2_000L
@@ -67,6 +67,13 @@ class LivePhotoRecorder(
         private const val TAIL_MOTION_ANGULAR_SPEED_RAD_S = 2.2f
         private const val TAIL_MOTION_SUSTAINED_US = 120_000L
         private const val TAIL_MOTION_ROLLBACK_US = 80_000L
+
+        internal fun videoBitrate(width: Int, height: Int, fps: Int): Int {
+            val areaRatio = width.toDouble() * height / (1080.0 * 1440.0)
+            val spatialBudget = minOf(32_000_000.0, 14_000_000.0 * areaRatio.pow(0.78))
+            return (spatialBudget * (fps / 30.0).pow(0.6)).roundToInt()
+                .coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
+        }
 
         private const val MIME_TYPE_AUDIO = MediaFormat.MIMETYPE_AUDIO_AAC
         private const val AUDIO_SAMPLE_RATE = 48_000
@@ -89,6 +96,7 @@ class LivePhotoRecorder(
 
     @Volatile
     private var audioEncoder: MediaCodec? = null
+    @Volatile
     private var audioRecord: AudioRecord? = null
 
     @Volatile
@@ -103,6 +111,8 @@ class LivePhotoRecorder(
     // 状态控制
     @Volatile
     private var isRunning = false
+
+    @Volatile var photoEdgeLevel: Int = 1
     @Volatile
     private var isCapturing = false
     private var snapshotTimestampUs: Long = 0
@@ -122,9 +132,11 @@ class LivePhotoRecorder(
         val matrix: FloatArray,
         val width: Int,
         val height: Int,
+        val casStrength: Float,
         val timestampUs: Long,
         val queuedAtNs: Long,
         val fenceSync: EGLSync?,
+        val onGpuRead: (EGLSync) -> Unit,
         val release: () -> Unit,
     )
 
@@ -136,12 +148,12 @@ class LivePhotoRecorder(
     private var captureMinimumTimestampUs: Long? = null
     @Volatile
     private var acceptingTorchFrames = false
-    @Volatile
-    private var targetFrameRateHz: Int = frameRateHz.coerceIn(30, 60)
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var videoDrainJob: Job? = null
+    @Volatile
     private var audioDrainJob: Job? = null
+    @Volatile
     private var audioRecordJob: Job? = null
     private val renderDispatcher = Executors.newSingleThreadExecutor { runnable ->
         Thread({
@@ -149,6 +161,14 @@ class LivePhotoRecorder(
             runnable.run()
         }, "LivePhotoRender")
     }.asCoroutineDispatcher()
+    private val lifecycleDispatcher = Executors.newSingleThreadExecutor { Thread(it, "LivePhotoLifecycle") }.asCoroutineDispatcher()
+    private val lifecycleGeneration = AtomicLong()
+    @Volatile private var readyGeneration = -1L
+    private val encoderInitInProgress = AtomicBoolean()
+    private var audioInitJob: Job? = null
+    @Volatile var isLivePhotoThermalThrottled = false
+    fun isStabilizationExpected() = gyroStabilizer.isStabilizationExpected()
+
     private val hardwareMutex = Mutex()
 
     @Volatile
@@ -166,16 +186,15 @@ class LivePhotoRecorder(
     private val syncFrameBundle = Bundle().apply {
         putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
     }
+    // A close invalidates even a detached renderer. An old asynchronous stop cannot close a newer session.
+    private val releaseGlThroughGeneration = AtomicLong(-1L)
+    private var rendererGeneration = -1L
+    private var lastSharedDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var lastSharedContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var lastWidth: Int = 0
     private var lastHeight: Int = 0
-    private var lastConfiguredFps: Int = 0
     @Volatile
     private var pendingRelease = false
-
-    fun setTargetFrameRate(fps: Int) {
-        targetFrameRateHz = fps.coerceIn(30, 60)
-    }
 
     fun updateOpticalConfig(config: LivePhotoOpticalConfig) {
         gyroStabilizer.updateOpticalConfig(config)
@@ -199,42 +218,75 @@ class LivePhotoRecorder(
     /**
      * 开始录制 (当实况照片模式开启时调用)
      */
-    fun startRecording() = synchronized(videoSamplesLock) {
-        if (isRunning) return@synchronized
-        circularVideoRecorder.startRecording()
-        circularAudioRecorder.startRecording()
-        captureOrientations.clear()
-        latestEncodedVideoTimestampUs.value = Long.MIN_VALUE
+    @Synchronized
+    fun startRecording() {
+        if (isRunning) return
+        val generation = lifecycleGeneration.incrementAndGet()
         isRunning = true
-        lastFrameTimestampUs = 0
-        audioClockOffsetUs = 0L
-        audioClockOffsetResolved = false
-        lastKeyframeRequestUs = Long.MIN_VALUE
-        captureMinimumTimestampUs = null
-        acceptingTorchFrames = false
-        gyroStabilizer.start()
-        PLog.d(TAG, "Live Photo recording prepared")
+        scope.launch(lifecycleDispatcher) {
+            if (generation != lifecycleGeneration.get()) return@launch
+            withContext(renderDispatcher) {
+                hardwareMutex.withLock {
+                    if (generation != lifecycleGeneration.get()) return@withLock
+                    if (videoEncoder != null || (lutRenderer != null && rendererGeneration <= releaseGlThroughGeneration.get())) {
+                        releaseHardwareLocked()
+                    }
+                    if (generation != lifecycleGeneration.get()) return@withLock
+                    synchronized(videoSamplesLock) {
+                        pendingCaptureStart.getAndSet(null)?.ready?.cancel()
+                        isCapturing = false
+                        circularVideoRecorder.startRecording()
+                        circularAudioRecorder.startRecording()
+                        captureOrientations.clear()
+                        latestEncodedVideoTimestampUs.value = Long.MIN_VALUE
+                        videoFormat = null
+                        audioFormat = null
+                    }
+                    pendingRelease = false
+                    lastFrameTimestampUs = 0
+                    audioClockOffsetResolved = false
+                    lastKeyframeRequestUs = Long.MIN_VALUE
+                    captureMinimumTimestampUs = null
+                    acceptingTorchFrames = false
+                }
+            }
+            if (generation == lifecycleGeneration.get()) {
+                gyroStabilizer.resetPoseHistory()
+                gyroStabilizer.start()
+                readyGeneration = generation
+            }
+        }
     }
 
-    /**
-     * 停止录制 (当实况照片模式关闭或相机关闭时调用)
-     */
-    fun stopRecording() = synchronized(videoSamplesLock) {
+    @Synchronized
+    fun stopRecording() {
+        if (!isRunning) return
         isRunning = false
-        pendingCaptureStart.getAndSet(null)?.let {
-            isCapturing = false
-            it.ready.cancel()
-        }
-        circularVideoRecorder.stopRecording()
-        circularAudioRecorder.stopRecording()
-        if (isCapturing) {
-            PLog.d(TAG, "Stop requested while capture in progress, delaying encoder release")
-            pendingRelease = true
-        } else {
+        val generation = lifecycleGeneration.incrementAndGet()
+        scope.launch(lifecycleDispatcher) {
+            if (generation != lifecycleGeneration.get()) return@launch
             gyroStabilizer.stop()
-            release()
+            val shouldReleaseNow = synchronized(videoSamplesLock) {
+                if (generation != lifecycleGeneration.get()) return@launch
+                pendingCaptureStart.getAndSet(null)?.let {
+                    isCapturing = false
+                    it.ready.cancel()
+                }
+                circularVideoRecorder.stopRecording()
+                circularAudioRecorder.stopRecording()
+                pendingRelease = isCapturing
+                !pendingRelease
+            }
+            if (shouldReleaseNow) releaseStoppedGeneration(generation)
         }
-        PLog.d(TAG, "Live Photo recording stopped")
+    }
+
+    private fun releaseStoppedGeneration(generation: Long) {
+        scope.launch(renderDispatcher) {
+            hardwareMutex.withLock {
+                if (!isRunning && generation == lifecycleGeneration.get()) releaseHardwareLocked()
+            }
+        }
     }
 
     /**
@@ -252,6 +304,10 @@ class LivePhotoRecorder(
         sharedDisplay: EGLDisplay,
         orientationDegrees: Int = 0,
         fenceSync: EGLSync? = null,
+        encodeWidth: Int = width,
+        encodeHeight: Int = height,
+        isRawSource: Boolean = false,
+        onGpuRead: (EGLSync) -> Unit,
         onFrameConsumed: (() -> Unit)? = null,
     ) {
         val timestampUs = timestampNs / 1000
@@ -264,7 +320,8 @@ class LivePhotoRecorder(
             onFrameConsumed?.invoke()
         }
 
-        if (!isRunning ||
+        val generation = lifecycleGeneration.get()
+        if (!isRunning || generation != readyGeneration ||
             (!preCaptureBufferingEnabled && !acceptingTorchFrames) ||
             timestampUs < (captureMinimumTimestampUs ?: Long.MIN_VALUE) ||
             (lastFrameTimestampUs > 0L && timestampUs <= lastFrameTimestampUs)
@@ -273,10 +330,14 @@ class LivePhotoRecorder(
             return
         }
 
-        val effectiveFps = targetFrameRateHz
+        val coldStart = videoEncoder == null
+        if (encoderInitInProgress.get() || (coldStart && !encoderInitInProgress.compareAndSet(false, true))) {
+            releasePendingFrame()
+            return
+        }
         val frameGapUs = timestampUs - lastFrameTimestampUs
-        if (lastFrameTimestampUs != 0L && frameGapUs > 3_000_000L / effectiveFps) {
-            PLog.w(TAG, "Live Photo input gap: ${frameGapUs / 1000}ms (target=${effectiveFps}fps), capturing=$isCapturing")
+        if (lastFrameTimestampUs != 0L && frameGapUs > 3_000_000L / ENCODE_FPS) {
+            PLog.w(TAG, "Live Photo input gap: ${frameGapUs / 1000}ms (target=${ENCODE_FPS}fps), capturing=$isCapturing")
         }
         lastFrameTimestampUs = timestampUs
         latestOrientationDegrees = normalizeOrientationDegrees(orientationDegrees)
@@ -287,30 +348,32 @@ class LivePhotoRecorder(
             audioClockOffsetResolved = true
         }
 
+        val casStrength = if (isRawSource) 0.38f else if (photoEdgeLevel == 0) 0.24f else 0.12f
         val matrix = transformMatrix.clone()
         val queuedAtNs = SystemClock.elapsedRealtimeNanos()
         val job = scope.launch(renderDispatcher) {
             var ownershipTransferred = false
             try {
                 hardwareMutex.withLock {
-                    if (!isRunning) return@withLock
+                    if (!isRunning || generation != lifecycleGeneration.get()) return@withLock
                     if (!preCaptureBufferingEnabled && !acceptingTorchFrames) return@withLock
                     if (timestampUs < (captureMinimumTimestampUs ?: Long.MIN_VALUE)) return@withLock
 
-                    // 如果上下文发生了变化（比如 App 重入）、画幅尺寸变化或空闲时目标帧率变化，释放旧编码器并清理旧代缓冲
-                    val fpsChangedWhileIdle = !isCapturing && lastConfiguredFps != 0 && lastConfiguredFps != effectiveFps
-                    if (videoEncoder != null && (
-                                (lastSharedContext != EGL14.EGL_NO_CONTEXT && lastSharedContext != sharedContext) ||
-                                        (lastWidth != width || lastHeight != height) ||
-                                        fpsChangedWhileIdle
-                                )
-                    ) {
+                    // Ignore the old requested dimensions of frames queued during codec negotiation.
+                    val limits = encoderLimits
+                    val queuedBeforeNegotiation = encodeWidth / limits.widthAlignment * limits.widthAlignment == limits.requestedWidth &&
+                        encodeHeight / limits.heightAlignment * limits.heightAlignment == limits.requestedHeight
+                    val sharingChanged = lutRenderer != null &&
+                        (lastSharedContext != sharedContext || lastSharedDisplay != sharedDisplay)
+                    val dimensionsChanged = !queuedBeforeNegotiation && (lastWidth != encodeWidth || lastHeight != encodeHeight)
+                    val replaceEncoder = dimensionsChanged || lutRenderer?.surfaceFailed == true
+                    if (sharingChanged || (videoEncoder != null && replaceEncoder)) {
                         PLog.w(
                             TAG,
-                            "Shared EGL Context, dimensions, or FPS changed (${lastWidth}x${lastHeight}@${lastConfiguredFps} -> ${width}x${height}@${effectiveFps}), forcing encoder re-init."
+                            "Reinitializing Live Photo encoder: ${lastWidth}x${lastHeight} -> ${encodeWidth}x${encodeHeight}, sharedContextChanged=$sharingChanged"
                         )
                         discardPendingLookaheadFramesLocked()
-                        releaseHardwareLocked()
+                        releaseHardwareLocked(keepGlContext = !sharingChanged && lutRenderer?.contextLost != true && rendererGeneration > releaseGlThroughGeneration.get())
                         synchronized(videoSamplesLock) {
                             circularVideoRecorder.clear()
                             circularAudioRecorder.clear()
@@ -321,30 +384,34 @@ class LivePhotoRecorder(
                         lastKeyframeRequestUs = Long.MIN_VALUE
                     }
 
-                    if (!isRunning) return@withLock
+                    if (!isRunning || generation != lifecycleGeneration.get()) return@withLock
 
                     // 延迟初始化编码器
                     if (videoEncoder == null && sharedContext != EGL14.EGL_NO_CONTEXT) {
-                        initEncoder(width, height, effectiveFps, lutConfig, params, sharedContext, sharedDisplay)
+                        initEncoder(encodeWidth, encodeHeight, ENCODE_FPS, lutConfig, params, sharedContext, sharedDisplay, generation)
+                        if (videoEncoder == null) return@withLock
                         lastSharedContext = sharedContext
-                        lastWidth = width
-                        lastHeight = height
-                        lastConfiguredFps = effectiveFps
+                        lastSharedDisplay = sharedDisplay
+                        rendererGeneration = generation
+                        lastWidth = encodedWidth
+                        lastHeight = encodedHeight
                         lastKeyframeRequestUs = Long.MIN_VALUE
                         pendingRelease = false
                     }
 
-                    if (!isRunning) return@withLock
+                    if (!isRunning || generation != lifecycleGeneration.get()) return@withLock
 
                     pendingLookaheadFrames.addLast(
                         PendingLookaheadFrame(
                             textureId = textureId,
                             matrix = matrix,
+                            casStrength = casStrength,
                             width = width,
                             height = height,
                             timestampUs = timestampUs,
                             queuedAtNs = queuedAtNs,
                             fenceSync = fenceSync,
+                            onGpuRead = onGpuRead,
                             release = ::releasePendingFrame,
                         )
                     )
@@ -370,8 +437,9 @@ class LivePhotoRecorder(
                 }
             }
         }
-        if (job.isCancelled) {
-            releasePendingFrame()
+        job.invokeOnCompletion {
+            if (coldStart) encoderInitInProgress.set(false)
+            if (job.isCancelled) releasePendingFrame()
         }
     }
 
@@ -407,7 +475,13 @@ class LivePhotoRecorder(
                 stMatrix = frame.matrix,
                 timestampUs = frame.timestampUs,
                 homography = homography,
+                sourceWidth = frame.width,
+                sourceHeight = frame.height,
+                useDirectPassthrough = frame.width == encodedWidth && frame.height == encodedHeight &&
+                    homography.indices.all { abs(homography[it] - LivePhotoGyroStabilizer.IDENTITY_HOMOGRAPHY[it]) <= 1e-5f },
+                casStrength = frame.casStrength,
                 fenceSync = frame.fenceSync,
+                onGpuRead = frame.onGpuRead,
             )
             val renderFinishedNs = SystemClock.elapsedRealtimeNanos()
             val queueDelayMs = (renderStartedNs - frame.queuedAtNs) / 1_000_000
@@ -425,6 +499,11 @@ class LivePhotoRecorder(
         }
     }
 
+    // Called only on final GL teardown, after the producer has stopped submitting new frames.
+    internal fun drainPreviewFrames() = runBlocking(renderDispatcher) {
+        hardwareMutex.withLock { discardPendingLookaheadFramesLocked() }
+    }
+
     private fun discardPendingLookaheadFramesLocked() {
         while (pendingLookaheadFrames.isNotEmpty()) {
             pendingLookaheadFrames.removeFirst().release()
@@ -440,59 +519,57 @@ class LivePhotoRecorder(
         }
     }
 
-    private fun selectHardwareVideoEncoderInfo(mimeType: String): MediaCodecInfo? {
-        val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        return codecInfos.firstOrNull { info ->
-            info.isEncoder &&
-                info.isHardwareAccelerated &&
-                info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
-        } ?: codecInfos.firstOrNull { info ->
-            info.isEncoder &&
-                info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
-        }
+    // Published after codec discovery on the render thread; the preview thread never queries MediaCodec.
+    private data class EncoderLimits(
+        val widthAlignment: Int = 2,
+        val heightAlignment: Int = 2,
+        val requestedWidth: Int = 0,
+        val requestedHeight: Int = 0,
+        val width: Int = 0,
+        val height: Int = 0,
+    )
+    @Volatile private var encoderLimits = EncoderLimits()
+
+    internal fun resolveSizePlan(width: Int, height: Int, ratio: Float): LivePhotoSizePlan {
+        val limits = encoderLimits
+        val gyro = isStabilizationExpected()
+        val plan = LivePhotoDimensions.resolveSizePlan(width, height, ratio, gyro,
+            limits.widthAlignment, limits.heightAlignment)
+        if (plan.encodeWidth != limits.requestedWidth || plan.encodeHeight != limits.requestedHeight ||
+            (plan.encodeWidth == limits.width && plan.encodeHeight == limits.height)) return plan
+        if (!gyro) return LivePhotoSizePlan(limits.width, limits.height, limits.width, limits.height)
+        return LivePhotoDimensions.resolveSizePlan(width, height, ratio, true,
+            limits.widthAlignment, limits.heightAlignment, maxOf(limits.width, limits.height))
+            .copy(encodeWidth = limits.width, encodeHeight = limits.height)
     }
 
-    private fun resolveEncodedDimensions(
-        width: Int,
-        height: Int,
-        videoCapabilities: MediaCodecInfo.VideoCapabilities?,
-    ): Pair<Int, Int> {
-        val safeW = width.coerceAtLeast(2)
-        val safeH = height.coerceAtLeast(2)
-        val longEdge = maxOf(safeW, safeH)
-        val scale = if (longEdge > MAX_VIDEO_LONG_EDGE) {
-            MAX_VIDEO_LONG_EDGE.toFloat() / longEdge.toFloat()
-        } else {
-            1f
-        }
-        val alignW = (videoCapabilities?.widthAlignment ?: 2).coerceAtLeast(2)
-        val alignH = (videoCapabilities?.heightAlignment ?: 2).coerceAtLeast(2)
-        var targetW = (((safeW * scale) / alignW).roundToInt() * alignW).coerceAtLeast(alignW)
-        var targetH = (((safeH * scale) / alignH).roundToInt() * alignH).coerceAtLeast(alignH)
-        videoCapabilities?.let { caps ->
-            targetW = caps.supportedWidths.clamp(targetW)
-            targetH = caps.supportedHeights.clamp(targetH)
-            targetW = (targetW / alignW * alignW).coerceAtLeast(alignW)
-            targetH = (targetH / alignH * alignH).coerceAtLeast(alignH)
-        }
-        return targetW to targetH
-    }
+    private var encodedWidth = 0
+    private var encodedHeight = 0
 
-    private fun selectAvcProfileLevel(capabilities: MediaCodecInfo.CodecCapabilities?): Pair<Int, Int>? {
-        val profileLevels = capabilities?.profileLevels ?: return null
-        val preferredProfiles = intArrayOf(
-            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-            MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+    private fun selectAvcProfileLevel(
+        caps: MediaCodecInfo.CodecCapabilities?, w: Int, h: Int, fps: Int, bitrate: Int,
+    ): Pair<Int, Int>? {
+        val advertised = caps?.profileLevels ?: return null
+        val high = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        val profile = if (advertised.any { it.profile == high }) high else MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+        val upper = advertised.filter { it.profile == profile }.maxOfOrNull { it.level } ?: return null
+        val blocks = ((w + 15) / 16) * ((h + 15) / 16)
+        // H.264 Annex A limits (MaxFS, MaxMBPS, High-profile maximum bitrate in kbit/s).
+        val levels = listOf(
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.AVCLevel4, 8192, 245760, 25000),
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.AVCLevel41, 8192, 245760, 62500),
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.AVCLevel42, 8704, 522240, 62500),
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.AVCLevel5, 22080, 589824, 168750),
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.AVCLevel51, 36864, 983040, 300000),
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.AVCLevel52, 36864, 2073600, 300000),
         )
-        for (preferred in preferredProfiles) {
-            val maxLevel = profileLevels
-                .filter { it.profile == preferred }
-                .maxOfOrNull { it.level }
-            if (maxLevel != null) {
-                return preferred to maxLevel
-            }
-        }
-        return null
+        val prefer51 = blocks >= 19200 && upper >= MediaCodecInfo.CodecProfileLevel.AVCLevel51
+        return levels.firstOrNull { (level, fs, mbps, kbps) ->
+            // The High profile bitrate limit is 1.25 times the Main limit at the same level.
+            val bitrateLimit = kbps * (if (profile == high) 1000 else 800)
+            (!prefer51 || level >= MediaCodecInfo.CodecProfileLevel.AVCLevel51) &&
+                level <= upper && blocks <= fs && blocks * fps <= mbps && bitrate <= bitrateLimit
+        }?.let { profile to it[0] }
     }
 
     private fun initEncoder(
@@ -502,23 +579,35 @@ class LivePhotoRecorder(
         lutConfig: LutConfig?,
         params: ColorRecipeParams?,
         sharedContext: EGLContext,
-        sharedDisplay: EGLDisplay
+        sharedDisplay: EGLDisplay,
+        generation: Long,
     ) {
         try {
-            val codecInfo = selectHardwareVideoEncoderInfo(MIME_TYPE_VIDEO)
-            val capabilities = codecInfo?.let {
-                runCatching { it.getCapabilitiesForType(MIME_TYPE_VIDEO) }.getOrNull()
-            }
+            val codecInfo = VideoEncoderSelector.selectEncoder(MIME_TYPE_VIDEO, width, height, fps,
+                prefer10Bit = false, requireHardwareRate = true)
+                ?: VideoEncoderSelector.selectEncoder(MIME_TYPE_VIDEO, width, height, fps, prefer10Bit = false)
+            val capabilities = codecInfo?.getCapabilitiesForType(MIME_TYPE_VIDEO)
             val videoCapabilities = capabilities?.videoCapabilities
-            val (w, h) = resolveEncodedDimensions(width, height, videoCapabilities)
-            val fpsFactor = (fps.toDouble() / 30.0).pow(0.6)
-            val rawBitrate = (w.toLong() * h.toLong() * BITS_PER_PIXEL_AT_30FPS * fpsFactor)
-                .roundToLong()
-                .coerceIn(MIN_VIDEO_BITRATE.toLong(), MAX_VIDEO_BITRATE.toLong())
-                .toInt()
+            val alignW = videoCapabilities?.widthAlignment ?: 2
+            val alignH = videoCapabilities?.heightAlignment ?: 2
+            val ratio = width.toFloat() / height
+            val requested = LivePhotoDimensions.resolveSizePlan(width, height, ratio, false, alignW, alignH, MAX_VIDEO_LONG_EDGE)
+            val requestedEdge = maxOf(requested.encodeWidth, requested.encodeHeight)
+            // Some 1080p encoders reject a 4:3 frame at 1920x1440. Keep its crop and reduce both axes together.
+            val plan = if (videoCapabilities == null ||
+                videoCapabilities.areSizeAndRateSupported(requested.encodeWidth, requested.encodeHeight, fps.toDouble())
+            ) requested else
+                ((requestedEdge - 1) / 16 * 16 downTo 16 step 16).asSequence().map { edge ->
+                    LivePhotoDimensions.resolveSizePlan(width, height, ratio, false, alignW, alignH, edge)
+                }.firstOrNull { videoCapabilities.areSizeAndRateSupported(it.encodeWidth, it.encodeHeight, fps.toDouble()) }
+                    ?: requested
+            val w = plan.encodeWidth
+            val h = plan.encodeHeight
+            encoderLimits = EncoderLimits(alignW, alignH, requested.encodeWidth, requested.encodeHeight, w, h)
+            val rawBitrate = videoBitrate(w, h, fps)
             val bitrate = videoCapabilities?.bitrateRange?.clamp(rawBitrate) ?: rawBitrate
             val colorConfig = VideoEncoderColorConfig.sdrDisplay("live-photo-sdr")
-            val profileLevel = selectAvcProfileLevel(capabilities)
+            val profileLevel = selectAvcProfileLevel(capabilities, w, h, fps, bitrate)
             val supportsVbr = capabilities?.encoderCapabilities?.isBitrateModeSupported(
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
             ) == true
@@ -533,6 +622,7 @@ class LivePhotoRecorder(
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                     colorConfig.applyTo(this)
                     if (includeAdvanced) {
+                        capabilities?.encoderCapabilities?.complexityRange?.let { setInteger(MediaFormat.KEY_COMPLEXITY, it.upper) }
                         if (supportsVbr) {
                             setInteger(
                                 MediaFormat.KEY_BITRATE_MODE,
@@ -548,6 +638,7 @@ class LivePhotoRecorder(
             }
 
             var codec: MediaCodec? = null
+            var newRenderer: HardwareLutVideoRenderer? = null
             try {
                 val createdCodec = if (codecInfo != null) {
                     MediaCodec.createByCodecName(codecInfo.name)
@@ -570,16 +661,28 @@ class LivePhotoRecorder(
                     inputSurface = createdCodec.createInputSurface()
                     createdCodec.start()
                 }
+                encodedWidth = w
+                encodedHeight = h
+
+                val cachedRenderer = lutRenderer
+                val attached = cachedRenderer?.reattachSurface(inputSurface!!, w, h) == true
+                if (!attached) {
+                    if (cachedRenderer != null) {
+                        PLog.w(TAG, "Cached EGL renderer rejected the codec surface; rebuilding its context")
+                        lutRenderer = null
+                        cachedRenderer.release()
+                    }
+                    val renderer = HardwareLutVideoRenderer(w, h, lutConfig, params, colorConfig)
+                    newRenderer = renderer
+                    lutRenderer = renderer
+                    check(renderer.initialize(inputSurface!!, sharedContext, sharedDisplay)) { "Encoder EGL setup failed" }
+                }
                 videoEncoder = createdCodec
 
-                // Audio Record & Encoder
-                initAudio()
-
-                lutRenderer = HardwareLutVideoRenderer(w, h, lutConfig, params, colorConfig).apply {
-                    initialize(inputSurface!!, sharedContext, sharedDisplay)
-                }
-
                 startDraining()
+                audioInitJob = scope.launch(Dispatchers.IO) {
+                    initAudio(generation)
+                }
                 PLog.i(
                     TAG,
                     "Encoders initialized: ${w}x${h}@${fps}fps (input=${width}x${height}), bitrate=$bitrate, " +
@@ -588,6 +691,12 @@ class LivePhotoRecorder(
                 )
             } catch (e: Exception) {
                 if (videoEncoder == null) {
+                    if (newRenderer != null) {
+                        newRenderer.release()
+                        lutRenderer = null
+                    } else {
+                        lutRenderer?.detachSurface()
+                    }
                     runCatching { inputSurface?.release() }
                     inputSurface = null
                     runCatching { codec?.release() }
@@ -599,7 +708,13 @@ class LivePhotoRecorder(
         }
     }
 
-    private fun initAudio() {
+    private suspend fun initAudio(generation: Long) {
+        val initContext = currentCoroutineContext()
+        fun stillValid() = initContext.isActive && isRunning && generation == lifecycleGeneration.get()
+        if (!stillValid()) return
+        // Own partially initialized resources locally. Teardown joins this job before touching published resources.
+        var record: AudioRecord? = null
+        var encoder: MediaCodec? = null
         try {
             val bufferSize = AudioRecord.getMinBufferSize(
                 AUDIO_SAMPLE_RATE,
@@ -615,34 +730,44 @@ class LivePhotoRecorder(
             ) {
                 return
             }
-            audioRecord = AudioRecord(
+            record = AudioRecord(
                 MediaRecorder.AudioSource.CAMCORDER,
                 AUDIO_SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufferSize * 2
-            ).apply {
-                if (state == AudioRecord.STATE_INITIALIZED) {
-                    startRecording()
-                } else {
-                    PLog.e(TAG, "AudioRecord state not initialized")
-                    return
-                }
+            )
+            if (!stillValid()) return
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                PLog.e(TAG, "AudioRecord state not initialized")
+                return
             }
+            record.startRecording()
+            if (!stillValid()) return
 
             val format = MediaFormat.createAudioFormat(MIME_TYPE_AUDIO, AUDIO_SAMPLE_RATE, AUDIO_CHANNEL_COUNT).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, AUDIO_BITRATE)
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             }
 
-            audioEncoder = MediaCodec.createEncoderByType(MIME_TYPE_AUDIO).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
+            encoder = MediaCodec.createEncoderByType(MIME_TYPE_AUDIO)
+            if (!stillValid()) return
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            if (!stillValid()) return
+            encoder.start()
+            if (!stillValid()) return
 
-            startAudioRecordingLoop()
+            audioEncoder = encoder
+            audioRecord = record
+            encoder = null
+            record = null
+            startAudioRecordingLoop(generation)
+            startAudioDraining(generation)
         } catch (e: Exception) {
             PLog.e(TAG, "Failed to init audio", e)
+        } finally {
+            runCatching { encoder?.release() }
+            runCatching { record?.release() }
         }
     }
 
@@ -664,18 +789,18 @@ class LivePhotoRecorder(
         return captureTimeNs / 1_000L + audioClockOffsetUs
     }
 
-    private fun startAudioRecordingLoop() {
+    private fun startAudioRecordingLoop(generation: Long) {
         audioRecordJob = scope.launch {
             val buffer = ByteArray(2048)
             var totalFramesRead = 0L
             var lastQueuedPtsUs = Long.MIN_VALUE
             var fallbackStartNs = 0L
-            while (isActive && isRunning) {
+            while (isActive && isRunning && generation == lifecycleGeneration.get()) {
                 try {
                     val record = audioRecord ?: break
                     val encoder = audioEncoder ?: break
                     val len = record.read(buffer, 0, buffer.size)
-                    if (len > 0 && isRunning) {
+                    if (len > 0 && isRunning && generation == lifecycleGeneration.get()) {
                         val validBytes = len - (len % AUDIO_BYTES_PER_FRAME)
                         if (validBytes <= 0) continue
                         val firstFramePosition = totalFramesRead
@@ -687,14 +812,14 @@ class LivePhotoRecorder(
                         }
                         val chunkBasePtsUs = resolveAudioCaptureTimeUs(record, firstFramePosition, fallbackStartNs)
                         var offset = 0
-                        while (offset < validBytes && isActive && isRunning) {
+                        while (offset < validBytes && isActive && isRunning && generation == lifecycleGeneration.get()) {
                             val inputBufferIndex = try {
                                 encoder.dequeueInputBuffer(10_000L)
                             } catch (e: IllegalStateException) {
                                 offset = validBytes
                                 break
                             }
-                            if (!isActive || !isRunning) break
+                            if (!isActive || !isRunning || generation != lifecycleGeneration.get()) break
                             if (inputBufferIndex < 0) continue
                             val inputBuffer = encoder.getInputBuffer(inputBufferIndex)
                             if (inputBuffer == null) {
@@ -810,7 +935,7 @@ class LivePhotoRecorder(
      * 触发快照 (拍照时调用)
      */
     fun snapshot(): Long? = synchronized(videoSamplesLock) {
-        if (!isRunning) return@synchronized null
+        if (!isRunning || readyGeneration != lifecycleGeneration.get()) return@synchronized null
 
         // 使用最近一帧的时间戳作为基准，避免时钟源不一致问题
         val centerUs = lastFrameTimestampUs.takeIf { it != 0L }
@@ -822,7 +947,7 @@ class LivePhotoRecorder(
 
     /** Retains pre-roll for a cached still only when an earlier decodable start is available. */
     internal fun snapshotAt(imageTimestampUs: Long): Long? = synchronized(videoSamplesLock) {
-        if (!isRunning || imageTimestampUs <= 0L) return@synchronized null
+        if (!isRunning || readyGeneration != lifecycleGeneration.get() || imageTimestampUs <= 0L) return@synchronized null
         val retainedStartUs = findSnapshotStart(imageTimestampUs, latestStartUs = imageTimestampUs)
             ?: return@synchronized null
         beginSnapshot(imageTimestampUs, retainedStartUs)
@@ -1014,9 +1139,10 @@ class LivePhotoRecorder(
                     "Still timestamp $centerTs outside Live Photo video [$finalVideoStartTs, $finalVideoEndTs]"
                 }
 
-                // 过滤出相同时间段的音频样本
+                // AAC-LC emits 1024 samples per access unit at 48 kHz. Keep its full duration inside the clip.
+                val lastAudioStartTs = (finalVideoEndTs - 21_333L).coerceAtLeast(finalVideoStartTs)
                 val muxAudioSamples = currentAudioSamples.filter {
-                    it.info.presentationTimeUs in finalVideoStartTs..finalVideoEndTs
+                    it.info.presentationTimeUs in finalVideoStartTs..lastAudioStartTs
                 }
 
                 if (muxAudioSamples.isEmpty() && !currentAudioSamples.isEmpty()) {
@@ -1056,18 +1182,17 @@ class LivePhotoRecorder(
                     releaseCaptureRetention(it)
                     captureOrientations.remove(it)
                 }
-                if (captureMinimumTimestampUs == captureStartTimestampUs) {
-                    isCapturing = false
+                // Stop and post-roll completion decide who retires this generation under the same lock.
+                val delayedReleaseGeneration = synchronized(videoSamplesLock) {
+                    if (captureMinimumTimestampUs == captureStartTimestampUs) isCapturing = false
+                    if (pendingRelease && !isRunning && !isCapturing) {
+                        pendingRelease = false
+                        lifecycleGeneration.get()
+                    } else null
                 }
-                if (pendingRelease) {
+                if (delayedReleaseGeneration != null) {
                     PLog.d(TAG, "Executing delayed encoder release")
-                    synchronized(videoSamplesLock) {
-                        if (!isRunning) {
-                            gyroStabilizer.stop()
-                        }
-                    }
-                    release()
-                    pendingRelease = false
+                    releaseStoppedGeneration(delayedReleaseGeneration)
                 }
             }
         }
@@ -1120,9 +1245,12 @@ class LivePhotoRecorder(
             }
         }
 
+    }
+
+    private fun startAudioDraining(generation: Long) {
         audioDrainJob = scope.launch {
             val bufferInfo = MediaCodec.BufferInfo()
-            while (isActive && isRunning) {
+            while (isActive && isRunning && generation == lifecycleGeneration.get()) {
                 try {
                     val encoderRef = audioEncoder ?: break
                     val outputBufferIndex = try {
@@ -1131,7 +1259,7 @@ class LivePhotoRecorder(
                         PLog.d(TAG, "Audio encoder dequeue cancelled (encoder stopped)")
                         break
                     }
-                    if (!isActive || !isRunning) break
+                    if (!isActive || !isRunning || generation != lifecycleGeneration.get()) break
 
                     if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         synchronized(this@LivePhotoRecorder) {
@@ -1217,19 +1345,16 @@ class LivePhotoRecorder(
         }
     }
 
+    @Synchronized
     fun release() {
-        synchronized(videoSamplesLock) {
-            isRunning = false
-        }
-        // 不要在这里立刻置空 videoFormat，因为异步的 recordVideo 还需要它进行 mux
-        scope.launch(renderDispatcher) {
-            hardwareMutex.withLock {
-                releaseHardwareLocked()
-            }
-        }
+        stopRecording()
+        releaseGlThroughGeneration.set(lifecycleGeneration.get())
+        if (!isCapturing) releaseStoppedGeneration(lifecycleGeneration.get())
     }
 
-    private suspend fun releaseHardwareLocked() {
+    private suspend fun releaseHardwareLocked(keepGlContext: Boolean = rendererGeneration > releaseGlThroughGeneration.get()) {
+        audioInitJob?.cancelAndJoin()
+        audioInitJob = null
         val jobs = listOfNotNull(videoDrainJob, audioDrainJob, audioRecordJob)
         videoDrainJob = null
         audioDrainJob = null
@@ -1238,11 +1363,19 @@ class LivePhotoRecorder(
         jobs.forEach { it.cancel() }
         jobs.joinAll()
 
-        internalReleaseLocked()
+        internalReleaseLocked(keepGlContext)
     }
 
-    private fun internalReleaseLocked() {
+    private fun internalReleaseLocked(keepGlContext: Boolean) {
         discardPendingLookaheadFramesLocked()
+        if (keepGlContext) {
+            lutRenderer?.detachSurface()
+        } else {
+            lutRenderer?.release()
+            lutRenderer = null
+            lastSharedDisplay = EGL14.EGL_NO_DISPLAY
+            lastSharedContext = EGL14.EGL_NO_CONTEXT
+        }
         videoEncoder?.let {
             try {
                 it.stop()
@@ -1252,6 +1385,7 @@ class LivePhotoRecorder(
             }
         }
         videoEncoder = null
+        inputSurface?.release()
         inputSurface = null
 
         audioEncoder?.let {
@@ -1274,19 +1408,20 @@ class LivePhotoRecorder(
         }
         audioRecord = null
 
-        lutRenderer?.release()
-        lutRenderer = null
-
         // 核心修复：不要在这里调用 circularVideoRecorder.release()。
         // 因为 release() 是异步执行的，如果此时用户已经重新打开了相机（Session B），
         // 调用 circularVideoRecorder.release() 会把已经开始的 Session B 也关掉（isRecording=false）。
         // 样本缓冲区的生命周期应由 startRecording / stopRecording 同步控制。
 
-        lastSharedContext = EGL14.EGL_NO_CONTEXT
-        PLog.d(TAG, "Live Photo hardware resources released")
+        PLog.d(TAG, "Live Photo encoders released, cached EGL context=${lutRenderer != null}")
     }
 
     // 简单透出状态
+    internal fun frameGeneration(): Long {
+        val generation = lifecycleGeneration.get()
+        return if (isRunning && readyGeneration == generation && !encoderInitInProgress.get() &&
+            (preCaptureBufferingEnabled || acceptingTorchFrames)) generation else -1L
+    }
     fun isRecording(): Boolean = isRunning
     fun isCapturing(): Boolean = isCapturing
 }

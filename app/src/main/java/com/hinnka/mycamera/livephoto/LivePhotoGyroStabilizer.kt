@@ -143,11 +143,12 @@ internal class LivePhotoGyroStabilizer(
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
-    fun isGyroAvailable(): Boolean = gyroSensor != null
+    // Only volatile configuration and registration state are read by the preview GL thread.
+    fun isStabilizationExpected(): Boolean = shouldStabilize()
 
     fun shouldStabilize(): Boolean {
         val cfg = opticalConfig
-        return started && isGyroAvailable() && !cfg.upstreamStabilized && cropFraction > 0f
+        return started && !cfg.upstreamStabilized && cropFraction > 0f
     }
 
     fun updateOpticalConfig(config: LivePhotoOpticalConfig) {

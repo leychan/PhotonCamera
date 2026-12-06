@@ -6,6 +6,8 @@ import android.graphics.PointF
 import android.graphics.SurfaceTexture
 import android.opengl.*
 import android.os.SystemClock
+import android.util.Size
+import com.hinnka.mycamera.livephoto.LivePhotoFrameCadence
 import com.hinnka.mycamera.livephoto.LivePhotoRecorder
 import com.hinnka.mycamera.livephoto.resolveLivePhotoRotationDegrees
 import com.hinnka.mycamera.preview.EyeFocusPreviewFrame
@@ -33,6 +35,7 @@ import java.util.concurrent.Executors
 import com.hinnka.mycamera.raw.RawEnginePreviewSettings
 import com.hinnka.mycamera.raw.RawForwardPreviewEngineGl
 import com.hinnka.mycamera.raw.RawPreviewDemosaicGl
+import com.hinnka.mycamera.raw.PreviewColorTarget
 import com.hinnka.mycamera.raw.MgcGlesSurfaces
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.raw.RawSceneExposureMath
@@ -58,6 +61,7 @@ enum class PreviewCaptureSource {
 class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private val appContext = context.applicationContext
     companion object {
+        private const val MAX_LIVE_PHOTO_SLOTS = 8
         private const val TAG = "LutRenderer"
 
         // 属性位置
@@ -138,14 +142,22 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     private var aPassTexCoordLocation: Int = 0
     
     // FBO 相关
-    private var fboId: Int = 0
-    private var fboTextureId: Int = 0
-    private var fboWidth: Int = 0
-    private var fboHeight: Int = 0
-    private var stackFboId: Int = 0
-    private var stackTextureId: Int = 0
-    private var stackFboWidth: Int = 0
-    private var stackFboHeight: Int = 0
+    // Keep one exact-sized pair per workload. A toggle reuses both after their first draw.
+    private class ColorTargets {
+        val main = PreviewColorTarget("Camera color")
+        val stack = PreviewColorTarget("Camera creative layer")
+        fun release() {
+            main.release()
+            stack.release()
+        }
+    }
+    private var hasLiveRawTargets = false
+    private var effectBase = PreviewColorTarget("Live Photo effect base")
+    private var effectCompositeProgram = 0
+    private val effectSamplerLocations = IntArray(3)
+    private var viewportEffectSize: Size? = null
+    private var screenTargets = ColorTargets()
+    private var liveTargets = ColorTargets()
 
     // Copy Shader (FBO -> Screen)
     private var copyProgramId: Int = 0
@@ -556,22 +568,60 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     var onPreviewFrameRendered: ((Long) -> Unit)? = null
 
     // Live Photo 录制器
-    var livePhotoRecorder: LivePhotoRecorder? = null
+    @Volatile var highResolutionPhotoPreview = false
+    @Volatile var livePhotoRecorder: LivePhotoRecorder? = null
     private class LivePhotoFrameSlot(
         val fboId: Int,
         val textureId: Int,
         val width: Int,
         val height: Int,
         val inUse: AtomicBoolean = AtomicBoolean(false),
-        @Volatile var retired: Boolean = false,
-        var deleted: Boolean = false,
-    )
+        val display: EGLDisplay = EGL14.eglGetCurrentDisplay(),
+    ) {
+        private var readFence: EGLSync? = null
+        @Volatile var recorder: LivePhotoRecorder? = null
+        @Volatile var retired = false
+        private var abandoned = false
+
+        // A shared encoder context may finish reading after GLSurfaceView destroyed its context.
+        @Synchronized fun finishRead(fence: EGLSync) {
+            destroyReadFence()
+            if (abandoned) {
+                if (display != EGL14.EGL_NO_DISPLAY) EGL15.eglDestroySync(display, fence)
+            } else {
+                readFence = fence
+            }
+        }
+
+        // The CPU lease ends before the encoder GPU finishes sampling this slot.
+        @Synchronized fun pollReadComplete(timeoutNs: Long = 0L): Boolean {
+            val fence = readFence ?: return true
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                val flags = if (timeoutNs > 0L) EGL15.EGL_SYNC_FLUSH_COMMANDS_BIT else 0
+                if (EGL15.eglClientWaitSync(display, fence, flags, timeoutNs) == EGL15.EGL_TIMEOUT_EXPIRED) return false
+            }
+            // A failed wait also retires the invalid handle so it cannot strand the slot.
+            destroyReadFence()
+            return true
+        }
+
+        @Synchronized fun clearFence(abandon: Boolean = false) {
+            abandoned = abandon
+            destroyReadFence()
+        }
+
+        private fun destroyReadFence() {
+            if (display != EGL14.EGL_NO_DISPLAY) readFence?.let { EGL15.eglDestroySync(display, it) }
+            readFence = null
+        }
+    }
     private val livePhotoSlots = mutableListOf<LivePhotoFrameSlot>()
     private val retiredLivePhotoSlots = ConcurrentLinkedQueue<LivePhotoFrameSlot>()
     private var livePhotoSlotWidth = 0
     private var livePhotoSlotHeight = 0
-    private var nextLivePhotoSlotIndex = 0
-    private var lastLivePhotoFrameTimestampNs = 0L
+    private var livePhotoReadFbo = 0
+    private val livePhotoCadence = LivePhotoFrameCadence()
+    private var reservedLiveSlot: LivePhotoFrameSlot? = null
     private var lastLivePhotoRecorderRef: LivePhotoRecorder? = null
     @Volatile
     var videoHlg10Input = false
@@ -696,20 +746,19 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         passthroughProgramId = 0
         isEyeFocusBusy = false
         resetEyeFocusTiming()
-        fboId = 0
-        fboTextureId = 0
-        fboWidth = 0
-        fboHeight = 0
-        stackFboId = 0
-        stackTextureId = 0
-        stackFboWidth = 0
-        stackFboHeight = 0
+        hasLiveRawTargets = false
+        effectBase = PreviewColorTarget("Live Photo effect base")
+        effectCompositeProgram = 0
+        screenTargets = ColorTargets()
+        liveTargets = ColorTargets()
+        livePhotoSlots.forEach { it.clearFence(abandon = true) }
+        retiredLivePhotoSlots.forEach { it.clearFence(abandon = true) }
         livePhotoSlots.clear()
         retiredLivePhotoSlots.clear()
         livePhotoSlotWidth = 0
         livePhotoSlotHeight = 0
-        nextLivePhotoSlotIndex = 0
-        lastLivePhotoFrameTimestampNs = 0L
+        livePhotoReadFbo = 0
+        livePhotoCadence.reset()
         lastLivePhotoRecorderRef = null
         copyProgramId = 0
         hdfExtractBlurHProgram = 0
@@ -764,6 +813,14 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         // PLog.d(TAG, "onSurfaceChanged: ${width}x${height}")
 
+        if (viewportWidth != width || viewportHeight != height) {
+            screenTargets.release()
+            liveTargets.release()
+        }
+        if (width > 0 && height > 0) {
+            val scale = minOf(1.0, 1440.0 / maxOf(width, height))
+            viewportEffectSize = Size((width * scale).toInt().coerceAtLeast(1), (height * scale).toInt().coerceAtLeast(1))
+        }
         viewportWidth = width
         viewportHeight = height
 
@@ -777,183 +834,99 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         GlUtils.checkGlError("onSurfaceChanged")
     }
 
-    private fun initFbo(width: Int, height: Int) {
-        if (fboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
-            fboId = 0
-        }
-        if (fboTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(fboTextureId), 0)
-            fboTextureId = 0
-        }
-        if (stackFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(stackFboId), 0)
-            stackFboId = 0
-        }
-        if (stackTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(stackTextureId), 0)
-            stackTextureId = 0
-        }
-        fboWidth = 0
-        fboHeight = 0
-        stackFboWidth = 0
-        stackFboHeight = 0
-
-        val ids = IntArray(1)
-        GLES30.glGenFramebuffers(1, ids, 0)
-        fboId = ids[0]
-
-        GLES30.glGenTextures(1, ids, 0)
-        fboTextureId = ids[0]
-
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTextureId)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, width, height,
-            0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
-        )
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D, fboTextureId, 0
-        )
-
-        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            PLog.e(TAG, "FBO init failed: $status")
-        }
-
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        fboWidth = width
-        fboHeight = height
-
-        GLES30.glGenFramebuffers(1, ids, 0)
-        stackFboId = ids[0]
-        GLES30.glGenTextures(1, ids, 0)
-        stackTextureId = ids[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stackTextureId)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, width, height,
-            0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
-        )
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, stackFboId)
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D, stackTextureId, 0
-        )
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        stackFboWidth = width
-        stackFboHeight = height
-    }
-
-    private fun isMainFboReady(width: Int, height: Int): Boolean {
-        return fboId != 0 &&
-            fboTextureId != 0 &&
-            stackFboId != 0 &&
-            stackTextureId != 0 &&
-            fboWidth == width &&
-            fboHeight == height &&
-            stackFboWidth == width &&
-            stackFboHeight == height
-    }
-
     private fun acquireLivePhotoSlot(width: Int, height: Int): LivePhotoFrameSlot? {
         if (width <= 0 || height <= 0) return null
-        if (livePhotoSlots.isEmpty() || livePhotoSlotWidth != width || livePhotoSlotHeight != height) {
+        if (livePhotoSlotWidth != width || livePhotoSlotHeight != height) {
             retireLivePhotoSlots()
-            drainRetiredLivePhotoSlots()
             livePhotoSlotWidth = width
             livePhotoSlotHeight = height
-            nextLivePhotoSlotIndex = 0
-            val ids = IntArray(1)
-            for (i in 0 until 10) {
-                GLES30.glGenFramebuffers(1, ids, 0)
-                val slotFboId = ids[0]
-                GLES30.glGenTextures(1, ids, 0)
-                val slotTexId = ids[0]
-                if (slotFboId == 0 || slotTexId == 0) {
-                    if (slotFboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(slotFboId), 0)
-                    if (slotTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(slotTexId), 0)
-                    continue
-                }
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, slotTexId)
-                GLES30.glTexImage2D(
-                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height,
-                    0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null,
-                )
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, slotFboId)
-                GLES30.glFramebufferTexture2D(
-                    GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-                    GLES30.GL_TEXTURE_2D, slotTexId, 0,
-                )
-                val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-                if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-                    PLog.e(TAG, "LivePhoto slot FBO init failed: status=$status")
-                    GLES30.glDeleteFramebuffers(1, intArrayOf(slotFboId), 0)
-                    GLES30.glDeleteTextures(1, intArrayOf(slotTexId), 0)
-                } else {
-                    livePhotoSlots.add(LivePhotoFrameSlot(slotFboId, slotTexId, width, height))
-                }
-            }
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         }
-        val count = livePhotoSlots.size
-        if (count == 0) return null
-        for (offset in 0 until count) {
-            val idx = (nextLivePhotoSlotIndex + offset) % count
-            val slot = livePhotoSlots[idx]
-            if (slot.inUse.compareAndSet(false, true)) {
-                nextLivePhotoSlotIndex = (idx + 1) % count
-                return slot
-            }
-        }
-        val nowMs = SystemClock.elapsedRealtime()
-        if (nowMs - lastLivePhotoSlotDropLogMs >= 500L) {
-            lastLivePhotoSlotDropLogMs = nowMs
-            PLog.w(TAG, "Live Photo frame dropped: all $count slots busy")
-        }
-        return null
-    }
-
-    private var lastLivePhotoSlotDropLogMs: Long = 0L
-
-    private fun retireLivePhotoSlots(forceEnqueueAll: Boolean = false) {
         for (slot in livePhotoSlots) {
-            slot.retired = true
-            if (forceEnqueueAll || !slot.inUse.get()) {
-                retiredLivePhotoSlots.add(slot)
-            }
+            if (slot.inUse.get()) continue
+            // A CPU callback releases the lease; the consumer fence protects the actual GPU read.
+            if (!slot.pollReadComplete()) continue
+            slot.inUse.set(true)
+            return slot
         }
-        livePhotoSlots.clear()
-        livePhotoSlotWidth = 0
-        livePhotoSlotHeight = 0
-        nextLivePhotoSlotIndex = 0
+        if (livePhotoSlots.size + retiredLivePhotoSlots.size >= MAX_LIVE_PHOTO_SLOTS) return null
+        val ids = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, ids, 0)
+        if (maxOf(width, height) > ids[0]) return null
+        GLES30.glGenFramebuffers(1, ids, 0)
+        val slotFboId = ids[0]
+        GLES30.glGenTextures(1, ids, 0)
+        val slotTexId = ids[0]
+        if (slotFboId == 0 || slotTexId == 0) {
+            if (slotFboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(slotFboId), 0)
+            if (slotTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(slotTexId), 0)
+            return null
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, slotTexId)
+        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, width, height)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, slotFboId)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, slotTexId, 0,
+        )
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            PLog.e(TAG, "LivePhoto slot FBO init failed: status=$status")
+            GLES30.glDeleteFramebuffers(1, intArrayOf(slotFboId), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(slotTexId), 0)
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) return null
+        return LivePhotoFrameSlot(slotFboId, slotTexId, width, height).also {
+            it.inUse.set(true)
+            livePhotoSlots.add(it)
+        }
     }
 
-    private fun drainRetiredLivePhotoSlots(forceDeleteInUse: Boolean = false) {
-        while (true) {
-            val slot = retiredLivePhotoSlots.poll() ?: break
-            if (slot.deleted) continue
-            if (!forceDeleteInUse && slot.inUse.get()) continue
-            slot.deleted = true
-            if (slot.fboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(slot.fboId), 0)
-            if (slot.textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(slot.textureId), 0)
+    private fun retireLivePhotoSlots() {
+        livePhotoSlots.forEach { it.retired = true }
+        retiredLivePhotoSlots.addAll(livePhotoSlots)
+        livePhotoSlots.clear()
+    }
+
+    private fun drainRetiredLivePhotoSlots(maxPerFrame: Int = 2) {
+        val finalDrain = maxPerFrame == Int.MAX_VALUE
+        var remaining = maxPerFrame
+        val slots = retiredLivePhotoSlots.iterator()
+        while (remaining > 0 && slots.hasNext()) {
+            val slot = slots.next()
+            if (slot.inUse.get()) continue
+            val complete = slot.pollReadComplete(if (finalDrain) 50_000_000L else 0L)
+            if (!complete && !finalDrain) continue
+            slot.clearFence(abandon = true)
+            GLES30.glDeleteFramebuffers(1, intArrayOf(slot.fboId), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(slot.textureId), 0)
+            slots.remove()
+            remaining--
         }
+        // Leased slots request a draw from onFrameConsumed. Poll the remaining GPU fences next frame.
+        if (!finalDrain && retiredLivePhotoSlots.any { !it.inUse.get() }) onRequestRender?.invoke()
+    }
+
+    private fun blitLivePhotoSlot(texture: Int, slot: LivePhotoFrameSlot) {
+        if (livePhotoReadFbo == 0) {
+            val ids = IntArray(1)
+            GLES30.glGenFramebuffers(1, ids, 0)
+            livePhotoReadFbo = ids[0]
+        }
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, livePhotoReadFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_READ_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texture, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, slot.fboId)
+        GLES30.glBlitFramebuffer(0, 0, slot.width, slot.height, 0, 0, slot.width, slot.height,
+            GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_NEAREST)
+        GLES30.glFramebufferTexture2D(GLES30.GL_READ_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, 0, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES31.glMemoryBarrier(GLES31.GL_FRAMEBUFFER_BARRIER_BIT or GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
     }
 
     private fun hasBaselineLayer(): Boolean {
@@ -1005,6 +978,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         curveEnabled: Boolean,
         enableVideoLog: Boolean,
         toneBaseOnly: Boolean = false,
+        effectSize: Size? = null,
         sceneLinearInput: Boolean = false,
         sourceWidth: Int = if (sourceTextureTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) previewWidth else width,
         sourceHeight: Int = if (sourceTextureTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) previewHeight else height,
@@ -1012,7 +986,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         val shadowsHighlightsActive =
             ShadowsHighlightsShader.isActive(params.highlights, params.shadows)
         if (!toneBaseOnly && shadowsHighlightsActive &&
-            toneBase.prepare(width, height) && toneBase.bindLevel0()
+            toneBase.prepare(effectSize?.width ?: width, effectSize?.height ?: height) && toneBase.bindLevel0()
         ) {
             drawColorPass(
                 locations = locations,
@@ -1033,6 +1007,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 curveEnabled = curveEnabled,
                 enableVideoLog = enableVideoLog,
                 toneBaseOnly = true,
+                effectSize = effectSize,
                 sceneLinearInput = sceneLinearInput,
                 sourceWidth = sourceWidth,
                 sourceHeight = sourceHeight,
@@ -1045,6 +1020,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 sourceTextureId = sourceTextureId,
                 sourceWidth = sourceWidth,
                 sourceHeight = sourceHeight,
+                targetWidth = effectSize?.width ?: sourceWidth,
+                targetHeight = effectSize?.height ?: sourceHeight,
                 drawQuad = ::drawSimpleQuad,
                 sceneLinearInput = sceneLinearInput,
             )
@@ -1265,11 +1242,18 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         try {
             drawPreviewFrame()
         } finally {
+            // A failed color pass or EGL fence keeps ownership on the GL thread.
+            reservedLiveSlot?.inUse?.set(false)
+            reservedLiveSlot = null
             previewTiming?.endFrame()
         }
     }
 
     private fun drawPreviewFrame() {
+        val liveRecorder = livePhotoRecorder
+        val livePhotoActive = liveRecorder?.isRecording() == true
+        if (!livePhotoActive && livePhotoSlots.isNotEmpty()) retireLivePhotoSlots()
+        drainRetiredLivePhotoSlots()
         val rawActive = previewRawChannel?.isActive == true
         val delayedStabilizationRequested = previewStabilizationUseCase != null
         val delayedStabilizationEnabled = delayedStabilizationRequested &&
@@ -1335,12 +1319,16 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             val session = stabilizationSession
             if (sharedVideoPreview) {
                 sharedRgbConsumer?.take()?.use { frame ->
+                    val geometryChanged = sourceTextureWidth() != frame.width || sourceTextureHeight() != frame.height
+                    currentCameraTextureWidth = frame.width
+                    currentCameraTextureHeight = frame.height
                     currentCameraTextureId = sharedRgbPreviewRenderer.render(frame)
                     currentCameraTextureSource = PreviewColorTextureSource.TEXTURE_2D
                     currentCameraTextureTarget = GLES30.GL_TEXTURE_2D
                     currentCameraTextureMatrix = mgcEisPresentationTransform.matrix
                     currentFrameTimestampNs = frame.timestampNs
                     currentTextureIsRaw = false
+                    if (geometryChanged) updateMVPMatrix()
                 }
             } else if (!stabilizationSessionStarted) {
                 stabilizationSessionStarted = session?.start() == true
@@ -1348,7 +1336,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             if (stabilizationSessionStarted) {
                 // Video has its own FIFO recording consumer. Preview may skip completed
                 // frames independently; Live Photo still records through this renderer.
-                val completedFrame = if (livePhotoRecorder == null) {
+                val completedFrame = if (livePhotoRecorder?.isRecording() != true) {
                     session?.dequeueLatestFrame()
                 } else {
                     session?.dequeueFrame()
@@ -1364,6 +1352,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                         // stabilized texture until a frame with matching metadata is available.
                         completedFrame.image.close()
                     } else {
+                        val oldWidth = sourceTextureWidth()
+                        val oldHeight = sourceTextureHeight()
                         renderMgcEisFrame(completedFrame)?.let { rendered ->
                             currentCameraTextureSource = PreviewColorTextureSource.TEXTURE_2D
                             currentCameraTextureTarget = GLES30.GL_TEXTURE_2D
@@ -1371,6 +1361,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                             currentCameraTextureMatrix = mgcEisPresentationTransform.matrix
                             currentFrameTimestampNs = rendered.timestampNs
                             currentTextureIsRaw = false
+                            if (oldWidth != sourceTextureWidth() || oldHeight != sourceTextureHeight()) updateMVPMatrix()
                         }
                     }
                 }
@@ -1388,6 +1379,12 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         }
 
         if (!rawActive) {
+            // Keep warm targets across Live Photo toggles but release them once YUV replaces the RAW image.
+            if (hasLiveRawTargets && !currentTextureIsRaw) {
+                rawPreviewEngine.releaseLiveTargets()
+                rawPreviewDemosaic.releaseLiveTarget()
+                hasLiveRawTargets = false
+            }
             currentRawPreview = null
             adaptivePreview.clearStream()
         }
@@ -1400,7 +1397,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             currentFrameTimestampNs != lastDrawnCameraFrameTimestampNs
         if (cameraFrameUpdated) lastDrawnCameraFrameTimestampNs = currentFrameTimestampNs
 
-        val liveRecorder = livePhotoRecorder
         // Lite mode renders these inside the colour pass instead of as separate passes.
         val fullPostProcess = !previewLiteEffectsEnabled
         val hdfEnabled = fullPostProcess && halation > 0.001f
@@ -1419,35 +1415,76 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         val hasCreativeLayer = hasCreativeLayer()
         val hasDualLayer = hasBaselineLayer && hasCreativeLayer
         uploadPendingCurveTextures()
-        val requestedFbo = liveRecorder != null ||
+        if (liveRecorder !== lastLivePhotoRecorderRef || !livePhotoActive) livePhotoCadence.reset()
+        lastLivePhotoRecorderRef = liveRecorder
+        val frameDue = cameraFrameUpdated &&
+            livePhotoCadence.isDue(currentFrameTimestampNs, liveRecorder?.frameGeneration() ?: -1L)
+        val rawSource = currentRawPreview?.source
+        // EIS may still present a queued 1280 frame after the demosaic targets are warm.
+        val waitingForStabilizedRaw = rawActive && rawStabilization && livePhotoActive && rawSource?.highResolutionReady == true &&
+            maxOf(sourceTextureWidth(), sourceTextureHeight()) <= 1280
+        val candidatePlan = if (frameDue && liveRecorder != null && !(rawActive && rawSource?.warmingLiveTargets == true) &&
+            !waitingForStabilizedRaw && sourceTextureWidth() > 0 && sourceTextureHeight() > 0
+        ) {
+            val swapped = (sensorOrientation + calibrationOffset) % 180 != 0
+            val w = (sourceTextureWidth() * (cropRect[2] - cropRect[0])).toInt().coerceAtLeast(2)
+            val h = (sourceTextureHeight() * (cropRect[3] - cropRect[1])).toInt().coerceAtLeast(2)
+            liveRecorder.resolveSizePlan(if (swapped) h else w, if (swapped) w else h,
+                viewportWidth.toFloat() / viewportHeight)
+        } else null
+        val slot = candidatePlan?.let { acquireLivePhotoSlot(it.slotWidth, it.slotHeight) }
+        reservedLiveSlot = slot
+        val plan = candidatePlan.takeIf { slot != null }
+        val currentWidth = plan?.slotWidth ?: viewportWidth
+        val currentHeight = plan?.slotHeight ?: viewportHeight
+        val singlePass = !hasDualLayer && !clarityEnabled && !postProcessEffectEnabled && !filmGrainEnabled
+        val directSlot = slot.takeIf { singlePass }
+        val requestedFbo = directSlot != null ||
             postProcessEffectEnabled ||
             clarityEnabled ||
             filmGrainEnabled ||
             eyeFocusSamplingNeeded ||
             hasDualLayer ||
             (!isAutoFocus && focusPeakingEnabled)
-        if (requestedFbo && !isMainFboReady(viewportWidth, viewportHeight)) {
-            initFbo(viewportWidth, viewportHeight)
-        }
-        val needsFbo = requestedFbo && fboId != 0 && fboTextureId != 0
+        val targets = if (plan != null && (currentWidth != viewportWidth || currentHeight != viewportHeight))
+            liveTargets else screenTargets
+        val effectSize = viewportEffectSize.takeIf { livePhotoActive }
+        val effectWidth = effectSize?.width ?: currentWidth
+        val effectHeight = effectSize?.height ?: currentHeight
+        val reducedEffects = livePhotoActive && (clarityEnabled || postProcessEffectEnabled) &&
+            (effectWidth != currentWidth || effectHeight != currentHeight)
+        val needsFbo = directSlot != null || (requestedFbo && try {
+            targets.main.ensure(currentWidth, currentHeight)
+            if (hasDualLayer || reducedEffects || (livePhotoActive && filmGrainEnabled)) targets.stack.ensure(currentWidth, currentHeight)
+            if (reducedEffects) effectBase.ensure(effectWidth, effectHeight)
+            true
+        } catch (failure: IllegalStateException) {
+            PLog.e(TAG, "Preview color target allocation failed", failure)
+            false
+        })
+        val fboTextureId = targets.main.texture
+        val stackFboId = targets.stack.framebuffer
+        val stackTextureId = targets.stack.texture
 
         if (needsFbo) {
             val identityMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val fullCropRect = floatArrayOf(0f, 0f, 1f, 1f)
 
-            val currentWidth = viewportWidth
-            val currentHeight = viewportHeight
-
             // 渲染色彩链路到 FBO
-            drawInternal(
-                fboId = fboId,
+            val drewFrame = drawInternal(
+                fboId = directSlot?.fboId ?: targets.main.framebuffer,
+                // Keep the same normalized crop on screen and in the slot, including encoder rounding.
+                targetMvpMatrix = mvpMatrix,
                 width = currentWidth,
                 height = currentHeight,
+                effectSize = effectSize,
                 preferBaselineLayer = hasDualLayer,
                 suppressBaselineLayer = suppressBaselineLayerForVideoLog
             )
 
-            var currentTexId = fboTextureId
+            if (!drewFrame) return
+
+            var currentTexId = directSlot?.textureId ?: fboTextureId
             if (hasDualLayer && stackFboId != 0 && stackTextureId != 0) {
                 val creativeParams = getCurrentRecipeParams()
                 val secondPassLocations = getColorPassLocations(
@@ -1461,9 +1498,10 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 }
                 drawColorPass(
                     locations = secondPassLocations,
+                    effectSize = effectSize,
                     targetFboId = stackFboId,
-                    width = viewportWidth,
-                    height = viewportHeight,
+                    width = currentWidth,
+                    height = currentHeight,
                     sourceTextureTarget = GLES30.GL_TEXTURE_2D,
                     sourceTextureId = fboTextureId,
                     sourceStMatrix = identityMatrix,
@@ -1481,87 +1519,78 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 currentTexId = stackTextureId
             }
 
+            val colorTexture = currentTexId
+            if (reducedEffects) {
+                drawFboToScreen(effectBase.framebuffer, effectWidth, effectHeight, colorTexture)
+                currentTexId = effectBase.texture
+            }
             if (clarityEnabled) {
                 currentTexId = renderClarityPreview(
                     sourceTextureId = currentTexId,
-                    width = currentWidth,
-                    height = currentHeight,
+                    width = effectWidth,
+                    height = effectHeight,
                     strength = clarity,
                 )
             }
 
             var postProcessMaterialized = false
-            val needsMaterializedPostProcess = filmGrainEnabled || (liveRecorder != null && liveRecorder.isRecording())
+            val needsMaterializedPostProcess = filmGrainEnabled || livePhotoActive
             if (
                 needsMaterializedPostProcess &&
                 postProcessEffectEnabled &&
-                setupFilmGrainSourceFramebuffer(currentWidth, currentHeight)
+                setupFilmGrainSourceFramebuffer(effectWidth, effectHeight)
             ) {
                 drawPostProcessEffects(
                     filmGrainSourceFboId,
-                    currentWidth,
-                    currentHeight,
+                    effectWidth,
+                    effectHeight,
                     currentTexId,
                 )
                 currentTexId = filmGrainSourceTextureId
                 postProcessMaterialized = true
             }
 
+            if (reducedEffects) {
+                val output = if (colorTexture == targets.main.texture) targets.stack else targets.main
+                currentTexId = compositeLiveEffects(colorTexture, currentTexId, output, currentWidth, currentHeight)
+            }
+
             if (filmGrainEnabled) {
-                val grainOutput = filmGrainGl.renderToTexture(
-                    sourceTextureId = currentTexId,
-                    width = currentWidth,
-                    height = currentHeight,
-                    amount = filmGrain,
-                    frameSeed = FilmGrainShaders.frameSeed(currentFrameTimestampNs),
-                    drawQuad = ::drawSimpleQuad,
-                )
-                if (grainOutput != null) {
-                    currentTexId = grainOutput.textureId
+                // Keep film grain at output resolution without resizing its FBO between successive frames.
+                val seed = FilmGrainShaders.frameSeed(currentFrameTimestampNs)
+                if (livePhotoActive) {
+                    val output = if (currentTexId == targets.main.texture) targets.stack else targets.main
+                    if (filmGrainGl.drawToFramebuffer(output.framebuffer, currentTexId, currentWidth, currentHeight,
+                            filmGrain, seed, ::drawSimpleQuad)) currentTexId = output.texture
+                } else {
+                    filmGrainGl.renderToTexture(currentTexId, currentWidth, currentHeight, filmGrain, seed, ::drawSimpleQuad)
+                        ?.let { currentTexId = it.textureId }
                 }
             }
 
             val outputTexId = currentTexId
 
             // Live Photo 录制：严格按新相机帧提交，并通过独立纹理槽位 + EGLSync 隔离跨线程读写
-            drainRetiredLivePhotoSlots()
-            if (liveRecorder !== lastLivePhotoRecorderRef) {
-                lastLivePhotoRecorderRef = liveRecorder
-                lastLivePhotoFrameTimestampNs = 0L
-            }
-            if (liveRecorder == null || !liveRecorder.isRecording()) {
-                lastLivePhotoFrameTimestampNs = 0L
-                if (liveRecorder == null) {
-                    retireLivePhotoSlots()
-                    drainRetiredLivePhotoSlots()
+            if (slot != null && plan != null && liveRecorder != null) {
+                if (directSlot == null) blitLivePhotoSlot(outputTexId, slot)
+                val sharedDisplay = EGL14.eglGetCurrentDisplay()
+                val sharedContext = EGL14.eglGetCurrentContext()
+                val fenceSync = if (sharedDisplay != EGL14.EGL_NO_DISPLAY) {
+                    EGL15.eglCreateSync(
+                        sharedDisplay,
+                        EGL15.EGL_SYNC_FENCE,
+                        longArrayOf(EGL14.EGL_NONE.toLong()),
+                        0,
+                    )
+                } else {
+                    EGL15.EGL_NO_SYNC
                 }
-            } else if (cameraFrameUpdated &&
-                currentFrameTimestampNs > 0L &&
-                currentFrameTimestampNs > lastLivePhotoFrameTimestampNs
-            ) {
-                val slot = acquireLivePhotoSlot(currentWidth, currentHeight)
-                if (slot != null) {
-                    drawFboToScreen(slot.fboId, currentWidth, currentHeight, outputTexId)
-                    val sharedDisplay = EGL14.eglGetCurrentDisplay()
-                    val sharedContext = EGL14.eglGetCurrentContext()
-                    val fenceSync = if (sharedDisplay != EGL14.EGL_NO_DISPLAY) {
-                        EGL15.eglCreateSync(
-                            sharedDisplay,
-                            EGL15.EGL_SYNC_FENCE,
-                            longArrayOf(EGL14.EGL_NONE.toLong()),
-                            0,
-                        )
-                    } else {
-                        EGL15.EGL_NO_SYNC
-                    }
-                    if (fenceSync != EGL15.EGL_NO_SYNC) {
-                        GLES30.glFlush()
-                    } else {
-                        GLES30.glFinish()
-                    }
-                    lastLivePhotoFrameTimestampNs = currentFrameTimestampNs
+                if (fenceSync != null && fenceSync != EGL15.EGL_NO_SYNC) {
+                    GLES30.glFlush()
+                    livePhotoCadence.submitted(currentFrameTimestampNs)
 
                     val applyRotation = getApplyRotation()
+                    slot.recorder = liveRecorder
                     liveRecorder.onPreviewFrame(
                         textureId = slot.textureId,
                         transformMatrix = identityMatrix,
@@ -1574,19 +1603,35 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                         sharedDisplay = sharedDisplay,
                         orientationDegrees = applyRotation,
                         fenceSync = fenceSync,
+                        encodeWidth = plan.encodeWidth,
+                        encodeHeight = plan.encodeHeight,
+                        isRawSource = currentTextureIsRaw,
+                        onGpuRead = slot::finishRead,
                         onFrameConsumed = {
+                            slot.recorder = null
                             slot.inUse.set(false)
-                            if (slot.retired) {
-                                retiredLivePhotoSlots.add(slot)
-                            }
+                            if (slot.retired) onRequestRender?.invoke()
                         },
                     )
+                    reservedLiveSlot = null
                 }
             }
 
             // 峰值对焦仅作用于预览，不进入录制
+            var displayWidth = currentWidth
+            var displayHeight = currentHeight
             if (!isAutoFocus && focusPeakingEnabled) {
-                currentTexId = renderFocusPeaking(currentTexId, currentWidth, currentHeight)
+                val compositePeaking = livePhotoActive && (effectWidth != viewportWidth || effectHeight != viewportHeight)
+                val peaked = if (compositePeaking) {
+                    renderViewportPeaking(currentTexId, effectWidth, effectHeight)
+                } else {
+                    renderFocusPeaking(currentTexId, effectWidth, effectHeight)
+                }
+                if (peaked != currentTexId) {
+                    displayWidth = if (compositePeaking) viewportWidth else effectWidth
+                    displayHeight = if (compositePeaking) viewportHeight else effectHeight
+                    currentTexId = peaked
+                }
             }
 
             // 显示到屏幕
@@ -1596,8 +1641,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
                 drawFboToScreen(0, viewportWidth, viewportHeight, currentTexId)
             }
             val finalDisplayTextureId = currentTexId
-            val finalDisplayWidth = viewportWidth
-            val finalDisplayHeight = viewportHeight
+            val finalDisplayWidth = displayWidth
+            val finalDisplayHeight = displayHeight
             val needsHdfCompositeForSampling = postProcessEffectEnabled && !postProcessMaterialized
             val sampleTimeNanos = SystemClock.elapsedRealtimeNanos()
             if (
@@ -1646,6 +1691,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             // 直接渲染到屏幕
             drawInternal(
                 fboId = 0,
+                effectSize = effectSize,
                 width = viewportWidth,
                 height = viewportHeight,
                 suppressBaselineLayer = suppressBaselineLayerForVideoLog
@@ -1680,9 +1726,19 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         val stabilizationAspect = if (stabilize && stabilizationInputWidth > 0 && stabilizationInputHeight > 0) {
             stabilizationInputWidth.toFloat() / stabilizationInputHeight
         } else null
+        val recorder = livePhotoRecorder
+        val edge = when {
+            recorder?.isRecording() != true -> 1280
+            recorder.isLivePhotoThermalThrottled -> 1440
+            stabilize -> 1600
+            else -> 1920
+        }
+        if (edge > 1280) hasLiveRawTargets = true
         val source = rawPreviewDemosaic.render(
             raw,
+            maxLongEdge = edge,
             streamAspectRatio = stabilizationAspect,
+            warmLiveTargets = rawPreviewEngine::warmLiveTargets,
         ) ?: return
         currentRawPreview = RawPreview(source, raw.sessionGeneration, raw.cameraId, raw.timestampNs, matrix)
     }
@@ -1736,7 +1792,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
     /** The YUV lease supplies the timestamped MGC pose; the geometry pass samples RAW RGB. */
     private fun presentStabilizedRawPreview() {
         val session = stabilizationSession ?: return
-        val pose = if (livePhotoRecorder == null) session.dequeueLatestFrame() else session.dequeueFrame()
+        val pose = if (livePhotoRecorder?.isRecording() != true) session.dequeueLatestFrame() else session.dequeueFrame()
         pose?.let { frame ->
             frame.image.close()
             rawPreviewStabilization.take(frame.timestampNs)?.use { raw ->
@@ -1782,17 +1838,23 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         adaptivePreviewSelection = AdaptivePreviewSelection(mode, maxHdrRatio)
     }
 
+    private fun previewYuvTextureSize(width: Int, height: Int) =
+        if (highResolutionPhotoPreview) photoPreviewTextureSize(width, height,
+            previewStabilizationUseCase == StabilizationUseCase.PHOTO_PREVIEW)
+        else cameraPreviewTextureSize(width, height)
+
     /** Converts a viewfinder YUV frame and makes it the camera texture. Always closes [frame]. */
     private fun usePreviewYuvFrame(image: StabilizationImageReader.AcquiredImage): Boolean = image.use {
         val matrix = resolvePreviewYuvPresentationMatrix(sensorOrientation, lensFacing == 0) ?: run {
             PLog.w(TAG, "Preview YUV frame has non-cardinal sensor orientation $sensorOrientation")
             return false
         }
-        val size = cameraPreviewTextureSize(image.width, image.height)
+        val size = previewYuvTextureSize(image.width, image.height)
         val textureId = previewTiming.cpu("yuv.total") {
             previewYuvRenderer.render(image, size.width, size.height)
         }
         if (textureId == 0) return false
+        val geometryChanged = currentTextureIsRaw || sourceTextureWidth() != size.width || sourceTextureHeight() != size.height
         System.arraycopy(matrix, 0, previewYuvMatrix, 0, previewYuvMatrix.size)
         currentCameraTextureSource = PreviewColorTextureSource.TEXTURE_2D
         currentCameraTextureTarget = GLES30.GL_TEXTURE_2D
@@ -1801,10 +1863,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         currentCameraTextureWidth = size.width
         currentCameraTextureHeight = size.height
         currentFrameTimestampNs = image.timestampNs
-        if (currentTextureIsRaw) {
-            currentTextureIsRaw = false
-            updateMVPMatrix()
-        }
+        currentTextureIsRaw = false
+        if (geometryChanged) updateMVPMatrix()
         true
     }
 
@@ -1950,7 +2010,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         preferBaselineLayer: Boolean = false,
         suppressBaselineLayer: Boolean = false,
         suppressCreativeLayer: Boolean = false,
-    ) {
+        effectSize: Size? = null,
+    ): Boolean {
         val sceneLinearInput = currentTextureIsRaw
         val baselineLayerAvailable = hasBaselineLayer() && !suppressBaselineLayer
         val creativeLayerAvailable = hasCreativeLayer() && !suppressCreativeLayer
@@ -1995,7 +2056,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             params = layerParams,
             enableVideoLog = enableVideoLog,
             sceneLinearInput = sceneLinearInput,
-        ) ?: return
+        ) ?: return false
         drawColorPass(
             locations = locations,
             targetFboId = fboId,
@@ -2015,10 +2076,9 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             curveEnabled = layerCurveEnabled,
             enableVideoLog = enableVideoLog,
             sceneLinearInput = sceneLinearInput,
-            sourceWidth = currentCameraTextureWidth.takeIf { sceneLinearInput && it > 0 }
-                ?: if (currentCameraTextureSource == PreviewColorTextureSource.EXTERNAL_OES) previewWidth else width,
-            sourceHeight = currentCameraTextureHeight.takeIf { sceneLinearInput && it > 0 }
-                ?: if (currentCameraTextureSource == PreviewColorTextureSource.EXTERNAL_OES) previewHeight else height,
+            effectSize = effectSize,
+            sourceWidth = sourceTextureWidth(),
+            sourceHeight = sourceTextureHeight(),
         )
 
         // 测光和直方图（按需）
@@ -2027,6 +2087,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         }
 
         GlUtils.checkGlErrorDebug("onDrawFrame")
+        return true
     }
 
     /**
@@ -2588,6 +2649,36 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         return clarityOutputTextureId
     }
 
+    private fun compositeLiveEffects(
+        color: Int, processed: Int, output: PreviewColorTarget, width: Int, height: Int,
+    ): Int {
+        if (processed == effectBase.texture) return color
+        if (effectCompositeProgram == 0) {
+            effectCompositeProgram = createPostProcessProgram(Shaders.LIVE_EFFECT_COMPOSITE, "Live Photo effects")
+            if (effectCompositeProgram == 0) return color
+            arrayOf("uColor", "uBase", "uProcessed").forEachIndexed { unit, name ->
+                effectSamplerLocations[unit] = GLES30.glGetUniformLocation(effectCompositeProgram, name)
+            }
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, output.framebuffer)
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glUseProgram(effectCompositeProgram)
+        fun bind(unit: Int, texture: Int) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
+            GLES30.glUniform1i(effectSamplerLocations[unit], unit)
+        }
+        bind(0, color)
+        bind(1, effectBase.texture)
+        bind(2, processed)
+        drawSimpleQuad(effectCompositeProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return output.texture
+    }
+
     private fun drawPostProcessEffects(targetFboId: Int, width: Int, height: Int, sourceTextureId: Int) {
         val hdfEnabled = halation > 0.001f
         val softLightEnabled = softLight > 0.001f
@@ -2940,7 +3031,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         previewHeight = height
         surfaceTexture?.setDefaultBufferSize(width, height)
         if (sizeChanged && previewStabilizationUseCase != null) {
-            mgcEisRenderer.release()
             recreatePreviewStabilizationSession()
         }
         // 更新 MVP 矩阵以处理 center crop
@@ -2957,7 +3047,6 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         stabilizationInputWidth = width
         stabilizationInputHeight = height
         if (previewStabilizationUseCase != null) {
-            mgcEisRenderer.release()
             recreatePreviewStabilizationSession()
         }
     }
@@ -2996,6 +3085,12 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
 
     private fun recreatePreviewStabilizationSession() {
         stabilizationSession?.stop()
+        // Keep the last valid 2D frame until the replacement YUV/pose pair is ready.
+        val holdPhotoFrame = currentCameraTextureSource == PreviewColorTextureSource.TEXTURE_2D &&
+            currentFrameTimestampNs > 0L && previewStabilizationUseCase != StabilizationUseCase.VIDEO
+        if (holdPhotoFrame && currentCameraTextureMatrix === mgcEisPresentationTransform.matrix) {
+            currentCameraTextureMatrix = currentCameraTextureMatrix.clone()
+        }
         mgcEisPresentationTransform.reset()
         stabilizationSession = previewStabilizationUseCase?.let { useCase ->
             stabilizationCoordinator?.createSession(
@@ -3011,6 +3106,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             sharedRgbConsumer?.isActive == true
         stabilizationSessionStarted = !renderingPaused && !sharedVideoPreview &&
             stabilizationSession?.start() == true
+        if (holdPhotoFrame) return
         currentCameraTextureSource = PreviewColorTextureSource.EXTERNAL_OES
         currentCameraTextureTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
         currentCameraTextureId = cameraTextureId
@@ -3024,7 +3120,7 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         frame: com.hinnka.mycamera.stabilization.StabilizationFrame,
     ): MgcEisRenderer.Frame? {
         return frame.image.use { image ->
-            val size = cameraPreviewTextureSize(image.width, image.height)
+            val size = previewYuvTextureSize(image.width, image.height)
             val textureId = image.retainReaderLease().use { previewYuvRenderer.render(it, size.width, size.height) }
             if (textureId == 0) return null
             mgcEisRenderer.render(
@@ -3145,6 +3241,11 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
 //        )
     }
 
+    private fun has2dSourceSize() = currentCameraTextureSource == PreviewColorTextureSource.TEXTURE_2D &&
+        currentCameraTextureWidth > 0 && currentCameraTextureHeight > 0
+    private fun sourceTextureWidth() = if (has2dSourceSize()) currentCameraTextureWidth else previewWidth
+    private fun sourceTextureHeight() = if (has2dSourceSize()) currentCameraTextureHeight else previewHeight
+
     private fun buildMvpMatrix(targetWidth: Int, targetHeight: Int): FloatArray {
         val matrix = FloatArray(16)
         Matrix.setIdentityM(matrix, 0)
@@ -3159,8 +3260,8 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
         val isSwapped = (sensorOrientation + presentationOffset) % 180 != 0
         val cropWidth = (cropRect[2] - cropRect[0]).coerceAtLeast(0.05f)
         val cropHeight = (cropRect[3] - cropRect[1]).coerceAtLeast(0.05f)
-        val sourceWidth = if (currentTextureIsRaw) currentCameraTextureWidth else previewWidth
-        val sourceHeight = if (currentTextureIsRaw) currentCameraTextureHeight else previewHeight
+        val sourceWidth = sourceTextureWidth()
+        val sourceHeight = sourceTextureHeight()
         val previewAspect = if (isSwapped) {
             (sourceHeight.toFloat() * cropHeight) / (sourceWidth.toFloat() * cropWidth)
         } else {
@@ -3938,25 +4039,18 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             GLES30.glDeleteTextures(1, intArrayOf(captureTextureId), 0)
             captureTextureId = 0
         }
-        if (fboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
-            fboId = 0
-        }
-        if (fboTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(fboTextureId), 0)
-            fboTextureId = 0
-        }
-        if (stackFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(stackFboId), 0)
-            stackFboId = 0
-        }
-        if (stackTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(stackTextureId), 0)
-            stackTextureId = 0
-        }
-        retireLivePhotoSlots(forceEnqueueAll = true)
-        drainRetiredLivePhotoSlots(forceDeleteInUse = true)
-        lastLivePhotoFrameTimestampNs = 0L
+        effectBase.release()
+        GlUtils.deleteProgram(effectCompositeProgram)
+        effectCompositeProgram = 0
+        screenTargets.release()
+        liveTargets.release()
+        // A disabled or replaced recorder may still own lookahead frames from an earlier size.
+        (livePhotoSlots + retiredLivePhotoSlots).mapNotNull { it.recorder }.distinct().forEach { it.drainPreviewFrames() }
+        retireLivePhotoSlots()
+        drainRetiredLivePhotoSlots(Int.MAX_VALUE)
+        if (livePhotoReadFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(livePhotoReadFbo), 0)
+        livePhotoReadFbo = 0
+        livePhotoCadence.reset()
         lastLivePhotoRecorderRef = null
         basicToneTextures.release()
         mgcEisRenderer.release()
@@ -4203,6 +4297,21 @@ class LutRenderer(context: Context) : GLSurfaceView.Renderer {
             aPeakTexCoordLoc = GLES30.glGetAttribLocation(focusPeakingProgramId, "aTexCoord")
         }
         return focusPeakingProgramId != 0
+    }
+
+    /** Composite only the edge overlay at display resolution, after releasing the recording frame. */
+    private fun renderViewportPeaking(source: Int, width: Int, height: Int): Int {
+        val output = if (source == screenTargets.main.texture) screenTargets.stack else screenTargets.main
+        try {
+            output.ensure(viewportWidth, viewportHeight)
+            effectBase.ensure(width, height)
+        } catch (failure: IllegalStateException) {
+            PLog.e(TAG, "Focus peaking target allocation failed", failure)
+            return source
+        }
+        drawFboToScreen(effectBase.framebuffer, width, height, source)
+        val peaked = renderFocusPeaking(effectBase.texture, width, height)
+        return compositeLiveEffects(source, peaked, output, viewportWidth, viewportHeight)
     }
 
     private fun renderFocusPeaking(inputTextureId: Int, width: Int, height: Int): Int {

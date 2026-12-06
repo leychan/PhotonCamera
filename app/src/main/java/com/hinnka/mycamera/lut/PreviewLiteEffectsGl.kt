@@ -35,6 +35,8 @@ internal class PreviewLiteEffectsGl(private val tag: String) {
         sourceHeight: Int,
         drawQuad: (Int) -> Unit,
         sceneLinearInput: Boolean = false,
+        targetWidth: Int = sourceWidth,
+        targetHeight: Int = sourceHeight,
     ): Int {
         val variant = DownsampleVariant(
             oes = sourceTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
@@ -42,7 +44,7 @@ internal class PreviewLiteEffectsGl(private val tag: String) {
         )
         val program = ensureProgram(variant)
         if (program == 0) return 0
-        if (!ensureTarget(max(1, sourceWidth / DOWNSAMPLE), max(1, sourceHeight / DOWNSAMPLE))) return 0
+        if (!ensureTarget(max(1, targetWidth / DOWNSAMPLE), max(1, targetHeight / DOWNSAMPLE))) return 0
 
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer)

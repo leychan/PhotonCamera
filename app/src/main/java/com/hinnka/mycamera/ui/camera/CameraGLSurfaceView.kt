@@ -129,31 +129,54 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     /**
      * 设置预览尺寸
      */
+    private var lastPreviewSize: Pair<Int, Int>? = null
+
     fun setPreviewSize(width: Int, height: Int) {
+        val next = width to height
+        if (lastPreviewSize == next) return
+        lastPreviewSize = next
         queueEvent {
             renderer.setPreviewSize(width, height)
         }
     }
 
+    private var lastStabilizationInputSize: Pair<Int, Int>? = null
+
     fun setStabilizationInputSize(width: Int, height: Int) {
+        val next = width to height
+        if (lastStabilizationInputSize == next) return
+        lastStabilizationInputSize = next
         queueEvent {
             renderer.setStabilizationInputSize(width, height)
         }
     }
 
+    private var lastCaptureSize: Pair<Int, Int>? = null
+
     fun setCaptureSize(width: Int, height: Int) {
+        val next = width to height
+        if (lastCaptureSize == next) return
+        lastCaptureSize = next
         queueEvent {
             renderer.setCaptureSize(width, height)
         }
     }
 
+    private var lastSensorOrientation: Int? = null
+
     fun setSensorOrientation(orientation: Int) {
+        if (lastSensorOrientation == orientation) return
+        lastSensorOrientation = orientation
         queueEvent {
             renderer.setSensorOrientation(orientation)
         }
     }
 
+    private var lastCalibrationOffset: Int? = null
+
     fun setCalibrationOffset(offset: Int) {
+        if (lastCalibrationOffset == offset) return
+        lastCalibrationOffset = offset
         queueEvent {
             renderer.setCalibrationOffset(offset)
         }
@@ -168,19 +191,31 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         }
     }
 
+    private var lastDeviceRotation: Int? = null
+
     fun setDeviceRotation(degrees: Int) {
+        if (lastDeviceRotation == degrees) return
+        lastDeviceRotation = degrees
         queueEvent {
             renderer.setDeviceRotation(degrees)
         }
     }
 
+    private var lastLensFacing: Int? = null
+
     fun setLensFacing(facing: Int) {
+        if (lastLensFacing == facing) return
+        lastLensFacing = facing
         queueEvent {
             renderer.setLensFacing(facing)
         }
     }
 
+    private var lastCaptureAspectRatio: Float? = null
+
     fun setCaptureAspectRatio(aspectRatio: Float) {
+        if (lastCaptureAspectRatio == aspectRatio) return
+        lastCaptureAspectRatio = aspectRatio
         queueEvent {
             renderer.setCaptureAspectRatio(aspectRatio)
         }
@@ -254,8 +289,14 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         renderer.meteringEnabled = enabled
     }
 
+    private var lastCreativeLut: LutConfig? = null
+    private var lastCreativeRecipe: ColorRecipeParams? = null
+
     /** Apply the creative LUT and its recipe on the same render thread turn. */
     fun setCreativeLook(lutConfig: LutConfig?, recipe: ColorRecipeParams) {
+        if (lastCreativeLut === lutConfig && lastCreativeRecipe == recipe) return
+        lastCreativeLut = lutConfig
+        lastCreativeRecipe = recipe
         queueEvent {
             renderer.setLut(lutConfig)
             renderer.lutEnabled = lutConfig != null
@@ -276,19 +317,32 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         }
     }
 
+    private var lastPreviewRawChannel: PreviewRawFrameChannel? = null
+
     fun setPreviewRawChannel(channel: PreviewRawFrameChannel) {
+        if (lastPreviewRawChannel == channel) return
+        lastPreviewRawChannel = channel
         queueEvent {
             renderer.setPreviewRawChannel(channel)
             requestRender()
         }
     }
 
+    private var lastAdaptivePreviewMode: Pair<RawAdaptiveExposureMode, Float>? = null
+
     fun setAdaptivePreviewMode(mode: RawAdaptiveExposureMode, maxHdrRatio: Float) {
+        val next = mode to maxHdrRatio
+        if (lastAdaptivePreviewMode == next) return
+        lastAdaptivePreviewMode = next
         renderer.setAdaptivePreviewMode(mode, maxHdrRatio)
         requestRender()
     }
 
+    private var lastBaselineLut: LutConfig? = null
+
     fun setBaselineLut(lutConfig: LutConfig?) {
+        if (lastBaselineLut === lutConfig) return
+        lastBaselineLut = lutConfig
         queueEvent {
             renderer.setBaselineLut(lutConfig)
             requestRender()
@@ -296,16 +350,19 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     }
 
     fun setBaselineLutEnabled(enabled: Boolean) {
+        if (renderer.baselineLutEnabled == enabled) return
         renderer.baselineLutEnabled = enabled
         requestRender()
     }
 
     fun setAutoFocus(auto: Boolean) {
+        if (renderer.isAutoFocus == auto) return
         renderer.isAutoFocus = auto
         requestRender()
     }
 
     fun setFocusPeakingEnabled(enabled: Boolean) {
+        if (renderer.focusPeakingEnabled == enabled) return
         renderer.focusPeakingEnabled = enabled
         requestRender()
     }
@@ -320,6 +377,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     }
 
     fun setEyeFocusBusy(busy: Boolean) {
+        if (renderer.isEyeFocusBusy == busy) return
         renderer.isEyeFocusBusy = busy
         requestRender()
     }
@@ -339,11 +397,16 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     fun isLutEnabled(): Boolean = renderer.lutEnabled
 
     fun setBaselineColorRecipeEnabled(enabled: Boolean) {
+        if (renderer.baselineColorRecipeEnabled == enabled) return
         renderer.baselineColorRecipeEnabled = enabled
         requestRender()
     }
 
+    private var lastBaselineParams: ColorRecipeParams? = null
+
     fun setBaselineParams(params: ColorRecipeParams) {
+        if (lastBaselineParams == params) return
+        lastBaselineParams = params
         renderer.updateBaselineRecipeParams(params)
         requestRender()
     }
@@ -362,7 +425,11 @@ class CameraGLSurfaceView @JvmOverloads constructor(
 
     fun getRenderSurface(): Surface? = currentSurface
 
+    private var lastSourceCrop: PhantomPipCrop? = null
+
     fun setSourceCrop(crop: PhantomPipCrop) {
+        if (lastSourceCrop == crop) return
+        lastSourceCrop = crop
         queueEvent {
             renderer.setSourceCrop(crop)
             requestRender()
@@ -509,16 +576,23 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     /**
      * 设置 Live Photo 录制器
      */
+    fun setHighResolutionPhotoPreview(enabled: Boolean) {
+        renderer.highResolutionPhotoPreview = enabled
+    }
+
     fun setLivePhotoRecorder(recorder: LivePhotoRecorder?) {
+        if (renderer.livePhotoRecorder == recorder) return
         renderer.livePhotoRecorder = recorder
     }
 
     fun setVideoHlg10Input(enabled: Boolean) {
+        if (renderer.videoHlg10Input == enabled) return
         renderer.videoHlg10Input = enabled
         requestRender()
     }
 
     fun setVideoLogProfile(profile: VideoLogProfile) {
+        if (renderer.videoLogProfile == profile) return
         renderer.videoLogProfile = profile
         requestRender()
     }
@@ -563,5 +637,21 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         // now would never run, leaving the old EIS consumer holding every future image.
         // GL objects are owned by that destroyed context; release CPU/native ownership here.
         renderer.releaseAfterGlThreadExit()
+        // A reattached view must replay its settings to the recreated renderer.
+        lastPreviewSize = null
+        lastStabilizationInputSize = null
+        lastCaptureSize = null
+        lastSensorOrientation = null
+        lastCalibrationOffset = null
+        lastDeviceRotation = null
+        lastLensFacing = null
+        lastCaptureAspectRatio = null
+        lastCreativeLut = null
+        lastCreativeRecipe = null
+        lastPreviewRawChannel = null
+        lastAdaptivePreviewMode = null
+        lastBaselineLut = null
+        lastBaselineParams = null
+        lastSourceCrop = null
     }
 }

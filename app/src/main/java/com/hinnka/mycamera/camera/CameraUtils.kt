@@ -70,6 +70,48 @@ object CameraUtils {
         }
     }
 
+    fun getLivePhotoPreviewSize(
+        characteristics: CameraCharacteristics,
+        aspectRatio: AspectRatio,
+        forAlgorithmicStabilization: Boolean = false,
+    ): Size {
+        val format = ImageFormat.YUV_420_888
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val longLimit = if (forAlgorithmicStabilization) 1920 else 2048
+        val shortLimit = if (forAlgorithmicStabilization) 1440 else 1536
+        if (map == null) return getFixedPreviewSize(characteristics, aspectRatio)
+        val outputSizes = runCatching { map.getOutputSizes(format) }.getOrNull().orEmpty()
+        val durations = outputSizes.filter { size ->
+            maxOf(size.width, size.height) <= longLimit && minOf(size.width, size.height) <= shortLimit
+        }.associateWith { size ->
+            runCatching { map.getOutputMinFrameDuration(format, size) }.getOrDefault(-1L)
+        }.filterValues { it in 0L..34_000_000L }
+        val supports60 = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.any { it.upper == 60 } == true
+        fun preferred(ratio: Float): Size? {
+            val matches = durations.keys.filter { abs(it.width.toFloat() / it.height - ratio) < 0.01f }
+            val hd = matches.filter { maxOf(it.width, it.height) >= 1920 }
+            // Prefer measured fast streams, then YUV streams with no reported duration constraint.
+            val ranked = if (supports60) {
+                hd.filter { durations.getValue(it) in 1L..LIVE_PHOTO_60_FPS_MAX_DURATION_NS }
+                    .ifEmpty { hd.filter { durations.getValue(it) == 0L } }
+            } else emptyList()
+            return ranked.ifEmpty { hd }.ifEmpty { matches }.maxByOrNull { it.width * it.height }
+        }
+        // The still stream determines the base FOV even for non-native crops such as XPAN.
+        preferred(aspectRatio.getValue(true))?.let { return it }
+        val capture = getBestCaptureSize(characteristics, aspectRatio)
+        preferred(capture.width.toFloat() / capture.height)?.let { return it }
+
+        // A native still crop may have no preview stream. Use the full sensor aspect as in getFixedPreviewSize.
+        // High-resolution still sizes supply only an aspect ratio and never enter the preview candidates.
+        val fullCapture = (outputSizes.toList() + getHighResolutionOutputSizes(map, format))
+            .maxByOrNull { it.width.toLong() * it.height }
+        return fullCapture?.let { preferred(it.width.toFloat() / it.height) }
+            ?: getFixedPreviewSize(characteristics, aspectRatio)
+    }
+
+    internal const val LIVE_PHOTO_60_FPS_MAX_DURATION_NS = 18_000_000L
     private const val PREVIEW_BOUND_LONG = 1920
     private const val PREVIEW_BOUND_SHORT = 1080
 

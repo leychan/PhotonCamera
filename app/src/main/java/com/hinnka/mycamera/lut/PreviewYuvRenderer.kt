@@ -518,13 +518,25 @@ internal class PreviewYuvRenderer(
             uniform vec3 uYuvOffset;
             in vec2 vTexCoord;
             out vec4 fragColor;
+            float chroma(highp sampler2D plane, int stepX, vec2 pos) {
+                vec2 size = vec2(textureSize(plane, 0));
+                if (stepX == 1) return texture(plane, (pos + 0.5) / size).r;
+                // Interleaved planes contain another channel between samples. Hardware can
+                // interpolate rows, but horizontal weights must join two same-channel columns.
+                float x0 = floor(pos.x);
+                float x1 = min(x0 + 1.0, float((uImageSize.x - 1) / 2));
+                float left = texture(plane, (vec2(x0 * float(stepX), pos.y) + 0.5) / size).r;
+                float right = texture(plane, (vec2(x1 * float(stepX), pos.y) + 0.5) / size).r;
+                return mix(left, right, fract(pos.x));
+            }
             void main() {
                 ivec2 p = clamp(ivec2(vTexCoord * vec2(uImageSize)), ivec2(0), uImageSize - 1);
-                ivec2 c = p / 2;
+                vec2 c = clamp(vTexCoord * vec2(uImageSize) * 0.5 - 0.5,
+                               vec2(0.0), vec2((uImageSize - 1) / 2));
                 vec3 yuv = vec3(
                     texelFetch(uInput, p, 0).r,
-                    texelFetch(uCb, ivec2(c.x * uChromaStep.x, c.y), 0).r,
-                    texelFetch(uCr, ivec2(c.x * uChromaStep.y, c.y), 0).r
+                    chroma(uCb, uChromaStep.x, c),
+                    chroma(uCr, uChromaStep.y, c)
                 );
                 fragColor = vec4(clamp(uYuvToRgb * (yuv - uYuvOffset), 0.0, 1.0), 1.0);
             }

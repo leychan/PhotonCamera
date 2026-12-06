@@ -87,6 +87,23 @@ object Shaders {
         }
     """.trimIndent()
 
+    // Upsample the low-frequency change only. Original high-frequency detail stays at slot resolution.
+    val LIVE_EFFECT_COMPOSITE = """
+        #version 300 es
+        precision highp float;
+        precision highp sampler2D;
+        in vec2 vTexCoord;
+        uniform sampler2D uColor;
+        uniform sampler2D uBase;
+        uniform sampler2D uProcessed;
+        out vec4 fragColor;
+        void main() {
+            vec4 color = texture(uColor, vTexCoord);
+            vec3 change = texture(uProcessed, vTexCoord).rgb - texture(uBase, vTexCoord).rgb;
+            fragColor = vec4(clamp(color.rgb + change, 0.0, 1.0), color.a);
+        }
+    """.trimIndent()
+
     /** 简单顶点着色器（HDF 后处理 Pass 专用，无 MVP/ST 矩阵） */
     val SIMPLE_VERTEX_SHADER = """
         #version 300 es

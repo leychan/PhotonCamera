@@ -48,6 +48,8 @@ fun CameraPreviewGL(
     previewSize: Size,
     captureSize: Size,
     captureMode: CaptureMode,
+    isUltraHighResolution: Boolean,
+    isRawCaptureEnabled: Boolean,
     sensorOrientation: Int,
     lensFacing: Int,
     calibrationOffset: Int,
@@ -191,7 +193,8 @@ fun CameraPreviewGL(
                 }
         ) {
             // GLSurfaceView 用于相机预览
-            key(previewSize.width, previewSize.height, captureMode) {
+            val sizeDefinesSurface = captureMode == CaptureMode.VIDEO || isUltraHighResolution
+            key(captureMode, isUltraHighResolution, previewSize.takeIf { sizeDefinesSurface }) {
                 AndroidView(
                     factory = { ctx ->
                         CameraGLSurfaceView(ctx).apply {
@@ -288,8 +291,7 @@ fun CameraPreviewGL(
                         )
 
                         // 当 SurfaceTexture 准备好且尺寸已就绪时，通知外部打开相机。
-                        // 对 previewSize 变化使用 key 重建 GLSurfaceView，避免旧 SurfaceTexture
-                        // 的残留帧在新尺寸矩阵下继续显示几帧。
+                        // 普通照片模式由 Camera2 原地替换 YUV Reader，沿用已通知的 SurfaceTexture。
                         
                         // 强制在所有的条件分支之外读取这几个 State，让 Compose 确保能监听到变化！
                         val currentSurfaceNotified = surfaceTextureNotified
@@ -307,7 +309,7 @@ fun CameraPreviewGL(
                                 glSurfaceView.setCaptureSize(captureSize.width, captureSize.height)
                                 val shouldNotifySurfaceTexture =
                                     !currentSurfaceNotified ||
-                                        currentNotifiedPreviewSize != previewSize ||
+                                        (sizeDefinesSurface && currentNotifiedPreviewSize != previewSize) ||
                                         currentNotifiedResumeGen != resumeGeneration ||
                                         currentNotifiedST != surfaceTexture
                                 if (shouldNotifySurfaceTexture) {
@@ -339,6 +341,7 @@ fun CameraPreviewGL(
                             )
                         })
                         glSurfaceView.setMeteringMode(meteringMode)
+                        glSurfaceView.setHighResolutionPhotoPreview(captureMode == CaptureMode.PHOTO && !isUltraHighResolution && !isRawCaptureEnabled)
                         glSurfaceView.setLivePhotoRecorder(
                             livePhotoRecorder.takeIf { captureMode == CaptureMode.PHOTO }
                         )

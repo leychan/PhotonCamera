@@ -644,6 +644,12 @@ class Camera2Controller(private val context: Context) {
     private val failedPhysicalOutputProfiles = mutableSetOf<PhysicalOutputFailureKey>()
     private val failedLogicalRawOutputProfiles = mutableSetOf<Pair<String, Int>>()
     // "streamCameraId:format" profiles whose high-resolution-only capture size failed session configuration
+    private data class LivePhotoHighResPreviewKey(
+        val openCameraId: String, val physicalCameraId: String?, val aspectRatio: AspectRatio,
+        val algorithmicStabilization: Boolean,
+    )
+    private val livePhotoHighResPreviewUnavailableKeys = ConcurrentHashMap.newKeySet<LivePhotoHighResPreviewKey>()
+    private var activeLivePhotoHighResPreviewKey: LivePhotoHighResPreviewKey? = null
     private val failedHighResolutionCaptureProfiles = mutableSetOf<String>()
     private var activeHighResolutionCaptureProfile: String? = null
     private var cachedSensorOrientation: Int = 0
@@ -683,7 +689,10 @@ class Camera2Controller(private val context: Context) {
     private var requestedRawCaptureEnabled = false
     @Volatile
     private var requestedRawCaptureFormat = RawCaptureFormat.AUTO
+    private var activePhotoPreviewStabilization = false
     private val applyPhotoPreviewBufferDepth = Runnable { reconfigurePhotoPreviewIfIdle() }
+    // A Live Photo toggle changes only request parameters. It never owns reader/session reconfiguration.
+    private val applyLivePhotoRequest = Runnable { refreshLivePhotoRequestIfIdle() }
     private val expandPhotoCaptureReader = Runnable { reconfigurePhotoCaptureReaderIfNeeded() }
     private val applyRawCaptureOutput = Runnable { restartCameraForRawCaptureOutputMismatch("RAW settings changed") }
     private var isRawSupported = false
@@ -2506,10 +2515,7 @@ class Camera2Controller(private val context: Context) {
             } else {
                 val characteristics = getCameraCharacteristicsCached(cameraId)
                 val previewSize = when (state.captureMode) {
-                    CaptureMode.PHOTO -> CameraUtils.getFixedPreviewSize(
-                        characteristics,
-                        state.aspectRatio,
-                    )
+                    CaptureMode.PHOTO -> resolvePhotoPreviewSize(characteristics, state, cameraId).first
                     CaptureMode.VIDEO -> {
                         availableTonemapModes = characteristics.get(
                             CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES
@@ -2712,6 +2718,7 @@ class Camera2Controller(private val context: Context) {
         cameraHandler?.removeCallbacks(applyRawCaptureOutput)
         cameraHandler?.removeCallbacks(expandPhotoCaptureReader)
         cameraHandler?.removeCallbacks(applyPhotoPreviewBufferDepth)
+        cameraHandler?.removeCallbacks(applyLivePhotoRequest)
         burstCapturing = false
         _state.update { it.copy(burstCapturing = false) }
         photoCaptures.values.toList().forEach {
@@ -2756,6 +2763,7 @@ class Camera2Controller(private val context: Context) {
         defaultPhotoPreviewFpsRange = null
         lastLoggedLivePhotoFpsRange = null
         safeReleasePreviewSurface(reason)
+        activeLivePhotoHighResPreviewKey = null
         if (closeImageReader) {
             safeCloseImageReader(imageReader)
             imageReader = null
@@ -2905,7 +2913,7 @@ class Camera2Controller(private val context: Context) {
         clearCameraSessionState(reason)
         closeCameraDeviceAndAwait(camera, reason)
         clearCameraCapabilityCache()
-        livePhotoRecorder.stopRecording()
+        livePhotoRecorder.release()
         setCameraInactive(resetVideoState)
     }
 
@@ -2925,7 +2933,7 @@ class Camera2Controller(private val context: Context) {
             cameraDeviceLifecycle = CameraDeviceLifecycle.CLOSED
         }
         clearCameraRuntimeState("open failure: $cameraId")
-        livePhotoRecorder.stopRecording()
+        livePhotoRecorder.release()
         setCameraInactive(resetVideoState = true)
         onCameraError?.invoke(errorCode, message, true)
     }
@@ -2959,7 +2967,7 @@ class Camera2Controller(private val context: Context) {
             cameraDeviceLifecycle = CameraDeviceLifecycle.CLOSED
         }
         clearCameraRuntimeState("preview session failure: $reason")
-        livePhotoRecorder.stopRecording()
+        livePhotoRecorder.release()
         setCameraInactive(resetVideoState = true)
         onCameraError?.invoke(
             ERROR_CAMERA_SESSION_CONFIG_FAILED,
@@ -3377,7 +3385,7 @@ class Camera2Controller(private val context: Context) {
                 val resolvedVideoPreviewSize = refreshVideoCapabilities(openCharacteristics)
                 previewSize = when (captureMode) {
                     CaptureMode.VIDEO -> resolvedVideoPreviewSize
-                    CaptureMode.PHOTO -> CameraUtils.getFixedPreviewSize(openCharacteristics, _state.value.aspectRatio)
+                    CaptureMode.PHOTO -> resolvePhotoPreviewSize(openCharacteristics, _state.value, openCameraId, outputPhysicalCameraId).first
                 }
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
 
@@ -3510,7 +3518,11 @@ class Camera2Controller(private val context: Context) {
                     captureFormat = ImageFormat.YUV_420_888
                 }
                 previewSize = ultraProfile?.previewSize
-                    ?: CameraUtils.getFixedPreviewSize(outputCharacteristicsForStreams, aspectRatio)
+                    ?: resolvePhotoPreviewSize(outputCharacteristicsForStreams, _state.value, openCameraId, outputPhysicalCameraId)
+                        .let { (size, key) ->
+                            activeLivePhotoHighResPreviewKey = key
+                            size
+                        }
                 surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
                 val highResolutionProfile = "$outputCameraIdForStreams:$captureFormat"
                 val captureSizeSelection = if (rawOutput != null || ultraProfile != null) {
@@ -3572,7 +3584,14 @@ class Camera2Controller(private val context: Context) {
                     imageReader = captureReader
                     if (ultraProfile == null) {
                         val rawPreview = resolvePhotoRawPreviewReader(_state.value, captureReader)
-                        configurePhotoPreviewSurface(resolvePhotoPreviewYuvMaxImages(rawPreview != null))
+                        val depth = resolvePhotoPreviewYuvMaxImages(rawPreview != null)
+                        try {
+                            configurePhotoPreviewSurface(depth)
+                        } catch (error: RuntimeException) {
+                            // The first reader is allocated before the device is open.
+                            if (!selectStandardPreviewAfterFailure("initial reader: ${error.message}", openGeneration)) throw error
+                            configurePhotoPreviewSurface(depth)
+                        }
                     }
                     if (ultraProfile != null) {
                         val rawReader = ImageReader.newInstance(
@@ -3628,6 +3647,15 @@ class Camera2Controller(private val context: Context) {
                     cameraDevice = camera
                     if (restartCameraForRawCaptureOutputMismatch("camera opened")) {
                         return
+                    }
+                    if (_state.value.captureMode == CaptureMode.PHOTO && ultraHighResolutionAttempt == null) {
+                        val state = _state.value
+                        val physicalId = activeOutputPhysicalCameraId
+                        val chars = getCameraCharacteristicsCached(physicalId ?: openCameraId)
+                        val (size, key) = resolvePhotoPreviewSize(chars, state, openCameraId, physicalId)
+                        activeLivePhotoHighResPreviewKey = key
+                        if (size != state.currentPreviewSize) _state.update { it.copy(currentPreviewSize = size) }
+                        if (state.isLivePhotoEnabled) syncLivePhotoOpticalConfig()
                     }
                     createPreviewSession(openGeneration = openGeneration)
                 }
@@ -3990,6 +4018,7 @@ class Camera2Controller(private val context: Context) {
             configureVideoPreviewSurface()
             configurePhotoPreviewSurface(resolvePhotoPreviewYuvMaxImages(configuredRawPreview != null))
         } catch (error: Exception) {
+            if (retryPhotoSessionWithStandardPreviewSize("configure preview input", openGeneration, forceWithoutVendorSessionParameters)) return
             handlePreviewSessionFailure("configure preview input", openGeneration, error)
             return
         }
@@ -4025,7 +4054,8 @@ class Camera2Controller(private val context: Context) {
                 ?.rawBlackBorderCrop
         }
         val useP3ColorSpace = shouldUseP3ColorSpace()
-        val stabilizationInput = if (shouldUseAlgorithmicStabilization()) {
+        activePhotoPreviewStabilization = shouldUseAlgorithmicStabilization()
+        val stabilizationInput = if (activePhotoPreviewStabilization) {
             previewYuvReader
         } else {
             null
@@ -4266,6 +4296,7 @@ class Camera2Controller(private val context: Context) {
                         ) {
                             return
                         }
+                        if (retryPhotoSessionWithStandardPreviewSize("photo configure failed", openGeneration, forceWithoutVendorSessionParameters)) return
                         if (retryPhotoSessionWithoutHighResolutionCapture("photo configure failed", openGeneration)) {
                             return
                         }
@@ -4311,6 +4342,8 @@ class Camera2Controller(private val context: Context) {
             ) {
                 return
             }
+            if (retryPhotoSessionWithStandardPreviewSize("create session illegal state", openGeneration, forceWithoutVendorSessionParameters)) return
+            if (captureMode == CaptureMode.PHOTO && retryPhotoSessionWithoutHighResolutionCapture("create session illegal state", openGeneration)) return
             if (retryVideoConfiguration("create session illegal state: ${e.message}")) return
             if (retryPreviewSessionWithoutPhysicalOutput(
                     "create session illegal state: ${e.message}",
@@ -4331,6 +4364,8 @@ class Camera2Controller(private val context: Context) {
             ) {
                 return
             }
+            if (retryPhotoSessionWithStandardPreviewSize("create session exception", openGeneration, forceWithoutVendorSessionParameters)) return
+            if (captureMode == CaptureMode.PHOTO && retryPhotoSessionWithoutHighResolutionCapture("create session exception", openGeneration)) return
             if (retryVideoConfiguration("create session exception: ${e.message}")) return
             if (retryPreviewSessionWithoutPhysicalOutput(
                     "create session exception: ${e.message}",
@@ -4545,6 +4580,40 @@ class Camera2Controller(private val context: Context) {
             forceWithoutVendorSessionParameters = true,
             openGeneration = openGeneration
         )
+        return true
+    }
+
+    private fun resolvePhotoPreviewSize(
+        characteristics: CameraCharacteristics, state: CameraState,
+        openCameraId: String, physicalCameraId: String? = null,
+    ): Pair<Size, LivePhotoHighResPreviewKey?> {
+        val standard = CameraUtils.getFixedPreviewSize(characteristics, state.aspectRatio)
+        // Keep the same reader on both sides of the Live Photo toggle.
+        if (state.captureMode != CaptureMode.PHOTO || state.isRawCaptureEnabled || state.ultraHighResolutionEnabled) return standard to null
+        val key = LivePhotoHighResPreviewKey(openCameraId, physicalCameraId, state.aspectRatio, shouldUseAlgorithmicStabilization())
+        if (key in livePhotoHighResPreviewUnavailableKeys) return standard to null
+        val size = CameraUtils.getLivePhotoPreviewSize(characteristics, state.aspectRatio, key.algorithmicStabilization)
+        if (size.width * size.height <= standard.width * standard.height) return standard to null
+        return size to key
+    }
+
+    private fun selectStandardPreviewAfterFailure(reason: String, openGeneration: Long): Boolean {
+        val key = activeLivePhotoHighResPreviewKey ?: return false
+        if (openGeneration != cameraOpenGeneration || _state.value.captureMode != CaptureMode.PHOTO ||
+            !livePhotoHighResPreviewUnavailableKeys.add(key)) return false
+        activeLivePhotoHighResPreviewKey = null
+        val characteristics = getCameraCharacteristicsCached(key.physicalCameraId ?: key.openCameraId)
+        val standard = CameraUtils.getFixedPreviewSize(characteristics, key.aspectRatio)
+        PLog.w(TAG, "Retrying Live Photo preview at $standard: $key, $reason")
+        _state.update { it.copy(currentPreviewSize = standard) }
+        return true
+    }
+
+    private fun retryPhotoSessionWithStandardPreviewSize(
+        reason: String, openGeneration: Long, forceWithoutVendorSessionParameters: Boolean,
+    ): Boolean {
+        if (!selectStandardPreviewAfterFailure(reason, openGeneration)) return false
+        createPreviewSession(forceWithoutVendorSessionParameters, openGeneration)
         return true
     }
 
@@ -5924,6 +5993,7 @@ class Camera2Controller(private val context: Context) {
         val status = runCatching {
             powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
         }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+        livePhotoRecorder.isLivePhotoThermalThrottled = status >= PowerManager.THERMAL_STATUS_SEVERE
         val throttled = status >= PowerManager.THERMAL_STATUS_MODERATE
         livePhotoThermalThrottled = throttled
         return throttled
@@ -5934,6 +6004,7 @@ class Camera2Controller(private val context: Context) {
         val pm = powerManager ?: return
         refreshLivePhotoThermalState()
         val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            livePhotoRecorder.isLivePhotoThermalThrottled = status >= PowerManager.THERMAL_STATUS_SEVERE
             val shouldThrottle = status >= PowerManager.THERMAL_STATUS_MODERATE
             if (livePhotoThermalThrottled != shouldThrottle) {
                 livePhotoThermalThrottled = shouldThrottle
@@ -5941,20 +6012,11 @@ class Camera2Controller(private val context: Context) {
                     TAG,
                     "Thermal status changed: status=$status, livePhotoThermalThrottled=$shouldThrottle"
                 )
-                val updateAction = {
-                    val currentState = _state.value
-                    if (captureSession != null &&
-                        currentState.captureMode == CaptureMode.PHOTO &&
-                        currentState.useLivePhoto
-                    ) {
-                        updatePreview()
+                if (_state.value.isLivePhotoEnabled) {
+                    cameraHandler?.let { handler ->
+                        handler.removeCallbacks(applyLivePhotoRequest)
+                        handler.post(applyLivePhotoRequest)
                     }
-                }
-                val handler = cameraHandler
-                if (handler != null) {
-                    handler.post(updateAction)
-                } else {
-                    updateAction()
                 }
             }
         }
@@ -6149,34 +6211,31 @@ class Camera2Controller(private val context: Context) {
         val characteristics = getActiveOpenCameraCharacteristics() ?: return
         val availableRanges =
             characteristics.readMetadataOrNull(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return
-        val streamMap = characteristics.readMetadataOrNull(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val minFrameDurationNs = when {
-            rawPreviewReader != null -> {
-                val r = rawPreviewReader!!
-                streamMap?.getOutputMinFrameDuration(r.imageFormat, Size(r.width, r.height)) ?: 0L
-            }
-            previewYuvReader != null -> {
-                val r = previewYuvReader!!
-                streamMap?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, Size(r.width, r.height)) ?: 0L
-            }
-            else -> {
-                streamMap?.getOutputMinFrameDuration(SurfaceTexture::class.java, state.currentPreviewSize) ?: 0L
-            }
+        val streamCharacteristics = activeOutputPhysicalCameraId?.let {
+            getCameraCharacteristicsOrNull(it, "Live Photo stream timing")
+        } ?: characteristics
+        val streamMap = streamCharacteristics.readMetadataOrNull(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val yuvDuration = previewYuvReader?.let {
+            streamMap?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, Size(it.width, it.height))
         }
-        val streamSupports60 = if (minFrameDurationNs > 0L) {
-            minFrameDurationNs <= 18_000_000L
+        val rawDuration = rawPreviewReader?.let {
+            streamMap?.getOutputMinFrameDuration(it.imageFormat, Size(it.width, it.height))
+        }
+        val minFrameDurationNs = when {
+            rawPreviewReader != null -> maxOf(rawDuration ?: -1L, yuvDuration ?: -1L)
+            previewYuvReader != null -> yuvDuration ?: -1L
+            else -> streamMap?.getOutputMinFrameDuration(SurfaceTexture::class.java, state.currentPreviewSize) ?: -1L
+        }
+        val limit = CameraUtils.LIVE_PHOTO_60_FPS_MAX_DURATION_NS
+        // RAW needs a measured duration. A present YUV stream may explicitly report zero.
+        val streamSupports60 = if (rawPreviewReader != null) {
+            (rawDuration ?: -1L) in 1L..limit && (previewYuvReader == null || (yuvDuration ?: -1L) in 0L..limit)
         } else {
-            rawPreviewReader == null
+            minFrameDurationNs in 0L..limit
         }
         val thermalThrottled = refreshLivePhotoThermalState()
-        val allow60Fps = streamSupports60 && !thermalThrottled
-
-        val resolvedRange = if (allow60Fps) {
-            availableRanges.firstOrNull { it.lower == 60 && it.upper == 60 }
-                ?: availableRanges.filter { it.upper >= 60 && it.lower >= 30 }
-                    .maxByOrNull { it.lower }
-                ?: availableRanges.filter { it.upper >= 60 }
-                    .maxByOrNull { it.lower }
+        val resolvedRange = if (streamSupports60 && !thermalThrottled) {
+            availableRanges.filter { it.upper == 60 }.maxByOrNull { it.lower }
         } else {
             null
         } ?: availableRanges.firstOrNull { it.lower == 30 && it.upper == 30 }
@@ -6184,8 +6243,6 @@ class Camera2Controller(private val context: Context) {
             ?: return
 
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolvedRange)
-        val targetFps = resolvedRange.upper.coerceIn(30, 60)
-        livePhotoRecorder.setTargetFrameRate(targetFps)
         if (lastLoggedLivePhotoFpsRange != resolvedRange) {
             lastLoggedLivePhotoFpsRange = resolvedRange
             PLog.i(
@@ -6812,7 +6869,19 @@ class Camera2Controller(private val context: Context) {
      * 设置锐化等级
      */
     fun setEdgeLevel(level: Int) {
+        if (edgeLevel == level) return
         edgeLevel = level
+        livePhotoRecorder.photoEdgeLevel = level
+        cameraHandler?.post {
+            val state = _state.value
+            if (state.captureMode == CaptureMode.PHOTO && !state.isRawCaptureEnabled) {
+                previewRequestBuilder?.let { builder ->
+                    val previous = builder.get(CaptureRequest.EDGE_MODE)
+                    applyEdgeSettings(builder, state)
+                    if (builder.get(CaptureRequest.EDGE_MODE) != previous) updatePreview()
+                }
+            }
+        }
     }
 
     /**
@@ -8422,7 +8491,7 @@ class Camera2Controller(private val context: Context) {
         }
         if (!baseModeChanged) return
         if (mode == CaptureMode.VIDEO) {
-            livePhotoRecorder.stopRecording()
+            livePhotoRecorder.release()
             refreshVideoCapabilities()
         } else {
             stopVideoRecordingTicker()
@@ -8699,6 +8768,30 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    private fun refreshLivePhotoRequestIfIdle() {
+        val state = _state.value
+        if (state.captureMode != CaptureMode.PHOTO || state.ultraHighResolutionEnabled || cameraDevice == null) return
+        if (state.isCapturing || photoCaptures.isNotEmpty()) {
+            cameraHandler?.postDelayed(applyLivePhotoRequest, RAW_CAPTURE_OUTPUT_RETRY_MS)
+            return
+        }
+        if (state.isLivePhotoEnabled) syncLivePhotoOpticalConfig()
+        previewRequestBuilder?.let { builder ->
+            val previous = previewExposureValues(builder)
+            applyExposureSettings(builder, state, isCapture = false)
+            if (previewExposureValues(builder) != previous) updatePreview()
+        }
+    }
+
+    // All keys written by applyExposureSettings for a repeating photo request.
+    private fun previewExposureValues(builder: CaptureRequest.Builder) = listOf(
+        builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE),
+        builder.get(CaptureRequest.CONTROL_AE_MODE),
+        builder.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION),
+        builder.get(CaptureRequest.SENSOR_EXPOSURE_TIME),
+        builder.get(CaptureRequest.SENSOR_SENSITIVITY),
+    )
+
     private fun reconfigurePhotoPreviewIfIdle() {
         val state = _state.value
         if (state.captureMode != CaptureMode.PHOTO || state.ultraHighResolutionEnabled ||
@@ -8706,6 +8799,19 @@ class Camera2Controller(private val context: Context) {
         ) return
         if (state.isCapturing || photoCaptures.isNotEmpty()) {
             cameraHandler?.postDelayed(applyPhotoPreviewBufferDepth, RAW_CAPTURE_OUTPUT_RETRY_MS)
+            return
+        }
+        if (state.isLivePhotoEnabled) syncLivePhotoOpticalConfig()
+        val openId = getActiveOpenCameraId()
+        val physicalId = activeOutputPhysicalCameraId
+        val chars = getCameraCharacteristicsCached(physicalId ?: openId)
+        val (size, key) = resolvePhotoPreviewSize(chars, state, openId, physicalId)
+        activeLivePhotoHighResPreviewKey = key
+        if (size != state.currentPreviewSize) {
+            _state.update { it.copy(currentPreviewSize = size) }
+        } else if (activePhotoPreviewStabilization == shouldUseAlgorithmicStabilization()) {
+            previewRequestBuilder?.let { applyExposureSettings(it, state, isCapture = false) }
+            updatePreview()
             return
         }
         createPreviewSession(openGeneration = cameraOpenGeneration)
@@ -10941,7 +11047,7 @@ class Camera2Controller(private val context: Context) {
             }
 
             // 停止 Live Photo 录制，释放旧环境下的 EGL 资源
-            livePhotoRecorder.stopRecording()
+            livePhotoRecorder.release()
 
             when {
                 deviceToClose != null -> {
@@ -11327,16 +11433,16 @@ class Camera2Controller(private val context: Context) {
      * 设置是否启用 Live Photo
      */
     fun setUseLivePhoto(enabled: Boolean) {
-        _state.value = _state.value.copy(useLivePhoto = enabled)
+        if (_state.value.useLivePhoto == enabled) return
+        _state.update { it.copy(useLivePhoto = enabled) }
         if (_state.value.isLivePhotoEnabled) {
-            syncLivePhotoOpticalConfig()
             livePhotoRecorder.startRecording()
         } else {
             livePhotoRecorder.stopRecording()
-            livePhotoRecorder.setTargetFrameRate(30)
         }
-        if (captureSession != null && _state.value.captureMode == CaptureMode.PHOTO) {
-            updatePreview()
+        cameraHandler?.let { handler ->
+            handler.removeCallbacks(applyLivePhotoRequest)
+            handler.post(applyLivePhotoRequest)
         }
     }
 
