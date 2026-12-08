@@ -19,7 +19,7 @@ import java.nio.ByteOrder
  * and range, in the MGC output layout (buffer row 0 at the top framebuffer row).
  *
  * HardwareBuffer EGLImage raw YCbCr sampling and CPU plane upload use the same explicit matrix
- * and range. Without GL_EXT_YUV_target, use planes rather than a driver-specific RGB conversion.
+ * and range. Direct sampling requires GPU sampling usage on the buffer and GL_EXT_YUV_target.
  * Shared by ordinary preview and EIS; stabilization operates only on this converter's RGB output.
  * Readers retain their default usage: GPU_SAMPLED_IMAGE caused swapped Cb/Cr on Xiaomi 11.
  */
@@ -90,7 +90,16 @@ internal class PreviewYuvRenderer(
         if (pending.size >= maxInFlight) reclaimOldest()
         val slot = occupiedSlots.indexOfFirst { !it }
         val buffer = acquired.image.hardwareBuffer ?: return disableImport("Image has no HardwareBuffer")
-        val handle = timing.cpu("yuv.import") { buffer.use { GlesHardwareBufferImage.create(it) } }
+        val handle = buffer.use {
+            val usage = it.usage
+            if (!GlesHardwareBufferImage.hasSamplingUsage(usage)) {
+                if (activePath != Path.PLANES) {
+                    PLog.i(tag, "Preview YUV buffer usage=0x${usage.toString(16)} lacks GPU_SAMPLED_IMAGE")
+                }
+                return false
+            }
+            timing.cpu("yuv.import") { GlesHardwareBufferImage.create(it) }
+        }
         if (handle == 0L) return disableImport("EGLImage import failed")
         var retained: AcquiredImage? = null
         var submitted = false

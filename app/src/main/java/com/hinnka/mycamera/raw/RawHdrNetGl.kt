@@ -3,13 +3,17 @@ package com.hinnka.mycamera.raw
 import android.content.Context
 import android.opengl.GLES30
 import android.opengl.GLES31
+import com.hinnka.mycamera.lut.VideoRenderTiming
+import com.hinnka.mycamera.lut.compute
+import com.hinnka.mycamera.lut.cpu
+import com.hinnka.mycamera.lut.gpu
 import com.hinnka.mycamera.processor.GlesComputeWorkGroup
 import com.hinnka.mycamera.utils.PLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** Evaluates Fast Moments HDRNet on the GL context that owns the calibrated RAW texture. */
-internal class RawHdrNetGl {
+internal class RawHdrNetGl(private val timing: VideoRenderTiming? = null) {
     class Prepared internal constructor(
         val modelInputTexture: Int,
         val coefficientsTexture: Int,
@@ -18,11 +22,10 @@ internal class RawHdrNetGl {
     )
 
     private var exposure: RawHdrNetExposureGl? = null
-    private val coefficients = RawHdrNetCoefficientsGl()
+    private val coefficients = RawHdrNetCoefficientsGl(timing)
     private val quad = RawFullscreenQuad()
     private var inputProgram = 0
     private var modelInputTexture = 0
-    private var overrideTexture = 0
     private var curveTexture = 0
     private var renderProgram = 0
     private var framebuffer = 0
@@ -38,26 +41,44 @@ internal class RawHdrNetGl {
         profileToLinearSrgb: FloatArray,
         metadata: RawMetadata,
         maxHdrRatio: Float,
-        exposureOverride: Pair<Float, Float>? = null,
+        savedExposureTexture: Int = 0,
         profileAlphaHasPeak: Boolean = false,
         boxedSourceWidth: Int = width,
         boxedSourceHeight: Int = height,
+        meteringPlan: RawExposureMeteringPlan? = null,
+        captureCfaMeter: RawCaptureCfaMeter? = null,
+        flipSourceRows: Boolean = false,
     ): Prepared? {
         if (profileTexture == 0 || width <= 0 || height <= 0 ||
             (profileAlphaHasPeak && (width != INPUT_WIDTH || height != INPUT_HEIGHT))
         ) return null
-        if (inputProgram == 0) inputProgram = RawGlesProgram.compileCompute(INPUT_GLSL, "rawHdrNetInput")
+        if (inputProgram == 0) {
+            inputProgram = timing.cpu("raw.hdrnet.input.init") {
+                RawGlesProgram.compileCompute(INPUT_GLSL, "rawHdrNetInput")
+            }
+        }
         if (inputProgram == 0) return null
         if (modelInputTexture == 0) modelInputTexture = createTexture(INPUT_WIDTH, INPUT_HEIGHT, GLES31.GL_RGBA32F)
         if (modelInputTexture == 0 || !ensureOutputCurve()) return null
-        val exposureTexture = if (exposureOverride != null) {
-            uploadOverride(exposureOverride.first, exposureOverride.second)
+        val exposureTexture = if (savedExposureTexture != 0) {
+            savedExposureTexture
         } else {
             val solver = exposure ?: RawHdrNetExposureGl(context.applicationContext).also { exposure = it }
-            solver.prepare(
-                profileTexture, width, height, profileToLinearSrgb, metadata, maxHdrRatio,
-                boxedSourceWidth = boxedSourceWidth, boxedSourceHeight = boxedSourceHeight,
-            )
+            if (captureCfaMeter != null) {
+                val plan = meteringPlan ?: captureCfaMeter.metadata.exposureMetering.resolve(
+                    captureCfaMeter.width, captureCfaMeter.height, metadata.resolvedPhotonImagingTuning.exposureMetering,
+                )
+                solver.prepareCaptureCfa(captureCfaMeter, metadata, maxHdrRatio, plan)
+            } else {
+                solver.prepare(
+                    profileTexture, width, height, profileToLinearSrgb, metadata, maxHdrRatio,
+                    boxedSourceWidth = boxedSourceWidth, boxedSourceHeight = boxedSourceHeight,
+                    meteringPlan = meteringPlan ?: metadata.exposureMetering.resolve(
+                        boxedSourceWidth, boxedSourceHeight, metadata.resolvedPhotonImagingTuning.exposureMetering,
+                    ),
+                    flipSourceRows = flipSourceRows,
+                )
+            }
         }
         if (exposureTexture == 0) return null
         GLES31.glMemoryBarrier(GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
@@ -66,12 +87,14 @@ internal class RawHdrNetGl {
         bindTexture(inputProgram, "uHdrNetExposure", 1, GLES31.GL_TEXTURE_2D, exposureTexture)
         GLES31.glUniform2i(location(inputProgram, "uProfileSize"), width, height)
         GLES31.glBindImageTexture(0, modelInputTexture, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
-        GLES31.glDispatchCompute(
-            GlesComputeWorkGroup.imageGroupCount(INPUT_WIDTH),
-            GlesComputeWorkGroup.imageGroupCount(INPUT_HEIGHT),
-            1,
-        )
-        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+        timing.compute("raw.hdrnet.input") {
+            GLES31.glDispatchCompute(
+                GlesComputeWorkGroup.imageGroupCount(INPUT_WIDTH),
+                GlesComputeWorkGroup.imageGroupCount(INPUT_HEIGHT),
+                1,
+            )
+            GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT)
+        }
         GLES31.glBindImageTexture(0, 0, 0, false, 0, GLES31.GL_WRITE_ONLY, GLES31.GL_RGBA32F)
         if (!checkGl("model input")) return null
         val grid = coefficients.run(context, modelInputTexture)
@@ -91,7 +114,11 @@ internal class RawHdrNetGl {
         baselineGain: Float,
     ): Int {
         if (!baselineGain.isFinite() || baselineGain <= 0f) return 0
-        if (renderProgram == 0) renderProgram = quad.createProgram(RENDER_GLSL, "rawHdrNetRender")
+        if (renderProgram == 0) {
+            renderProgram = timing.cpu("raw.hdrnet.apply.init") {
+                quad.createProgram(RENDER_GLSL, "rawHdrNetRender")
+            }
+        }
         val program = renderProgram
         if (program == 0 || !ensureRenderTarget(width, height)) return 0
         GLES30.glUseProgram(program)
@@ -106,7 +133,7 @@ internal class RawHdrNetGl {
         bindTone(program, prepared, coefficientsUnit = 1, exposureUnit = 2, curveUnit = 3)
         GLES30.glUniform1f(location(program, "uBaselineGain"), baselineGain)
         quad.bindIdentityTextureMatrix(program)
-        quad.draw(program)
+        timing.gpu("raw.hdrnet.apply") { quad.draw(program) }
         return if (checkGl("tone render")) renderTexture else 0
     }
 
@@ -120,23 +147,12 @@ internal class RawHdrNetGl {
         bindTexture(program, "uHdrNetGrid", coefficientsUnit, GLES30.GL_TEXTURE_3D, prepared.coefficientsTexture)
         bindTexture(program, "uHdrNetExposure", exposureUnit, GLES30.GL_TEXTURE_2D, prepared.exposureTexture)
         bindTexture(program, "uHdrNetOutputCurve", curveUnit, GLES30.GL_TEXTURE_2D, curveTexture)
-        GLES30.glUniform1i(location(program, "uHdrNetOutputLastIndex"), MgcHdrNetOutputCurve.samples().lastIndex)
-    }
-
-    private fun uploadOverride(shortGain: Float, ratio: Float): Int {
-        if (!shortGain.isFinite() || shortGain <= 0f || !ratio.isFinite() || ratio < 1f) return 0
-        if (overrideTexture == 0) overrideTexture = createTexture(1, 1, GLES30.GL_RGBA32F)
-        if (overrideTexture == 0) return 0
-        val values = directFloats(4).put(floatArrayOf(shortGain, ratio, shortGain * ratio, 0f))
-        values.rewind()
-        bindUpload(overrideTexture)
-        GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, 1, 1, GLES30.GL_RGBA, GLES30.GL_FLOAT, values)
-        return if (checkGl("exposure override")) overrideTexture else 0
+        GLES30.glUniform1i(location(program, "uHdrNetOutputLastIndex"), MgcOutputCurve.samples().lastIndex)
     }
 
     private fun ensureOutputCurve(): Boolean {
         if (curveTexture != 0) return true
-        val samples = MgcHdrNetOutputCurve.samples()
+        val samples = MgcOutputCurve.samples()
         val height = (samples.size + CURVE_WIDTH - 1) / CURVE_WIDTH
         val buffer = directFloats(CURVE_WIDTH * height).put(samples)
         buffer.rewind()
@@ -188,7 +204,6 @@ internal class RawHdrNetGl {
         coefficients.reset()
         inputProgram = 0
         modelInputTexture = 0
-        overrideTexture = 0
         curveTexture = 0
         renderProgram = 0
         framebuffer = 0
@@ -203,7 +218,7 @@ internal class RawHdrNetGl {
         if (inputProgram != 0) GLES30.glDeleteProgram(inputProgram)
         if (renderProgram != 0) GLES30.glDeleteProgram(renderProgram)
         if (framebuffer != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(framebuffer), 0)
-        val textures = intArrayOf(modelInputTexture, overrideTexture, curveTexture, renderTexture)
+        val textures = intArrayOf(modelInputTexture, curveTexture, renderTexture)
         GLES30.glDeleteTextures(textures.size, textures, 0)
         reset()
     }

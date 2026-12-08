@@ -1,6 +1,7 @@
 package com.hinnka.mycamera.ui.gallery
 
 import com.hinnka.mycamera.lut.ColorMatchReferenceStore
+import com.hinnka.mycamera.lut.LivePreviewGeometry
 import com.hinnka.mycamera.lut.PhotoColorMatch
 import android.net.Uri
 import androidx.activity.result.PickVisualMediaRequest
@@ -11,6 +12,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +26,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -43,10 +47,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -88,7 +94,6 @@ import com.hinnka.mycamera.ml.AiDenoiseModelManager
 import com.hinnka.mycamera.ml.HfModelState
 import com.hinnka.mycamera.raw.SpectralFilmSelection
 import com.hinnka.mycamera.raw.DngEmbeddedProfile
-import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.processor.DenoiseStrength
 import com.hinnka.mycamera.processor.BokehStyle
 import com.hinnka.mycamera.ui.camera.LutEditBottomSheet
@@ -168,6 +173,19 @@ private data class PendingDepthModelDownload(
     val apertureToEnable: Float?,
 )
 
+private data class LiveGpuRenderState(
+    val lutId: String?,
+    val recipe: ColorRecipeParams,
+    val baselineLutId: String?,
+    val baselineRecipe: ColorRecipeParams?,
+    val rotationDegrees: Int,
+    val straightenDegrees: Float,
+    val mirrorHorizontal: Boolean,
+    val cropRect: android.graphics.RectF?,
+    val showOrigin: Boolean,
+    val viewportBounds: androidx.compose.ui.geometry.Rect?,
+)
+
 private data class PreviewRenderSignature(
     val photoId: String,
     val refreshKey: Long,
@@ -236,6 +254,14 @@ fun GalleryEditScreen(
         DepthModelManager.observe(context, editDepthModel)
     }.collectAsState()
     val isDepthModelInstalled = depthModelState is DepthModelDownloadState.Ready
+    val isSelectedImportedModelUnavailable = editDepthModel is DepthModel.Imported && !isDepthModelInstalled
+    val canSetPreviewFocus by rememberUpdatedState(!isSelectedImportedModelUnavailable)
+    val importedDepthModels by remember(context.applicationContext) {
+        DepthModelManager.observeImported(context)
+    }.collectAsState()
+    val availableDepthModels = remember(importedDepthModels) {
+        DepthModel.builtIns.filter(DepthModelManager::isDownloadAvailable) + importedDepthModels
+    }
     val colorFmModelState by remember(context.applicationContext) {
         ColorFmModelManager.observe(context)
     }.collectAsState()
@@ -271,6 +297,20 @@ fun GalleryEditScreen(
     var pendingDepthModel by remember(currentPhoto?.id, editSourcePhoto?.id) {
         mutableStateOf<PendingDepthModelDownload?>(null)
     }
+    var depthModelToDelete by remember { mutableStateOf<DepthModel.Imported?>(null) }
+    var deletingDepthModel by remember { mutableStateOf(false) }
+    var depthImportPhotoId by rememberSaveable { mutableStateOf<String?>(null) }
+    var depthImportSourceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var depthModelImportUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val depthModelImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        depthModelImportUri = uri.takeIf {
+            currentPhoto?.id == depthImportPhotoId &&
+                editSourcePhoto?.id == depthImportSourceId &&
+                isPurchased
+        }
+    }
     fun applyDepthModel(model: DepthModel, apertureToEnable: Float?) {
         viewModel.setDepthModel(model) {
             Toast.makeText(context, R.string.refresh_failed, Toast.LENGTH_SHORT).show()
@@ -284,8 +324,10 @@ fun GalleryEditScreen(
         if (DepthModelManager.isInstalled(context, model)) {
             pendingDepthModel = null
             applyDepthModel(model, apertureToEnable)
-        } else {
+        } else if (DepthModelManager.isDownloadAvailable(model)) {
             pendingDepthModel = PendingDepthModelDownload(photo.id, source.id, model, apertureToEnable)
+        } else {
+            Toast.makeText(context, R.string.depth_model_unavailable, Toast.LENGTH_SHORT).show()
         }
     }
     val editLook by viewModel.editLook.collectAsState()
@@ -324,6 +366,19 @@ fun GalleryEditScreen(
     var cropPreviewBitmap by remember(editSourcePhoto?.id) { mutableStateOf<Bitmap?>(null) }
     var thumbnailBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var imageHistogram by remember { mutableStateOf<ImageHistogram?>(null) }
+    var isRecipeScrubbing by remember { mutableStateOf(false) }
+
+    // 编辑页 GPU 实时直出预览状态
+    var liveSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var liveSurfaceSize by remember { mutableStateOf(IntSize.Zero) }
+    var liveSourceKey by remember(editSourcePhoto?.id) { mutableStateOf<String?>(null) }
+    var hasRenderedLiveFrame by remember(editSourcePhoto?.id) { mutableStateOf(false) }
+    var previewContentBounds by remember(editSourcePhoto?.id) {
+        mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
+    }
+    var settledFullSignature by remember(editSourcePhoto?.id) {
+        mutableStateOf<PreviewRenderSignature?>(null)
+    }
 
     // 边框编辑状态
     val editFrameId by viewModel.editFrameId.collectAsState()
@@ -530,6 +585,7 @@ fun GalleryEditScreen(
         val requestId = ++previewRenderRequestId
         val renderRefreshKey = viewModel.photoRefreshKeys[photo.id]
         val renderOrigin = showOrigin
+        val renderSignature = currentPreviewSignature()
         val renderDepthModel = viewModel.editDepthModel.value.takeIf {
             !renderOrigin && (viewModel.editComputationalAperture.value ?: 0f) > 0f
         }
@@ -555,6 +611,9 @@ fun GalleryEditScreen(
                 }
             } else {
                 previewBitmap = bitmap
+                if (maxEdge >= 4096) {
+                    settledFullSignature = renderSignature
+                }
             }
             isLoadingPreview = false
         }
@@ -600,13 +659,125 @@ fun GalleryEditScreen(
         }
     }
 
-    LaunchedEffect(editSourcePhoto?.id, refreshKey, isRaw) {
+    val canRenderOriginOnLiveGpu = (editComputationalAperture ?: 0f) <= 0f &&
+        !viewModel.hasAppliedAiDenoise() &&
+        editNoiseReduction <= 0.001f &&
+        editChromaNoiseReduction <= 0.001f
+    val isLiveGpuPreviewSupported = editSourcePhoto?.isVideo == false &&
+        editTab != EDIT_TAB_CROP &&
+        editFrameId == null &&
+        (!showOrigin || canRenderOriginOnLiveGpu)
+    val isLiveGpuPreviewActive = isLiveGpuPreviewSupported &&
+        liveSourceKey != null &&
+        liveSurfaceTexture != null &&
+        liveSurfaceSize.width > 0 &&
+        liveSurfaceSize.height > 0
+    val isZoomedInForDetail = previewZoom.floatValue > 1.02f
+    val isSettledPreviewUpToDate = !isRecipeScrubbing &&
+        settledFullSignature != null &&
+        settledFullSignature == currentPreviewSignature()
+
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.releaseLivePreviewResourcesAsync()
+        }
+    }
+
+    // 底图常驻 GPU 纹理（仅在切图、RAW 刷新、虚化或降噪基底变更时重新上传一次）
+    LaunchedEffect(
+        editSourcePhoto?.id,
+        refreshKey,
+        editComputationalAperture,
+        editBokehStyle,
+        editDepthModel,
+        editFocusX,
+        editFocusY,
+        viewModel.hasAppliedAiDenoise(),
+    ) {
         val photo = editSourcePhoto ?: return@LaunchedEffect
-        // RAW decoding is already the expensive source load. Running the fast JPEG-style pass
-        // before the full pass decodes the same DNG twice for every refresh.
-        if (photo.isVideo || isRaw) return@LaunchedEffect
+        if (photo.isVideo) return@LaunchedEffect
+        val uploadedKey = viewModel.prepareLivePreviewSource(photo, maxEdge = 1440)
+        if (uploadedKey != null) {
+            liveSourceKey = uploadedKey
+        }
+    }
+
+    // 60fps 零回读 GPU 直出渲染循环
+    LaunchedEffect(
+        editSourcePhoto?.id,
+        liveSourceKey,
+        liveSurfaceTexture,
+        liveSurfaceSize,
+        isLiveGpuPreviewSupported,
+    ) {
+        val photo = editSourcePhoto ?: return@LaunchedEffect
+        val sourceKey = liveSourceKey ?: return@LaunchedEffect
+        val surfaceTexture = liveSurfaceTexture ?: return@LaunchedEffect
+        if (!isLiveGpuPreviewSupported || liveSurfaceSize.width <= 0 || liveSurfaceSize.height <= 0) {
+            return@LaunchedEffect
+        }
         snapshotFlow {
-            currentPreviewSignature(true)
+            LiveGpuRenderState(
+                lutId = editLook.lutId,
+                recipe = editLook.recipe,
+                baselineLutId = editRawBaselineLutId,
+                baselineRecipe = editRawBaselineRecipeParams,
+                rotationDegrees = editRotationDegrees,
+                straightenDegrees = editStraightenDegrees,
+                mirrorHorizontal = editMirrorHorizontal,
+                cropRect = editCropRect?.let { android.graphics.RectF(it) },
+                showOrigin = showOrigin,
+                viewportBounds = previewContentBounds,
+            )
+        }
+            .conflate()
+            .collect { state ->
+                val bounds = state.viewportBounds
+                val geometry = if (state.showOrigin) {
+                    LivePreviewGeometry(
+                        viewportLeft = bounds?.left ?: Float.NaN,
+                        viewportTop = bounds?.top ?: Float.NaN,
+                        viewportRight = bounds?.right ?: Float.NaN,
+                        viewportBottom = bounds?.bottom ?: Float.NaN,
+                    )
+                } else {
+                    val crop = state.cropRect
+                    LivePreviewGeometry(
+                        rotationDegrees = state.rotationDegrees,
+                        straightenDegrees = state.straightenDegrees,
+                        mirrorHorizontal = state.mirrorHorizontal,
+                        cropLeft = crop?.left ?: 0f,
+                        cropTop = crop?.top ?: 0f,
+                        cropRight = crop?.right ?: 1f,
+                        cropBottom = crop?.bottom ?: 1f,
+                        viewportLeft = bounds?.left ?: Float.NaN,
+                        viewportTop = bounds?.top ?: Float.NaN,
+                        viewportRight = bounds?.right ?: Float.NaN,
+                        viewportBottom = bounds?.bottom ?: Float.NaN,
+                    )
+                }
+                val rendered = viewModel.renderLivePreviewFrame(
+                    photo = photo,
+                    surfaceTexture = surfaceTexture,
+                    surfaceWidth = liveSurfaceSize.width,
+                    surfaceHeight = liveSurfaceSize.height,
+                    sourceKey = sourceKey,
+                    geometry = geometry,
+                    showOrigin = state.showOrigin,
+                )
+                if (rendered) {
+                    hasRenderedLiveFrame = true
+                    isLoadingPreview = false
+                }
+            }
+    }
+
+    // 非 GPU 直出场景（如启用相框、双指放大、裁剪页）保留 1440px 快渲染，且 JPG 与已显影 RAW 均可用（复用内存底图缓存）
+    LaunchedEffect(editSourcePhoto?.id, refreshKey) {
+        val photo = editSourcePhoto ?: return@LaunchedEffect
+        if (photo.isVideo) return@LaunchedEffect
+        snapshotFlow {
+            if (isLiveGpuPreviewActive && hasRenderedLiveFrame) null else currentPreviewSignature(true)
         }
             .filter { it != null }
             .conflate()
@@ -619,11 +790,12 @@ fun GalleryEditScreen(
         cropPreviewBitmap = null
     }
 
+    // 松手静置后生成 4096px 高清静态预览，支撑 1:1 放大检视、毛玻璃取样与直方图
     LaunchedEffect(editSourcePhoto?.id, refreshKey) {
         val photo = editSourcePhoto ?: return@LaunchedEffect
         if (photo.isVideo) return@LaunchedEffect
         snapshotFlow {
-            currentPreviewSignature()
+            if (isRecipeScrubbing) null else currentPreviewSignature()
         }
             .filter { it != null }
             .conflate()
@@ -640,7 +812,8 @@ fun GalleryEditScreen(
         }
     }
 
-    LaunchedEffect(shouldCalculateImageHistogram, previewBitmap) {
+    LaunchedEffect(shouldCalculateImageHistogram, previewBitmap, isRecipeScrubbing) {
+        if (isRecipeScrubbing) return@LaunchedEffect
         val bitmap = previewBitmap
         if (!shouldCalculateImageHistogram || bitmap == null || bitmap.isRecycled) {
             imageHistogram = null
@@ -736,16 +909,19 @@ fun GalleryEditScreen(
 
     var pendingRawPreviewRefresh by remember(currentEditSourcePhoto.id) { mutableStateOf(false) }
     var pendingPhotonPgtmRegeneration by remember(currentEditSourcePhoto.id) { mutableStateOf(false) }
+    var pendingLegacyExposureRefresh by remember(currentEditSourcePhoto.id) { mutableStateOf(false) }
     var pendingRawRefreshToast by remember(currentEditSourcePhoto.id) { mutableStateOf(false) }
     val isRefreshingRawPreview = viewModel.refreshingPhotos.contains(currentEditSourcePhoto.id)
 
     fun refreshRawPreview(
         showResultToast: Boolean = false,
         forceRegeneratePhotonPgtm: Boolean = false,
+        refreshLegacyExposure: Boolean = false,
     ) {
         viewModel.refreshRawPreview(
             photo = currentEditSourcePhoto,
             forceRegeneratePhotonPgtm = forceRegeneratePhotonPgtm,
+            refreshLegacyExposure = refreshLegacyExposure,
         ) { success ->
             if (showResultToast) {
                 Toast.makeText(
@@ -760,10 +936,12 @@ fun GalleryEditScreen(
     fun requestRawPreviewRefresh(
         showResultToast: Boolean = false,
         forceRegeneratePhotonPgtm: Boolean = false,
+        refreshLegacyExposure: Boolean = false,
     ) {
         if (!isRaw) return
         if (viewModel.refreshingPhotos.contains(currentEditSourcePhoto.id)) {
             pendingPhotonPgtmRegeneration = pendingPhotonPgtmRegeneration || forceRegeneratePhotonPgtm
+            pendingLegacyExposureRefresh = pendingLegacyExposureRefresh || refreshLegacyExposure
             pendingRawRefreshToast = pendingRawRefreshToast || showResultToast
             pendingRawPreviewRefresh = true
             return
@@ -771,19 +949,23 @@ fun GalleryEditScreen(
         refreshRawPreview(
             showResultToast = showResultToast,
             forceRegeneratePhotonPgtm = forceRegeneratePhotonPgtm,
+            refreshLegacyExposure = refreshLegacyExposure,
         )
     }
 
     LaunchedEffect(isRefreshingRawPreview, pendingRawPreviewRefresh, currentEditSourcePhoto.id) {
         if (!isRefreshingRawPreview && pendingRawPreviewRefresh) {
             val forceRegeneratePhotonPgtm = pendingPhotonPgtmRegeneration
+            val refreshLegacyExposure = pendingLegacyExposureRefresh
             val showResultToast = pendingRawRefreshToast
             pendingRawPreviewRefresh = false
             pendingPhotonPgtmRegeneration = false
+            pendingLegacyExposureRefresh = false
             pendingRawRefreshToast = false
             refreshRawPreview(
                 showResultToast = showResultToast,
                 forceRegeneratePhotonPgtm = forceRegeneratePhotonPgtm,
+                refreshLegacyExposure = refreshLegacyExposure,
             )
         }
     }
@@ -1057,6 +1239,7 @@ fun GalleryEditScreen(
                                                 toggleEditControls()
                                             } else if (
                                                 editTab == EDIT_TAB_DETAIL &&
+                                                canSetPreviewFocus &&
                                                 viewModel.editComputationalAperture.value?.let { it > 0f } == true &&
                                                 previewBitmap != null
                                             ) {
@@ -1107,30 +1290,31 @@ fun GalleryEditScreen(
                     },
                 contentAlignment = Alignment.Center
             ) {
+                val previewOffsetModifier = Modifier.offset {
+                    if (previewHeightAtFit == 0f) return@offset IntOffset.Zero
+
+                    val previewScale = if (currentPhoto.isVideo || editTab == EDIT_TAB_CROP) {
+                        1f
+                    } else {
+                        minOf(previewZoom.floatValue, 1f)
+                    }
+                    val photoHeight = previewHeightAtFit * previewScale
+                    val top = previewTopPx.coerceIn(0f, viewportHeight)
+                    val bottom = previewBottomPx.coerceIn(top, viewportHeight)
+                    val availableHeight = bottom - top
+                    val photoTop = if (photoHeight <= availableHeight) {
+                        top + (availableHeight - photoHeight) / 2f
+                    } else {
+                        (bottom - photoHeight).coerceAtLeast(0f)
+                    }
+                    val centeredPhotoTop = (viewportHeight - photoHeight) / 2f
+                    IntOffset(0, (photoTop - centeredPhotoTop).roundToInt())
+                }
                 val previewMediaModifier = Modifier
                     .fillMaxSize()
                     .liquidGlassBackdropSource(previewBackdrop)
                     .background(Color.Black)
-                    .offset {
-                        if (previewHeightAtFit == 0f) return@offset IntOffset.Zero
-
-                        val previewScale = if (currentPhoto.isVideo || editTab == EDIT_TAB_CROP) {
-                            1f
-                        } else {
-                            minOf(previewZoom.floatValue, 1f)
-                        }
-                        val photoHeight = previewHeightAtFit * previewScale
-                        val top = previewTopPx.coerceIn(0f, viewportHeight)
-                        val bottom = previewBottomPx.coerceIn(top, viewportHeight)
-                        val availableHeight = bottom - top
-                        val photoTop = if (photoHeight <= availableHeight) {
-                            top + (availableHeight - photoHeight) / 2f
-                        } else {
-                            (bottom - photoHeight).coerceAtLeast(0f)
-                        }
-                        val centeredPhotoTop = (viewportHeight - photoHeight) / 2f
-                        IntOffset(0, (photoTop - centeredPhotoTop).roundToInt())
-                    }
+                    .then(previewOffsetModifier)
 
                 // 显示预览
                 if (currentPhoto.isVideo) {
@@ -1209,13 +1393,78 @@ fun GalleryEditScreen(
                         modifier = previewMediaModifier
                     )
                 } else {
+                    val stableSourceMaxEdge = max(
+                        currentEditSourcePhoto.metadata?.width?.takeIf { it > 0 } ?: currentEditSourcePhoto.width,
+                        currentEditSourcePhoto.metadata?.height?.takeIf { it > 0 } ?: currentEditSourcePhoto.height,
+                    ).coerceAtMost(4096)
+                    val initialZoomSnapshot = remember(currentEditSourcePhoto.id) {
+                        viewModel.consumePendingEditInitialZoom(currentEditSourcePhoto.id)
+                    }
                     ZoomableEditImage(
                         previewBitmap = previewBitmap,
-                        isLutEditing = editTab == EDIT_TAB_ADJUSTMENTS || isBaselineLutEditSheetVisible,
+                        stableMaxEdge = stableSourceMaxEdge,
+                        initialZoomSnapshot = initialZoomSnapshot,
+                        viewportSize = viewportSize,
                         allowZoomOutBelowFit = allowZoomOutBelowFit,
                         contentDescription = stringResource(R.string.edit),
                         onZoomChange = { previewZoom.floatValue = it },
+                        onContentBoundsChange = { previewContentBounds = it },
                         modifier = previewMediaModifier
+                    )
+
+                    // 60fps GPU 直出实时层：同步 ZoomableEditImage 视口包围盒，任意缩放/平移均像素级对齐；
+                    // 放大且松手后 4096px 离线精修图就绪时自动让位以呈现完整细节。
+                    val showLiveOverlay = isLiveGpuPreviewSupported &&
+                        hasRenderedLiveFrame &&
+                        (!isZoomedInForDetail || !isSettledPreviewUpToDate)
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                isClickable = false
+                                isFocusable = false
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(
+                                        surface: SurfaceTexture,
+                                        width: Int,
+                                        height: Int
+                                    ) {
+                                        liveSurfaceTexture = surface
+                                        liveSurfaceSize = IntSize(width, height)
+                                    }
+
+                                    override fun onSurfaceTextureSizeChanged(
+                                        surface: SurfaceTexture,
+                                        width: Int,
+                                        height: Int
+                                    ) {
+                                        liveSurfaceTexture = surface
+                                        liveSurfaceSize = IntSize(width, height)
+                                    }
+
+                                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                        if (liveSurfaceTexture === surface) {
+                                            liveSurfaceTexture = null
+                                            liveSurfaceSize = IntSize.Zero
+                                        }
+                                        hasRenderedLiveFrame = false
+                                        viewModel.detachLivePreviewSurfaceAsync(
+                                            surfaceTexture = surface,
+                                            releaseAfterDetach = true,
+                                        )
+                                        return false
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                                }
+                            }
+                        },
+                        update = { view ->
+                            view.alpha = if (showLiveOverlay) 1f else 0f
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(previewOffsetModifier)
                     )
                 }
 
@@ -1333,12 +1582,11 @@ fun GalleryEditScreen(
 
                                 IconButton(
                                     onClick = {
-                                        // Explicit refresh recomputes Photon PGTM; changing an
-                                        // edit setting or enabling HDR reuses the embedded map.
                                         requestRawPreviewRefresh(
                                             showResultToast = true,
-                                            forceRegeneratePhotonPgtm = editRawToneMappingParameters.usePhotonHdr ||
-                                                editRawToneMappingParameters.useQualcommAdrc,
+                                            forceRegeneratePhotonPgtm =
+                                                editRawToneMappingParameters.adaptiveExposureMode.generatesProfileGainTableMap,
+                                            refreshLegacyExposure = true,
                                         )
                                     },
                                     enabled = !isRefreshingRawPreview
@@ -1487,6 +1735,19 @@ fun GalleryEditScreen(
             }
 
             // 编辑控制区域
+            LaunchedEffect(editTab) {
+                if (editTab != EDIT_TAB_ADJUSTMENTS) isRecipeScrubbing = false
+            }
+            val editPanelBgAlpha by animateFloatAsState(
+                targetValue = if (isRecipeScrubbing) 0f else 1f,
+                animationSpec = tween(140),
+                label = "galleryEditPanelBgAlpha",
+            )
+            val editHeaderAlpha by animateFloatAsState(
+                targetValue = if (isRecipeScrubbing) 0.06f else 1f,
+                animationSpec = tween(140),
+                label = "galleryEditHeaderAlpha",
+            )
             AnimatedVisibility(
                 visible = shouldShowEditPanel,
                 enter = slideInVertically(initialOffsetY = { it }) + expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
@@ -1498,6 +1759,7 @@ fun GalleryEditScreen(
                     cornerRadius = EditPanelCornerRadius,
                     openBottomEdge = true,
                     style = EditPanelGlassStyle,
+                    backgroundAlpha = { editPanelBgAlpha },
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = EditPanelMaxHeight)
@@ -1509,20 +1771,22 @@ fun GalleryEditScreen(
                             .navigationBarsPadding()
                             .padding(bottom = if (areEditControlsHidden) 4.dp else 16.dp)
                     ) {
-                        EditPanelHeader(
-                            collapsed = areEditControlsHidden,
-                            selectedTab = editTab,
-                            isVideo = currentPhoto.isVideo,
-                            isRaw = isRaw,
-                            scrollState = editTabsScrollState,
-                            onTabSelected = { tab ->
-                                if (tab == EDIT_TAB_CROP && editTab != EDIT_TAB_CROP) {
-                                    cropPreviewBitmap = null
-                                }
-                                editTab = tab
-                            },
-                            onToggle = ::toggleEditControls,
-                        )
+                        Box(modifier = Modifier.graphicsLayer { alpha = editHeaderAlpha }) {
+                            EditPanelHeader(
+                                collapsed = areEditControlsHidden,
+                                selectedTab = editTab,
+                                isVideo = currentPhoto.isVideo,
+                                isRaw = isRaw,
+                                scrollState = editTabsScrollState,
+                                onTabSelected = { tab ->
+                                    if (tab == EDIT_TAB_CROP && editTab != EDIT_TAB_CROP) {
+                                        cropPreviewBitmap = null
+                                    }
+                                    editTab = tab
+                                },
+                                onToggle = ::toggleEditControls,
+                            )
+                        }
 
                         AnimatedVisibility(
                             visible = !areEditControlsHidden,
@@ -1748,6 +2012,7 @@ fun GalleryEditScreen(
                                                 null
                                             },
                                             containerColor = Color.Transparent,
+                                            onScrubbingChange = { isRecipeScrubbing = it },
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
@@ -1794,9 +2059,27 @@ fun GalleryEditScreen(
                                             val canAdjustBokeh = isPurchased && isDepthModelInstalled && bokehEnabled
                                             DepthModelSelector(
                                                 selectedModel = editDepthModel,
+                                                models = availableDepthModels,
                                                 onModelSelected = { requestDepthModel(it) },
-                                                enabled = !isSaving,
+                                                onDeleteModel = { depthModelToDelete = it },
+                                                onImport = {
+                                                    if (viewModel.requireEditPurchase()) {
+                                                        depthImportPhotoId = currentPhoto.id
+                                                        depthImportSourceId = currentEditSourcePhoto.id
+                                                        depthModelImportUri = null
+                                                        depthModelImportLauncher.launch(arrayOf("*/*"))
+                                                    }
+                                                },
+                                                enabled = !isSaving && !deletingDepthModel,
                                             )
+                                            if (isSelectedImportedModelUnavailable) {
+                                                Text(
+                                                    text = stringResource(R.string.depth_model_unavailable),
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    modifier = Modifier.padding(bottom = 8.dp),
+                                                )
+                                            }
                                             ApertureScaleSettingItem(
                                                 title = stringResource(
                                                     R.string.gallery_large_aperture_blur_title
@@ -1901,12 +2184,7 @@ fun GalleryEditScreen(
                                             availableLuts = availableLuts,
                                             thumbnail = previewBitmap,
                                             rawExposureCompensation = editRawExposureCompensation,
-                                            rawAdaptiveExposureMode = RawAdaptiveExposureMode.resolve(
-                                                usePhotonHdr =
-                                                    editRawToneMappingParameters.usePhotonHdr,
-                                                useQualcommAdrc =
-                                                    editRawToneMappingParameters.useQualcommAdrc,
-                                            ),
+                                            rawAdaptiveExposureMode = editRawToneMappingParameters.adaptiveExposureMode,
                                             rawHighlightsAdjustment = editRawHighlightsAdjustment,
                                             rawShadowsAdjustment = editRawShadowsAdjustment,
                                             rawBlackPointCorrection = editRawBlackPointCorrection,
@@ -1970,8 +2248,7 @@ fun GalleryEditScreen(
                                                 ) { success ->
                                                     if (success) {
                                                         requestRawPreviewRefresh(
-                                                            forceRegeneratePhotonPgtm =
-                                                                mode.usesPhotonHdr || mode.usesQualcommAdrc,
+                                                            forceRegeneratePhotonPgtm = mode.generatesProfileGainTableMap,
                                                         )
                                                     }
                                                 }
@@ -2230,6 +2507,70 @@ fun GalleryEditScreen(
         )
     }
 
+    val modelImportUri = depthModelImportUri
+    if (isPurchased && modelImportUri != null && currentPhoto.id == depthImportPhotoId &&
+        currentEditSourcePhoto.id == depthImportSourceId
+    ) {
+        val photoId = depthImportPhotoId
+        val sourceId = depthImportSourceId
+        DepthModelImportDialog(
+            uri = modelImportUri,
+            onDismiss = { depthModelImportUri = null },
+            onImported = { model ->
+                depthModelImportUri = null
+                val activePhoto = viewModel.currentPhotos.value.getOrNull(viewModel.currentPhotoIndex)
+                val activeSource = activePhoto?.relatedPhoto ?: activePhoto
+                if (activePhoto?.id == photoId && activeSource?.id == sourceId && viewModel.isPurchased.value) {
+                    pendingDepthModel = null
+                    applyDepthModel(model, apertureToEnable = null)
+                }
+            },
+        )
+    }
+
+    depthModelToDelete?.let { model ->
+        AlertDialog(
+            onDismissRequest = { if (!deletingDepthModel) depthModelToDelete = null },
+            title = { Text(stringResource(R.string.depth_model_delete_title, model.displayName)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(model.outputType.labelResId), style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.depth_model_delete_message))
+                    if (deletingDepthModel) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !deletingDepthModel && !isSaving,
+                    onClick = {
+                        if (deletingDepthModel || isSaving) return@TextButton
+                        deletingDepthModel = true
+                        scope.launch {
+                            try {
+                                DepthModelManager.deleteImportedModel(context, model)
+                                depthModelToDelete = null
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                PLog.w("GalleryEditScreen", "Could not delete imported depth model $model", e)
+                                Toast.makeText(context, R.string.depth_model_delete_failed, Toast.LENGTH_SHORT).show()
+                            } finally {
+                                deletingDepthModel = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(stringResource(R.string.delete))
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !deletingDepthModel, onClick = { depthModelToDelete = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
     val depthRequest = pendingDepthModel
     if (depthRequest != null) {
         val requestedModelState by remember(context.applicationContext, depthRequest.model) {
@@ -2278,7 +2619,10 @@ private fun Context.findActivity(): Activity? {
 @Composable
 private fun DepthModelSelector(
     selectedModel: DepthModel,
+    models: List<DepthModel>,
     onModelSelected: (DepthModel) -> Unit,
+    onDeleteModel: (DepthModel.Imported) -> Unit,
+    onImport: () -> Unit,
     enabled: Boolean,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -2290,22 +2634,66 @@ private fun DepthModelSelector(
         )
         Box(modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-                Text(depthModelDisplayName(selectedModel), modifier = Modifier.weight(1f))
+                Text(
+                    text = depthModelDisplayName(selectedModel),
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Icon(Icons.Default.ArrowDropDown, contentDescription = null)
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                DepthModel.entries.forEach { model ->
+                models.forEach { model ->
                     DropdownMenuItem(
-                        text = { Text(depthModelDisplayName(model)) },
+                        text = {
+                            Column {
+                                Text(
+                                    depthModelDisplayName(model),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (model is DepthModel.Imported) {
+                                    Text(
+                                        text = stringResource(model.outputType.labelResId),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+                        },
                         onClick = {
                             expanded = false
                             onModelSelected(model)
                         },
                         trailingIcon = {
-                            if (model == selectedModel) Icon(Icons.Default.Check, contentDescription = null)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (model == selectedModel) Icon(Icons.Default.Check, contentDescription = null)
+                                if (model is DepthModel.Imported) {
+                                    IconButton(
+                                        enabled = enabled,
+                                        onClick = {
+                                            expanded = false
+                                            onDeleteModel(model)
+                                        },
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = stringResource(R.string.depth_model_delete_title, model.displayName),
+                                        )
+                                    }
+                                }
+                            }
                         },
                     )
                 }
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.depth_model_import_action)) },
+                    onClick = {
+                        expanded = false
+                        onImport()
+                    },
+                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                )
             }
         }
     }
@@ -2698,14 +3086,20 @@ private fun FrameOption(
 @Composable
 private fun ZoomableEditImage(
     previewBitmap: Bitmap?,
-    isLutEditing: Boolean,
+    stableMaxEdge: Int,
+    initialZoomSnapshot: GalleryViewModel.DetailZoomSnapshot?,
+    viewportSize: IntSize,
     allowZoomOutBelowFit: Boolean,
     contentDescription: String,
     onZoomChange: (Float) -> Unit,
+    onContentBoundsChange: (androidx.compose.ui.geometry.Rect?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val maxZoom = previewBitmap?.let { (max(it.width, it.height) / 500f).coerceAtLeast(1f) } ?: 1f
+    val effectiveMaxEdge = stableMaxEdge.takeIf { it > 0 }
+        ?: previewBitmap?.let { max(it.width, it.height) }
+        ?: 0
+    val maxZoom = if (effectiveMaxEdge > 0) (effectiveMaxEdge / 500f).coerceAtLeast(1f) else 1f
     val zoomState = rememberZoomableState(
         zoomSpec = ZoomSpec(
             maxZoomFactor = maxZoom,
@@ -2714,18 +3108,45 @@ private fun ZoomableEditImage(
     )
     val imageState = rememberZoomableImageState(zoomableState = zoomState)
     val currentOnZoomChange by rememberUpdatedState(onZoomChange)
+    val currentOnContentBoundsChange by rememberUpdatedState(onContentBoundsChange)
+    var appliedInitialZoom by remember(initialZoomSnapshot) { mutableStateOf(false) }
 
     LaunchedEffect(zoomState) {
         snapshotFlow {
             val transformation = zoomState.contentTransformation
-            if (transformation.isSpecified) transformation.scaleMetadata.userZoom else 1f
-        }.collect { currentOnZoomChange(it) }
+            if (transformation.isSpecified) {
+                transformation.scaleMetadata.userZoom to zoomState.detailImageBounds()
+            } else {
+                1f to null
+            }
+        }.collect { (zoom, bounds) ->
+            currentOnZoomChange(zoom)
+            currentOnContentBoundsChange(bounds)
+        }
     }
 
-    LaunchedEffect(zoomState, isLutEditing) {
-        if (isLutEditing) {
-            zoomState.zoomTo(zoomState.awaitContentTransformation().scaleMetadata.initialScale.scaleX)
+    LaunchedEffect(zoomState, initialZoomSnapshot, viewportSize) {
+        val target = initialZoomSnapshot ?: return@LaunchedEffect
+        if (appliedInitialZoom || target.userZoom <= 1.01f) return@LaunchedEffect
+        if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
+        val transformation = zoomState.awaitContentTransformation()
+        val fitScale = transformation.scaleMetadata.initialScale.scaleX
+        val maxAllowedFactor = zoomState.zoomSpec.maximum.factor.coerceAtLeast(fitScale)
+        val targetFactor = (fitScale * target.userZoom).coerceIn(fitScale, maxAllowedFactor)
+        zoomState.zoomTo(zoomFactor = targetFactor, animationSpec = snap())
+        val zoomedBounds = zoomState.detailImageBounds()
+        if (zoomedBounds.width > 1f && zoomedBounds.height > 1f) {
+            val focusX = zoomedBounds.left + zoomedBounds.width * target.focusNormalizedX
+            val focusY = zoomedBounds.top + zoomedBounds.height * target.focusNormalizedY
+            val delta = androidx.compose.ui.geometry.Offset(
+                x = viewportSize.width * 0.5f - focusX,
+                y = viewportSize.height * 0.5f - focusY,
+            )
+            if (abs(delta.x) > 0.5f || abs(delta.y) > 0.5f) {
+                zoomState.panBy(offset = delta, animationSpec = snap())
+            }
         }
+        appliedInitialZoom = true
     }
 
     LaunchedEffect(zoomState, allowZoomOutBelowFit) {
@@ -2739,7 +3160,7 @@ private fun ZoomableEditImage(
 
     val model = ImageRequest.Builder(context)
         .data(previewBitmap)
-        .crossfade(true)
+        .crossfade(false)
         .build()
 
     Box(

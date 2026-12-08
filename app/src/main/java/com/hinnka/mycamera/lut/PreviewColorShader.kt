@@ -26,6 +26,7 @@ internal object PreviewColorShader {
             variant.hlg10Input && variant.includeVideoLog -> "sampled.rgb = linearToSrgb(hlgLinear709(sampled.rgb));"
             variant.hlg10Input -> "sampled.rgb = toneMapHlgToSdr(hlgLinear709(sampled.rgb));"
             variant.sceneLinearInput -> "sampled.rgb = linearToSrgb(clamp(sampled.rgb, 0.0, 1.0));"
+            variant.includeEnginePreview -> "sampled.rgb = sampleEnginePreview(sampled.rgb);"
             else -> ""
         }
         fun op(bit: Int, code: String) = if (variant.recipeOps and bit != 0) code else ""
@@ -127,6 +128,7 @@ internal object PreviewColorShader {
             ${PreviewColorShaderModules.PRIMARY_CALIBRATION}
             ${PreviewColorShaderModules.LUT_COLOR_SPACE}
 
+            ${if (variant.includeEnginePreview) RawEnginePreviewGl.SAMPLING_GLSL else ""}
             vec4 samplePreviewSource(vec2 uv) {
                 vec4 sampled = texture(uCameraTexture, uv);
                 $prepareSource

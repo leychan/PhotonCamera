@@ -11,11 +11,13 @@ import com.hinnka.mycamera.camera.AspectRatio
 import com.hinnka.mycamera.camera.CaptureInfo
 import com.hinnka.mycamera.model.SafeImage
 import com.hinnka.mycamera.processor.GpuLinearRgbSource
+import com.hinnka.mycamera.processor.PhotonImagingProfile
 import com.hinnka.mycamera.raw.DngProfileGainTableMap
 import com.hinnka.mycamera.raw.DngBaselineExposure
 import com.hinnka.mycamera.raw.DngSdkColorSpec
 import com.hinnka.mycamera.raw.DngProfileToneCurve
 import com.hinnka.mycamera.raw.RawCfaCorrection
+import com.hinnka.mycamera.raw.RawCaptureCfaMeter
 import com.hinnka.mycamera.raw.RawColorCalibrationPolicy
 import com.hinnka.mycamera.raw.RawDefaultCropOverride
 import com.hinnka.mycamera.raw.RawDngProfilePreparation
@@ -672,6 +674,8 @@ object RawProcessor {
         physicalRawCrop: RawPhysicalCrop? = null,
         /** [DngNoiseProfile] of merged pixels; null for the single-frame Camera2 model. */
         noiseProfile: FloatArray? = null,
+        captureCfaMeter: RawCaptureCfaMeter? = null,
+        imagingTuning: PhotonImagingProfile? = null,
     ): RawDngProfilePreparation? {
         if (!captureExposureCompensationEv.isFinite()) {
             PLog.e(
@@ -727,6 +731,7 @@ object RawProcessor {
             postRawSensitivityBoost = 1f,
             baselineExposure = sourceBaselineExposureEv,
             shadowScale = 1f,
+            photonImagingTuning = imagingTuning,
             defaultCrop = defaultCrop,
             exposureCompensation = captureExposureCompensationEv,
             frameCount = 1,
@@ -773,22 +778,26 @@ object RawProcessor {
                 height = height,
                 rowStride = inputRowStrideBytes,
                 samplesPerPixel = inputSamplesPerPixel,
-                metadata = captureProfileMetadata.copy(profileGainTableMap = null),
+                metadata = captureProfileMetadata.copy(profileGainTableMap = null, captureCfaMeter = captureCfaMeter),
                 meteringRenderPlan = meteringRenderPlan,
                 gpuLinearRgbSource = gpuLinearRgbSource,
+                captureFrameNumber = captureResult.frameNumber,
             )
         )
         val finalBaselineExposureEv = DngBaselineExposure.sanitize(sourceBaselineExposureEv)
         val profileRequired = options.generatePhotonPgtm
-        if (profileRequired && captureProfile?.profileGainTableMap == null) {
+        val captureMap = captureProfile?.profileGainTableMap
+        if (profileRequired && captureMap?.isValid != true ||
+            options.adaptiveExposureMode.usesGoogleLtm && captureMap?.mapPointsN != 1
+        ) {
             PLog.e(
                 TAG,
-                "GPU RAW profile preparation failed: photonPgtm=${options.generatePhotonPgtm} " +
+                "RAW profile preparation failed: mode=${options.adaptiveExposureMode} " +
                     "size=${width}x$height samplesPerPixel=$inputSamplesPerPixel"
             )
             return null
         }
-        val preparedProfileGainTableMap = captureProfile?.profileGainTableMap?.let { map ->
+        val preparedProfileGainTableMap = captureMap?.let { map ->
             if (map.sourceTag == DngProfileGainTableMap.TAG_PROFILE_GAIN_TABLE_MAP2) {
                 map
             } else {
@@ -905,16 +914,19 @@ object RawProcessor {
         } else {
             profileGainTableMap
         }
-        val photonHdrCaptureRequested =
+        val adaptiveCaptureRequested =
             dngProfilePreparationOptions?.generatePhotonPgtm == true
-        val writtenProfileName = if (photonHdrCaptureRequested) {
-            DngProfileToneCurve.PHOTON_PGTM_PROFILE_NAME
-        } else {
-            profileName
+        val writtenProfileName = when {
+            dngProfilePreparationOptions?.adaptiveExposureMode?.usesGoogleLtm == true ->
+                DngProfileToneCurve.GOOGLE_LTM_PGTM_PROFILE_NAME
+            dngProfilePreparationOptions?.adaptiveExposureMode?.usesQualcommAdrc == true ->
+                DngProfileToneCurve.QUALCOMM_ADRC_PGTM_PROFILE_NAME
+            adaptiveCaptureRequested -> DngProfileToneCurve.PHOTON_PGTM_PROFILE_NAME
+            else -> profileName
         }
-        val writtenProfileToneCurve = if (photonHdrCaptureRequested) {
+        val writtenProfileToneCurve = if (adaptiveCaptureRequested) {
             if (profileToneCurve != null) {
-                PLog.w(TAG, "Ignoring ProfileToneCurve for Photon HDR capture")
+                PLog.w(TAG, "Ignoring ProfileToneCurve for adaptive RAW capture")
             }
             null
         } else {

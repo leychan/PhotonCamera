@@ -48,6 +48,14 @@ Photon Camera 是一款专注于静态摄影的开源 Android 相机应用，旨
 * **减少素材占用**：支持内存处理的路径跳过 DNG 和私有底图保存，必要的临时素材在处理结束后清理；连拍逐帧保存成片。
 * **兼容历史照片**：已有私有照片和外部导入照片保留原有编辑与手动导出流程。
 
+## RAW 调校
+
+通过 RAW 调校配置，可以调整专业模式和超清模式的拍摄帧数，以及 RAW 测光、噪声标定、多帧合成、降噪、锐化和超分辨率参数。两份模板均使用应用的内置配置作为初始值，注释说明了各参数的用途和取值范围。[简体中文模板](./docs/examples/raw-tuning-template.zh-CN.jsonc) · [英文模板](./docs/examples/raw-tuning-template.en.jsonc)
+
+下载任一模板，修改后保存为 UTF-8 编码的 `.jsonc` 文件。在应用中打开 **设置 → 专业模式设置 → 配置文件 → 导入（.jsonc）**，选择文件后应用会自动启用该配置。
+
+在 `common` 中设置通用参数，在 `lenses` 中按传感器尺寸分组或镜头的 Camera ID 覆盖所需字段。每个字段按镜头 ID、传感器尺寸分组、`common` 的顺序取值。[RAW 成像调参指南](./docs/photon-core-imaging-tuning.md)
+
 ## 🛠️ 技术框架
 * **UI**: Jetpack Compose
 * **相机底层**: Camera2 API

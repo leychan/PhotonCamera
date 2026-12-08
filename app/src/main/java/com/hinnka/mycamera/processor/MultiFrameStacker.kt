@@ -99,6 +99,8 @@ data class RawStackResult(
     val inputRowStepSamples: Int? = null,
     val inputColStepSamples: Int? = null,
     val baselineExposureEv: Float? = null,
+    /** Converts reference-frame samples to the stored merge's exposure domain. */
+    val exposureNormalizationScale: Float = 1f,
     val gpuLinearRgbSource: GpuLinearRgbSource? = null,
     val gpuBayerSource: GpuBayerSource? = null,
     /** Reference-frame sensor maxima used by MGC Fast Moments after a LinearRaw merge. */
@@ -120,8 +122,7 @@ data class RawStackResult(
      */
     val mgcDenoiseShotNoise: FloatArray? = null,
     /**
-     * Exact process-local Q8 variance multiplier emitted by MGC Spatial and consumed before
-     * DNG write.
+     * Quarter-resolution Q8 variance multiplier emitted by the merge and consumed before DNG write.
      */
     val mgcSpatialStrengthMap: MgcSpatialStrengthMap? = null,
     /**
@@ -129,9 +130,9 @@ data class RawStackResult(
      * Stored as a linear SNR for diagnostics and RAW rendering metadata.
      */
     val mgcDenoiseTuningSnr: Float? = null,
-    /** Reference-frame SNR using Camera2 noise for final sharpening in both presets. */
+    /** FinishRaw input SNR for V25, or reference-frame SNR for a legacy sharpening curve. */
     val mgcSharpenTuningSnr: Float? = null,
-    /** MGC-derived attenuation applied to the final sharpen kernel. */
+    /** Capture-dependent halo bound retained by legacy sharpening curves. */
     val mgcSharpenAttenuationScale: Float? = null,
     /**
      * True only for the debug reference-only isolation path. This state is process-local and is
@@ -308,6 +309,8 @@ object MultiFrameStacker {
         gpuLinearRgbStorage: GpuLinearRgbStorage = GpuLinearRgbStorage.RGBA16UI,
         enableHdrFusion: Boolean = true,
         imagingTuning: PhotonImagingProfile = PhotonCoreImagingTuning.defaultProfile,
+        /** Borrows the selected CFA before merge owns and closes its image. False aborts the merge. */
+        prepareBaseFrame: ((RawStackFrame) -> Boolean)? = null,
     ): RawStackResult? {
         if (frames.isEmpty()) return null
         val images = frames.map { it.image }
@@ -357,6 +360,7 @@ object MultiFrameStacker {
             useCurrentGlContext = useCurrentGlContext,
             exportGpuLinearRgbSource = exportGpuLinearRgbSource,
             gpuLinearRgbStorage = gpuLinearRgbStorage,
+            prepareBaseFrame = prepareBaseFrame,
         ).processFrames(frames)
     }
 

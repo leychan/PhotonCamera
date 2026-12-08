@@ -75,6 +75,7 @@
     <!-- Frame Watermark -->
     <string name="frame">Moldura</string>
     <string name="none">Nenhuma</string>
+    <string name="lut_clear_filter">Remover filtro</string>
     <string name="show_app_branding">Mostrar Marca do App</string>
     <string name="import_photo">Importar</string>
     <string name="import_from_photo_library">Fototeca</string>
@@ -112,6 +113,9 @@
     <string name="grid_style_golden_spiral">Espiral Áurea</string>
     <string name="settings_use_live_photo">Live Photo</string>
     <string name="settings_use_live_photo_description">Capturar um pequeno clipe de vídeo junto com sua foto para um efeito dinâmico de Live Photo.</string>
+    <string name="settings_live_photo_format">Formato de Live Photo</string>
+    <string name="settings_live_photo_format_auto">Automático (formato do dispositivo)</string>
+    <string name="settings_live_photo_format_google">Google Motion Photo</string>
     <string name="settings_develop_animation_description">Mostrar uma animação de foto após a captura.</string>
     <string name="settings_develop_animation_style">Estilo da animação</string>
     <string name="settings_develop_animation_style_description">Escolha um efeito de revelação de filme ou impressão de foto com a moldura selecionada.</string>
@@ -295,6 +299,8 @@
     <string name="refresh_failed">Falha ao atualizar a visualização</string>
     <string name="settings_dro_mode">Otimizador de Faixa Dinâmica RAW (DRO)</string>
     <string name="settings_raw_adaptive_exposure_mode">Otimização da faixa dinâmica</string>
+    <string name="settings_raw_tuning_modified">Modificado</string>
+    <string name="settings_raw_tuning_reapply">Reaplicar</string>
     <string name="settings_dro_off">Desativado</string>
     <string name="settings_dro_dr100">DR100</string>
     <string name="settings_dro_dr200">DR200</string>
@@ -532,4 +538,28 @@
     <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
     <string name="video_hlg10_profile">HLG10 HDR</string>
     <string name="video_slow_motion_badge">CÂMERA LENTA</string>
+    <string name="depth_model_import_action">Importar modelo…</string>
+    <string name="depth_model_import_title">Importar modelo de profundidade</string>
+    <string name="depth_model_import_requirements">Use um modelo .tflite com uma entrada RGB de tamanho fixo normalizada pelo ImageNet (NCHW ou NHWC) e uma saída de profundidade de canal único. São aceitos tensores float32 e tensores quantizados uint8 ou int8.</string>
+    <string name="depth_model_output_depth">Profundidade (valores maiores indicam mais distância)</string>
+    <string name="depth_model_output_inverse_depth">Profundidade inversa (valores maiores indicam menos distância)</string>
+    <string name="depth_model_importing">Importando e verificando o modelo…</string>
+    <string name="depth_model_import_failed">Não foi possível importar o modelo. Verifique se o arquivo pode ser aberto e atende aos requisitos do modelo.</string>
+    <string name="depth_model_unavailable">Este modelo de profundidade está indisponível. Importe-o ou escolha outro modelo de profundidade.</string>
+    <string name="depth_model_delete_title">Excluir “%1$s”?</string>
+    <string name="depth_model_delete_message">Os resultados de desfoque já salvos são mantidos. Para recalcular o desfoque, importe este modelo novamente ou escolha outro.</string>
+    <string name="depth_model_delete_failed">Não foi possível excluir o modelo de profundidade.</string>
+    <string name="settings_photo_capture_template">Modelo de captura</string>
+    <string name="settings_photo_capture_template_description">Cria a solicitação de foto com o modelo Camera2 selecionado. Se ele não for compatível, a opção Captura de foto será usada.</string>
+    <string name="settings_photo_capture_intent">Finalidade da captura</string>
+    <string name="settings_photo_capture_intent_description">Informa à câmera a finalidade da solicitação de foto. Se essa finalidade não for compatível, será usada a do modelo.</string>
+    <string name="settings_photo_capture_option_default">Seguir o modelo</string>
+    <string name="settings_photo_capture_option_preview">Pré-visualização</string>
+    <string name="settings_photo_capture_option_still_capture">Captura de foto</string>
+    <string name="settings_photo_capture_option_video_record">Gravação de vídeo</string>
+    <string name="settings_photo_capture_option_video_snapshot">Foto durante a gravação</string>
+    <string name="settings_photo_capture_option_zero_shutter_lag">Sem atraso do obturador</string>
+    <string name="settings_photo_capture_option_manual">Manual</string>
+    <string name="settings_photo_capture_option_custom">Personalizada</string>
+    <string name="settings_photo_capture_option_motion_tracking">Rastreamento de movimento</string>
 </resources>

@@ -1411,7 +1411,7 @@ fun CameraScreen(
                             colorRecipeParams = previewRecipeParams,
                             focusPoint = state.focusPoint,
                             meteringPoint = state.meteringPoint,
-                            canMoveMeteringPoint = state.supportsPointMetering &&
+                            canMoveMeteringPoint = state.canSetMeteringPoint &&
                                 !state.isCapturing && activePanel == ActivePanel.NONE,
                             onMeteringPointMove = viewModel::moveMeteringPoint,
                             onFocusPointMove = viewModel::moveFocusPoint,
@@ -1420,7 +1420,9 @@ fun CameraScreen(
                             isFocusLocked = state.isFocusLocked,
                             isFocusing = state.isFocusing,
                             focusSuccess = state.focusSuccess,
-                            meteringMode = state.effectiveMeteringMode,
+                            previewMeteringPoint = state.previewMeteringPoint,
+                            previewMeteringMode = state.previewMeteringMode,
+                            previewMeteringUsesEye = state.previewMeteringUsesEye,
                             onSurfaceTextureReady = { surfaceTexture ->
                                 previewSurfaceTexture = surfaceTexture
                             },

@@ -800,6 +800,11 @@ internal object BokehShaders {
         out vec4 fragColor;
 
         uniform sampler2D uDepthTexture;
+        uniform sampler2D uFocalLayer;
+        uniform sampler2D uFocalGuideGrid;
+        uniform sampler2D uFocalColorGuide;
+        uniform int uHasFocalLayer;
+        uniform int uFocalRgbEncoding; // 0: grid alpha, 1: sRGB, 2: linear sRGB
         uniform float uSpreadCap; // 10 px / maxRadius
         uniform float uMaxRadius;
         uniform ivec2 uOriginalSize;
@@ -821,6 +826,59 @@ internal object BokehShaders {
             return alpha * 0.25;
         }
 
+        vec3 focalLayerAt(ivec2 pixel) {
+            vec2 uv = (vec2(pixel) + 0.5) / vec2(uOriginalSize);
+            vec3 layer = texture(uFocalLayer, uv).rgb;
+            if (layer.b > 0.0 && uFocalRgbEncoding != 0) {
+                vec3 rgb = clamp(texelFetch(uFocalColorGuide, pixel, 0).rgb, 0.0, 1.0);
+                if (uFocalRgbEncoding == 2) {
+                    rgb = mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055,
+                        greaterThan(rgb, vec3(0.0031308)));
+                }
+                ivec2 gridSize = textureSize(uFocalLayer, 0);
+                vec2 grid = uv * vec2(gridSize) - 0.5;
+                ivec2 nearest = ivec2(floor(grid + 0.5));
+                vec2 weightedCoverage = vec2(0.0);
+                float totalWeight = 0.0;
+                const float spaceDenominator = 2.0 * 0.9 * 0.9;
+                const float colorDenominator = 2.0 * (20.0 / 255.0) * (20.0 / 255.0);
+                for (int y = -1; y <= 1; y++) {
+                    for (int x = -1; x <= 1; x++) {
+                        ivec2 offset = nearest + ivec2(x, y);
+                        ivec2 tap = clamp(offset, ivec2(0), gridSize - 1);
+                        vec2 coverage = texelFetch(uFocalLayer, tap, 0).rb;
+                        vec2 distance = grid - vec2(offset);
+                        vec3 difference = rgb - texelFetch(uFocalGuideGrid, tap, 0).rgb;
+                        float weight = exp(-dot(distance, distance) / spaceDenominator
+                            - dot(difference, difference) / colorDenominator);
+                        weightedCoverage += coverage * weight;
+                        totalWeight += weight;
+                    }
+                }
+                // Normalize the alpha by its support. Keep the original support and outside depth.
+                if (weightedCoverage.y > max(totalWeight, 1e-30) * 1e-4) {
+                    layer.r = layer.b * clamp(weightedCoverage.x / weightedCoverage.y, 0.0, 1.0);
+                }
+            }
+            return layer;
+        }
+
+        vec3 domainFocalLayer() {
+            if (uHalfDomain == 0) return focalLayerAt(ivec2(gl_FragCoord.xy));
+            ivec2 base = ivec2(gl_FragCoord.xy) * 2;
+            vec3 layer = vec3(0.0);
+            float count = 0.0;
+            for (int y = 0; y < 2; y++) {
+                for (int x = 0; x < 2; x++) {
+                    ivec2 p = base + ivec2(x, y);
+                    if (any(greaterThanEqual(p, uOriginalSize))) continue;
+                    layer += focalLayerAt(p);
+                    count += 1.0;
+                }
+            }
+            return layer / count;
+        }
+
         float focusCoverage(float depth) {
             // MGC's sharp mask uses the depth coordinates of signed radii 0.10 and 0.25 px.
             vec2 depthPerPixel = vec2(uFocalRange.y - uFocalRange.x, uFocalRange.w - uFocalRange.z)
@@ -833,17 +891,25 @@ internal object BokehShaders {
 
         void main() {
             float measured = texture(uDepthTexture, vTexCoord).r;
-            float depth = measured;
+            float coc = lensCoc(measured);
             float sharp = 0.0;
             if (uHasPortrait != 0) {
                 float alpha = domainPortraitAlpha();
-                depth = mix(measured, uPortraitDepth, alpha);
+                coc = lensCoc(mix(measured, uPortraitDepth, alpha));
                 float portraitFocus = focusCoverage(uPortraitDepth);
                 // The measured layer has less visible coverage where the portrait is defocused.
                 float measuredSharp = focusCoverage(measured) * mix(1.0, portraitFocus, alpha);
                 sharp = max(measuredSharp, alpha * portraitFocus);
+            } else if (uHasFocalLayer != 0) {
+                // The focal coverage and outside depth were premultiplied by trimap support.
+                vec3 layer = domainFocalLayer();
+                // Where the trimap ends, the original in-focus surface still occludes far splats.
+                sharp = layer.r + (1.0 - layer.b) * focusCoverage(measured);
+                if (layer.b > 0.0) {
+                    float outsideDepth = clamp(layer.g / layer.b, 0.0, 1.0);
+                    coc = mix(coc, lensCoc(outsideDepth), layer.b);
+                }
             }
-            float coc = lensCoc(depth);
             fragColor = vec4(coc, sharp, 0.0, clamp(coc, 0.0, uSpreadCap));
         }
     """.trimIndent()
@@ -1088,7 +1154,7 @@ internal object BokehShaders {
         uniform int uSourceRow;
         uniform ivec2 uStripRows;
         uniform int uNearField;
-        uniform int uHasPortrait;
+        uniform int uHasSharpLayer;
         uniform vec4 uBandTent;
         uniform vec4 uDomainTent;
         uniform float uMaxRadius;
@@ -1204,7 +1270,7 @@ internal object BokehShaders {
             }
         }
 
-        vec4 portraitBlurSource(ivec2 pixel) {
+        vec4 sharpMaskedBlurSource(ivec2 pixel) {
             ivec2 imageSize = textureSize(uInputTexture, 0);
             ivec2 base = pixel * 2;
             vec4 source = vec4(0.0);
@@ -1234,9 +1300,9 @@ internal object BokehShaders {
 
             vec2 uv = (vec2(x, y) + 0.5) / vec2(uDomainSize);
             vec3 color;
-            if (uHasPortrait != 0 && uDomainScale < 1.0) {
+            if (uHasSharpLayer != 0 && uDomainScale < 1.0) {
                 // Mask each original pixel before the half-resolution color reduction.
-                vec4 source = portraitBlurSource(ivec2(x, y));
+                vec4 source = sharpMaskedBlurSource(ivec2(x, y));
                 if (source.a <= 0.0) return;
                 weight *= source.a;
                 color = source.rgb / source.a;

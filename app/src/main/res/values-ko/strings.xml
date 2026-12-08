@@ -75,6 +75,7 @@
     <!-- Frame Watermark -->
     <string name="frame">프레임</string>
     <string name="none">없음</string>
+    <string name="lut_clear_filter">필터 해제</string>
     <string name="show_app_branding">앱 브랜딩 표시</string>
     <string name="import_photo">가져오기</string>
     <string name="import_from_photo_library">사진 보관함</string>
@@ -112,6 +113,9 @@
     <string name="grid_style_golden_spiral">황금나선</string>
     <string name="settings_use_live_photo">라이브 포토</string>
     <string name="settings_use_live_photo_description">역동적인 라이브 포토 효과를 위해 사진과 함께 짧은 비디오 클립을 촬영합니다.</string>
+    <string name="settings_live_photo_format">라이브 포토 형식</string>
+    <string name="settings_live_photo_format_auto">자동 (기기 형식)</string>
+    <string name="settings_live_photo_format_google">Google 모션 포토</string>
     <string name="settings_develop_animation_description">촬영 후 사진 애니메이션을 표시합니다.</string>
     <string name="settings_develop_animation_style">애니메이션 스타일</string>
     <string name="settings_develop_animation_style_description">선택한 프레임과 함께 필름 현상 또는 사진 인화 효과를 선택합니다.</string>
@@ -297,6 +301,8 @@
     <string name="refresh_failed">미리보기 새로고침 실패</string>
     <string name="settings_dro_mode">RAW 동적 범위 최적화 도구 (DRO)</string>
     <string name="settings_raw_adaptive_exposure_mode">동적 범위 최적화</string>
+    <string name="settings_raw_tuning_modified">수정됨</string>
+    <string name="settings_raw_tuning_reapply">다시 적용</string>
     <string name="settings_dro_off">꺼짐</string>
     <string name="settings_dro_dr100">DR100</string>
     <string name="settings_dro_dr200">DR200</string>
@@ -532,4 +538,28 @@
     <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
     <string name="video_hlg10_profile">HLG10 HDR</string>
     <string name="video_slow_motion_badge">슬로 모션</string>
+    <string name="depth_model_import_action">모델 가져오기…</string>
+    <string name="depth_model_import_title">깊이 모델 가져오기</string>
+    <string name="depth_model_import_requirements">ImageNet 방식으로 정규화된 고정 크기 RGB 입력(NCHW 또는 NHWC) 하나와 단일 채널 깊이 출력을 가진 .tflite 모델을 사용하세요. float32와 양자화된 uint8 또는 int8 텐서를 지원합니다.</string>
+    <string name="depth_model_output_depth">깊이(값이 클수록 멀리 있음)</string>
+    <string name="depth_model_output_inverse_depth">역깊이(값이 클수록 가까이 있음)</string>
+    <string name="depth_model_importing">모델을 가져와 확인하는 중…</string>
+    <string name="depth_model_import_failed">모델을 가져올 수 없습니다. 파일을 열 수 있고 모델 요구사항을 충족하는지 확인하세요.</string>
+    <string name="depth_model_unavailable">이 깊이 모델을 사용할 수 없습니다. 모델을 가져오거나 다른 깊이 모델을 선택하세요.</string>
+    <string name="depth_model_delete_title">‘%1$s’을(를) 삭제할까요?</string>
+    <string name="depth_model_delete_message">저장된 흐림 효과 결과는 유지됩니다. 흐림 효과를 다시 계산하려면 이 모델을 다시 가져오거나 다른 모델을 선택하세요.</string>
+    <string name="depth_model_delete_failed">깊이 모델을 삭제할 수 없습니다.</string>
+    <string name="settings_photo_capture_template">촬영 템플릿</string>
+    <string name="settings_photo_capture_template_description">선택한 Camera2 템플릿으로 사진 촬영 요청을 만듭니다. 지원되지 않는 템플릿을 선택하면 ‘정지 사진 촬영’이 사용됩니다.</string>
+    <string name="settings_photo_capture_intent">촬영 용도</string>
+    <string name="settings_photo_capture_intent_description">사진 촬영 요청의 용도를 카메라에 알립니다. 지원되지 않는 용도를 선택하면 템플릿을 따릅니다.</string>
+    <string name="settings_photo_capture_option_default">템플릿 따르기</string>
+    <string name="settings_photo_capture_option_preview">미리보기</string>
+    <string name="settings_photo_capture_option_still_capture">정지 사진 촬영</string>
+    <string name="settings_photo_capture_option_video_record">동영상 녹화</string>
+    <string name="settings_photo_capture_option_video_snapshot">동영상 녹화 중 사진</string>
+    <string name="settings_photo_capture_option_zero_shutter_lag">셔터 지연 없음</string>
+    <string name="settings_photo_capture_option_manual">수동</string>
+    <string name="settings_photo_capture_option_custom">사용자 지정</string>
+    <string name="settings_photo_capture_option_motion_tracking">움직임 추적</string>
 </resources>

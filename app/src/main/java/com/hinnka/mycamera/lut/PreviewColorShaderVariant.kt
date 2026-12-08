@@ -38,6 +38,7 @@ internal data class PreviewColorShaderVariant(
     val sceneLinearInput: Boolean = false,
     val hlg10Input: Boolean = false,
     val hlg10PassThroughOutput: Boolean = false,
+    val includeEnginePreview: Boolean = false,
 ) {
     val includePreviewBlur: Boolean
         get() = includeLiteClarity || includeLiteSoftLight ||

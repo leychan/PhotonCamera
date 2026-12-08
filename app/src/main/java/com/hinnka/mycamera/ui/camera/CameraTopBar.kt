@@ -198,7 +198,15 @@ private fun VideoTopBar(
             RecordingHud(
                 elapsedMs = recordingElapsedMs,
                 audioMeter = audioMeter,
-                videoConfig = videoConfig
+                videoConfig = videoConfig,
+                // 为右侧录像中手电筒按钮预留水平安全边距，防止音频电平表与按钮重叠。
+                modifier = Modifier.padding(horizontal = 40.dp)
+            )
+            VideoTorchButton(
+                active = videoConfig.torchEnabled,
+                enabled = videoCapabilities.supportsTorch,
+                onClick = onVideoTorchToggle,
+                modifier = Modifier.align(Alignment.CenterEnd)
             )
         } else {
             Row(
@@ -219,12 +227,10 @@ private fun VideoTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    VideoActionIcon(
-                        icon = if (videoConfig.torchEnabled) AppIcons.FlashlightOn else AppIcons.FlashlightOff,
+                    VideoTorchButton(
                         active = videoConfig.torchEnabled,
                         enabled = videoCapabilities.supportsTorch,
-                        onClick = onVideoTorchToggle,
-                        contentDescription = stringResource(R.string.video_torch_chip)
+                        onClick = onVideoTorchToggle
                     )
 
                     if (videoCapabilities.availableStabilizationModes.size > 1) {
@@ -357,17 +363,35 @@ private fun ParameterDivider() {
 }
 
 @Composable
+private fun VideoTorchButton(
+    active: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    VideoActionIcon(
+        icon = if (active) AppIcons.FlashlightOn else AppIcons.FlashlightOff,
+        active = active,
+        enabled = enabled,
+        onClick = onClick,
+        contentDescription = stringResource(R.string.video_torch_chip),
+        modifier = modifier
+    )
+}
+
+@Composable
 private fun VideoActionIcon(
     icon: ImageVector,
     active: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
-    contentDescription: String
+    contentDescription: String,
+    modifier: Modifier = Modifier
 ) {
     IconButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.size(36.dp)
+        modifier = modifier.size(36.dp)
     ) {
         Icon(
             imageVector = icon,

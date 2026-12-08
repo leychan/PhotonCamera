@@ -171,7 +171,7 @@ internal class GlesMgcRawSpatialStacker(
         val gpuTexture: Int,
         val completionTimeline: GpuStackCompletionTimeline?,
         /** Null when the merge feeds no multi-frame Spatial noise model. */
-        val strengthReadback: SpatialNoiseReadback?,
+        val strengthReadback: NoiseStrengthReadback?,
     )
 
     private data class TextureSpec(
@@ -290,7 +290,7 @@ internal class GlesMgcRawSpatialStacker(
         val rejectionHeight: Int get() = geometry.rejectionHeight
     }
 
-    private data class SpatialNoiseReadback(
+    private data class NoiseStrengthReadback(
         val buffer: Int,
         val byteCount: Int,
         val width: Int,
@@ -437,6 +437,7 @@ internal class GlesMgcRawSpatialStacker(
     private var sabreBaseFrameReferenceColorProgram = 0
     private var sabreMergeProgram = 0
     private var sabreCopyMaskProgram = 0
+    private var sabreNoiseStrengthProgram = 0
     private var sabreCopyAlphaProgram = 0
     private var sabreDehomogenizeProgram = 0
     private var sabreResolveConvertProgram = 0
@@ -462,7 +463,7 @@ internal class GlesMgcRawSpatialStacker(
     private var spatialNoiseMomentsProgram = 0
     private var spatialNoiseReductionProgram = 0
     private var spatialNoiseStrengthProgram = 0
-    private var spatialNoisePackProgram = 0
+    private var noiseStrengthPackProgram = 0
     private var hotPixelDetectProgram = 0
     private var hotPixelSuppressProgram = 0
     private var hotPixelReference: HotPixelReference? = null
@@ -484,6 +485,9 @@ internal class GlesMgcRawSpatialStacker(
         size = PIXEL_DIFFERENCE_KERNEL_SIZE,
         sigma = PIXEL_DIFFERENCE_SMOOTH_SIGMA,
     )
+    private val usesV25SharpenTuning = imagingTuning.sharpen.v25Nodes != null
+    private val requiresSpatialOutputNoise =
+        MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE || usesV25SharpenTuning
     private val alignmentPlan = MgcRawLkPyramidPlan(
         width, height,
         if (processorPipeline == MgcRawProcessorPipeline.SPATIAL) {
@@ -677,11 +681,10 @@ internal class GlesMgcRawSpatialStacker(
                 image = images.first(),
                 frameCount = frames.size,
             )
-            val finishRawSharpenAttenuationScale =
-                MgcSabreResolve.demosaicExposureRatio(
-                    desiredExposureProduct = frames.first().desiredExposureProduct,
-                    actualExposureProduct = frames.first().exposureProduct,
-                )
+            val demosaicExposureRatio = MgcSabreResolve.demosaicExposureRatio(
+                desiredExposureProduct = frames.first().desiredExposureProduct,
+                actualExposureProduct = frames.first().exposureProduct,
+            )
             val perFrameCamera2Profiles = resolvedNoiseModels.count {
                 it.source == RawNoiseModelSource.CAMERA2_PER_FRAME
             }
@@ -1397,7 +1400,7 @@ internal class GlesMgcRawSpatialStacker(
             val spatialNoiseFrameCount =
                 1 + (if (bentoAccepted) 1 else 0) + temporalMergeCount
             if (outputMode == MgcSpatialOutputMode.RGB ||
-                (MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE &&
+                (requiresSpatialOutputNoise &&
                     !referenceOnly && spatialNoiseFrameCount > 1)
             ) {
                 strengthCapture = createStrengthCapture(
@@ -1791,13 +1794,13 @@ internal class GlesMgcRawSpatialStacker(
                 )
                 val rgbMergeStartNs = System.nanoTime()
                 val rgbOutput = renderSpatialRgbMerge(
-                    queueNoiseSignal = MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE &&
+                    queueNoiseSignal = requiresSpatialOutputNoise &&
                         !referenceOnly && spatialNoiseFrameCount > 1,
                     frames = rgbMergeFrames,
                     images = images,
                     outputExposureScale = outputExposure.normalizationScale,
                     ultrashortWeight = rgbUltrashortWeight,
-                    mergeSharpness = finishRawSharpenAttenuationScale,
+                    mergeSharpness = demosaicExposureRatio,
                     capture = mergeCapture,
                 )
                 cpuOutput = rgbOutput.cpuBuffer
@@ -1831,7 +1834,7 @@ internal class GlesMgcRawSpatialStacker(
             val strengthResolveStartNs = System.nanoTime()
             val spatialDenoiseEnabled =
                 MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE && !referenceOnly
-            val spatialNoiseModel = if (spatialDenoiseEnabled) {
+            val spatialNoiseModel = if (requiresSpatialOutputNoise && !referenceOnly) {
                 if (spatialNoiseFrameCount == 1) {
                     createIdentitySpatialNoiseModel(referenceCalibration)
                 } else {
@@ -1841,7 +1844,7 @@ internal class GlesMgcRawSpatialStacker(
                     resolveSpatialNoise(readback)
                 }
             } else {
-                null
+                if (usesV25SharpenTuning) createIdentitySpatialNoiseModel(referenceCalibration) else null
             }
             if (queuedStrengthReadback != null) {
                 PLog.i(
@@ -1850,7 +1853,7 @@ internal class GlesMgcRawSpatialStacker(
                         "took=${(System.nanoTime() - strengthResolveStartNs) / 1_000_000L}ms",
                 )
             }
-            val denoiseModel = if (spatialNoiseModel != null) {
+            val denoiseModel = if (spatialDenoiseEnabled && spatialNoiseModel != null) {
                 when (outputMode) {
                     MgcSpatialOutputMode.BAYER ->
                         MgcSpatialDenoiseModel.fromBayerDiagnostics(
@@ -1929,6 +1932,13 @@ internal class GlesMgcRawSpatialStacker(
                     mergedFrames,
                 )
             }
+            val finishRawSharpenSnr = if (usesV25SharpenTuning) {
+                checkNotNull(propagatedOutputSnr) {
+                    "MGC Spatial sharpen requires a finite FinishRaw SNR"
+                }
+            } else {
+                bayerKernelTuning.referenceSnr
+            }
             val resultLabel = when {
                 exportedRgbTexture != 0 -> "${gpuLinearRgbStorage.name}_GPU"
                 exportedBayerTexture != 0 -> "BAYER16_GPU"
@@ -1941,6 +1951,7 @@ internal class GlesMgcRawSpatialStacker(
                     "output=${outputWidth}x$outputHeight " +
                     "referenceSnr=${bayerKernelTuning.referenceSnr} " +
                     "finishRawDenoiseSnr=$finishRawDenoiseSnr " +
+                    "finishRawSharpenSnr=$finishRawSharpenSnr " +
                     "finishRawDenoiseSnrSource=${if (propagatedOutputSnr != null) {
                         "spatial-output-noise-model"
                     } else {
@@ -1971,6 +1982,7 @@ internal class GlesMgcRawSpatialStacker(
                 inputRowStepSamples = outputWidth * if (rgbOutput) 3 else 1,
                 inputColStepSamples = if (rgbOutput) 3 else 1,
                 baselineExposureEv = outputExposure.baselineExposureEv,
+                exposureNormalizationScale = outputExposure.normalizationScale,
                 gpuLinearRgbSource = exportedRgbTexture.takeIf { it != 0 }?.let { textureId ->
                     GpuLinearRgbSource(
                         textureId = textureId,
@@ -1998,8 +2010,8 @@ internal class GlesMgcRawSpatialStacker(
                     ::mapSpatialStrengthToOutputCoordinates,
                 ),
                 mgcDenoiseTuningSnr = finishRawDenoiseSnr,
-                mgcSharpenTuningSnr = bayerKernelTuning.referenceSnr,
-                mgcSharpenAttenuationScale = finishRawSharpenAttenuationScale,
+                mgcSharpenTuningSnr = finishRawSharpenSnr,
+                mgcSharpenAttenuationScale = demosaicExposureRatio.takeUnless { usesV25SharpenTuning },
                 mgcSpatialReferenceOnlyDiagnostic = referenceOnly,
             )
             returned = true
@@ -2141,10 +2153,14 @@ internal class GlesMgcRawSpatialStacker(
                 GLES30.GL_R8,
                 GLES30.GL_LINEAR,
             )
+            val accumulatedNoiseMoments = if (frames.size > 1) {
+                createTexture(coverageWidth, coverageHeight, GLES30.GL_RG16F, GLES30.GL_NEAREST)
+            } else 0
             clearSabreAccumulators(
                 accumulatedColor,
                 accumulatedWeightsGb,
                 accumulatedCoverage,
+                accumulatedNoiseMoments,
                 coverageWidth,
                 coverageHeight,
             )
@@ -2168,17 +2184,30 @@ internal class GlesMgcRawSpatialStacker(
                 actualExposureProduct = frames.first().exposureProduct,
                 tuning = sabreResolveTuning,
             )
-            val referenceCalibration = calibrationForFrame(
-                frame = frames.first(),
-                exposureScale = 1f,
-                kernelTuning = kernelTuning,
-            )
-            val noiseFrames = arrayListOf(
+            val calibrations = frames.map { frame ->
+                val exposureScale = (referenceExposure / validExposureProduct(frame.exposureProduct))
+                    .toFloat().coerceIn(MIN_EXPOSURE_SCALE, MAX_EXPOSURE_SCALE)
+                calibrationForFrame(frame, exposureScale, kernelTuning)
+            }
+            val referenceCalibration = calibrations.first()
+            val noiseFrames = calibrations.map { calibration ->
                 MgcSabreMergedNoiseModel.Frame(
-                    referenceCalibration.cameraRgbReadNoise,
-                    referenceCalibration.cameraRgbShotNoise,
-                ),
-            )
+                    calibration.cameraRgbReadNoise,
+                    calibration.cameraRgbShotNoise,
+                )
+            }
+            // FinishRaw takes one scalar variance ratio per cell. Use the exposure-normalized
+            // green variance at the same reference signal as the global Sabre noise model.
+            val frameVariances = FloatArray(frames.size) { index ->
+                val noise = noiseFrames[index]
+                noise.read[1] + noise.shot[1] * kernelTuning.referenceSignal
+            }
+            val maxFrameVariance = frameVariances.max()
+            check(maxFrameVariance.isFinite() && maxFrameVariance > 0f) {
+                "Invalid MGC Sabre green variance: ${frameVariances.contentToString()}"
+            }
+            for (index in frameVariances.indices) frameVariances[index] /= maxFrameVariance
+            val (redX, redY) = sabreResolveRedSite()
             PLog.i(
                 SABRE_TAG,
                 "MGC Sabre NoiseModel meanSignal=${kernelTuning.referenceSignal} " +
@@ -2247,14 +2276,7 @@ internal class GlesMgcRawSpatialStacker(
                 val transientTextureStart = textures.size
                 val frameStartNs = System.nanoTime()
                 val frame = frames[index]
-                val exposureScale = (
-                    referenceExposure / validExposureProduct(frame.exposureProduct)
-                    ).toFloat().coerceIn(MIN_EXPOSURE_SCALE, MAX_EXPOSURE_SCALE)
-                val calibration = calibrationForFrame(frame, exposureScale, kernelTuning)
-                noiseFrames += MgcSabreMergedNoiseModel.Frame(
-                    calibration.cameraRgbReadNoise,
-                    calibration.cameraRgbShotNoise,
-                )
+                val calibration = calibrations[index]
                 uploadRaw(images[index], currentRaw, "Sabre frame $index")
                 images[index].close()
                 renderSabreExtract(currentRaw, currentExtracted, extractedWidth, extractedHeight)
@@ -2326,9 +2348,13 @@ internal class GlesMgcRawSpatialStacker(
                 renderSabreCoverage(
                     frameWeight,
                     accumulatedCoverage,
+                    accumulatedNoiseMoments,
                     coverageWidth,
                     coverageHeight,
                     accumulatedWeightScale,
+                    frameVariances[index],
+                    redX,
+                    redY,
                 )
                 renderSabreMerge(
                     extracted = currentExtracted,
@@ -2346,7 +2372,7 @@ internal class GlesMgcRawSpatialStacker(
                 PLog.i(
                     SABRE_TAG,
                     "MGC Sabre frame=$index/${frames.lastIndex} number=${frame.frameNumber} " +
-                        "exposureScale=$exposureScale submit=${elapsedMs(frameStartNs)}ms",
+                        "exposureScale=${calibration.inputGain} submit=${elapsedMs(frameStartNs)}ms",
                 )
                 releaseTexturesFrom(transientTextureStart)
                 GlesGpuScheduler.yieldToUiRenderer()
@@ -2373,6 +2399,14 @@ internal class GlesMgcRawSpatialStacker(
                 alphaScale = accumulatedWeightScale / frames.size.toFloat(),
                 alphaBias = 1f / frames.size.toFloat(),
             )
+            val strengthReadback = if (accumulatedNoiseMoments != 0) {
+                queueSabreNoiseStrength(
+                    accumulatedNoiseMoments,
+                    coverageWidth,
+                    coverageHeight,
+                    frameVariances,
+                )
+            } else null
             releaseSabrePhaseTextures(accumulatedColor, "merge")
             endHotPixelSuppression()
 
@@ -2462,6 +2496,9 @@ internal class GlesMgcRawSpatialStacker(
                 }
             }
             checkGlError("MGC Sabre Resolve output")
+            val noiseStrength = strengthReadback?.let { readback ->
+                consumeNoiseReadback(readback, "MGC Sabre noise strength") { _, strength -> strength }
+            }
             // Classic Sabre composes exposure-normalized frame models and applies its SNR
             // correction before FinishRaw estimates SNR from the resulting green coefficients.
             val finishRawDenoiseSnr = checkNotNull(MgcSpatialMergeTuning.outputNoiseModelSnr(
@@ -2475,6 +2512,7 @@ internal class GlesMgcRawSpatialStacker(
                     "output=${outputWidth}x$outputHeight " +
                     "referenceSnr=${kernelTuning.referenceSnr} " +
                     "finishRawDenoiseSnr=$finishRawDenoiseSnr " +
+                    "strengthMap=${noiseStrength?.let { "${it.width}x${it.height}" } ?: "none"} " +
                     "result=${if (exportedTexture != 0) gpuLinearRgbStorage.name + "_GPU" else "RGB16_CPU"} " +
                     "total=${elapsedMs(processStartNs)}ms",
             )
@@ -2503,9 +2541,12 @@ internal class GlesMgcRawSpatialStacker(
                 mgcDenoiseReadNoise = mergedNoiseModel.read,
                 mgcDenoiseShotNoise = mergedNoiseModel.shot,
                 mgcDenoiseCorrelation = mergedNoiseModel.correlation,
+                mgcSpatialStrengthMap = noiseStrength,
                 mgcDenoiseTuningSnr = finishRawDenoiseSnr,
-                mgcSharpenTuningSnr = kernelTuning.referenceSnr,
-                mgcSharpenAttenuationScale = sabreResolveParameters.demosaicExposureRatio,
+                mgcSharpenTuningSnr = if (usesV25SharpenTuning) finishRawDenoiseSnr
+                    else kernelTuning.referenceSnr,
+                mgcSharpenAttenuationScale = sabreResolveParameters.demosaicExposureRatio
+                    .takeUnless { usesV25SharpenTuning },
             )
             returned = true
             result
@@ -2595,12 +2636,16 @@ internal class GlesMgcRawSpatialStacker(
             val read = RawNoiseModel.bayerNoiseModelToRgb(referenceCalibration.read)
             val shot = RawNoiseModel.bayerNoiseModelToRgb(referenceCalibration.shot)
             val snr = referenceSignal / sqrt(max(read[1] + shot[1] * referenceSignal, 1.0e-10f))
-            val sharpenVariance = noiseVarianceAtSignal(
-                signal = referenceSignal,
-                shotNoise = referenceCalibration.shot,
-                readNoise = referenceCalibration.read,
-            )
-            val sharpenSnr = referenceSnrForVariance(referenceSignal, sharpenVariance)
+            val sharpenSnr = if (usesV25SharpenTuning) {
+                MgcSpatialMergeTuning.outputNoiseModelSnr(referenceSignal, read[1], shot[1]) ?: 0f
+            } else {
+                val variance = noiseVarianceAtSignal(
+                    signal = referenceSignal,
+                    shotNoise = referenceCalibration.shot,
+                    readNoise = referenceCalibration.read,
+                )
+                referenceSnrForVariance(referenceSignal, variance)
+            }
             val admitted = buildList {
                 for (frame in frames.drop(1)) {
                     val gain = (referenceExposure / frame.exposureProduct).toFloat()
@@ -2742,7 +2787,7 @@ internal class GlesMgcRawSpatialStacker(
             PLog.i(
                 SABRE_TAG,
                 "Quad Bayer RGB gather output=${width}x$height CFA=$cfaPattern " +
-                    "merged=$mergedFrameCount/${frames.size} snr=$snr sharpenReferenceSnr=$sharpenSnr",
+                    "merged=$mergedFrameCount/${frames.size} snr=$snr sharpenTuningSnr=$sharpenSnr",
             )
             returned = true
             return result
@@ -3271,14 +3316,21 @@ internal class GlesMgcRawSpatialStacker(
     private fun renderSabreCoverage(
         weight: Int,
         accumulatedCoverage: Int,
+        accumulatedNoiseMoments: Int,
         coverageWidth: Int,
         coverageHeight: Int,
         accumulatedWeightScale: Float,
+        frameVariance: Float,
+        redX: Int,
+        redY: Int,
     ) {
         val program = sabreCopyMaskProgram
         GLES30.glUseProgram(program)
         bindTexture(program, "uRejection", 0, weight)
         uniform1f(program, "uAccumulatedWeightScale", accumulatedWeightScale)
+        uniform1f(program, "uFrameVariance", frameVariance)
+        uniform2f(program, "uOutputSize", width.toFloat(), height.toFloat())
+        uniform2f(program, "uResolveOffset", redX.toFloat(), redY.toFloat())
         GLES30.glEnable(GLES30.GL_BLEND)
         try {
             GLES30.glBlendEquation(GLES30.GL_FUNC_ADD)
@@ -3287,12 +3339,44 @@ internal class GlesMgcRawSpatialStacker(
                 program,
                 coverageWidth,
                 coverageHeight,
-                intArrayOf(accumulatedCoverage),
+                intArrayOf(accumulatedCoverage, accumulatedNoiseMoments),
                 preserveBlend = true,
             )
         } finally {
             GLES30.glDisable(GLES30.GL_BLEND)
         }
+    }
+
+    private fun queueSabreNoiseStrength(
+        moments: Int,
+        strengthWidth: Int,
+        strengthHeight: Int,
+        frameVariances: FloatArray,
+    ): NoiseStrengthReadback {
+        val strength = createTexture(
+            strengthWidth, strengthHeight, GLES30.GL_R16UI, GLES30.GL_NEAREST,
+        )
+        val program = sabreNoiseStrengthProgram
+        GLES30.glUseProgram(program)
+        bindTexture(program, "uNoiseMoments", 0, moments)
+        uniform1f(program, "uReferenceVariance", frameVariances.first())
+        uniform1f(program, "uAllFramesVariance", frameVariances.sum())
+        uniform1f(program, "uFrameCount", frameVariances.size.toFloat())
+        draw(program, strengthWidth, strengthHeight, intArrayOf(strength))
+
+        val packedWidth = ceilDiv(strengthWidth, 8)
+        val packed = createTexture(packedWidth, strengthHeight, GLES30.GL_RGBA32UI, GLES30.GL_NEAREST)
+        renderPackedNoiseStrength(strength, strengthWidth, packed, packedWidth, strengthHeight)
+        val byteCount = packedWidth * strengthHeight * 4 * Int.SIZE_BYTES
+        val label = "MGC Sabre noise strength"
+        val buffer = allocateNoiseReadback(byteCount, label)
+        try {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
+            readPackedNoiseStrength(packed, packedWidth, strengthHeight, label)
+        } finally {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+        return NoiseStrengthReadback(buffer, byteCount, strengthWidth, strengthHeight, packedWidth)
     }
 
     /** Exact bucket mapping used by MGC's Sabre accumulated R8 mask uniform. */
@@ -3373,13 +3457,20 @@ internal class GlesMgcRawSpatialStacker(
         accumulatedColor: Int,
         accumulatedWeightsGb: Int,
         accumulatedCoverage: Int,
+        accumulatedNoiseMoments: Int,
         coverageWidth: Int,
         coverageHeight: Int,
     ) {
         clearRgbAccumulators(accumulatedColor, accumulatedWeightsGb, width, height)
-        bindRenderTargets(intArrayOf(accumulatedCoverage), "MGC Sabre coverage clear")
+        val targets = if (accumulatedNoiseMoments != 0) {
+            intArrayOf(accumulatedCoverage, accumulatedNoiseMoments)
+        } else intArrayOf(accumulatedCoverage)
+        bindRenderTargets(targets, "MGC Sabre coverage clear")
         GLES30.glViewport(0, 0, coverageWidth, coverageHeight)
-        GLES30.glClearBufferfv(GLES30.GL_COLOR, 0, floatArrayOf(0f, 0f, 0f, 0f), 0)
+        val zero = FloatArray(4)
+        for (attachment in targets.indices) {
+            GLES30.glClearBufferfv(GLES30.GL_COLOR, attachment, zero, 0)
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
@@ -3424,6 +3515,14 @@ internal class GlesMgcRawSpatialStacker(
         }
     }
 
+    private fun sabreResolveRedSite(): Pair<Int, Int> = when (cfaPattern) {
+        0 -> 0 to 0 // RGGB
+        1 -> 1 to 0 // GRBG
+        2 -> 0 to 1 // GBRG
+        3 -> 1 to 1 // BGGR
+        else -> throw IllegalArgumentException("MGC Sabre Resolve CFA pattern $cfaPattern")
+    }
+
     private fun renderSabreResolve(
         accumulatedColor: Int,
         lensShadingTexture: Int,
@@ -3435,13 +3534,7 @@ internal class GlesMgcRawSpatialStacker(
         require(demosaicQuantizationScale.isFinite() && demosaicQuantizationScale > 0f)
         require(cameraDomainScale.all { it.isFinite() && it > 0f })
         // Offset of the red site; the AOT resolves in a virtual RGGB frame anchored there.
-        val (redX, redY) = when (cfaPattern) {
-            0 -> 0 to 0 // RGGB
-            1 -> 1 to 0 // GRBG
-            2 -> 0 to 1 // GBRG
-            3 -> 1 to 1 // BGGR
-            else -> throw IllegalArgumentException("MGC Sabre Resolve CFA pattern $cfaPattern")
-        }
+        val (redX, redY) = sabreResolveRedSite()
         val padding = GlesMgcGreenDemosaicShaders.PLANE_PADDING
         val planeWidth = width + 2 * padding
         val planeHeight = height + 2 * padding
@@ -3579,6 +3672,11 @@ internal class GlesMgcRawSpatialStacker(
             GlesMgcRawSabreShaders.copyMask,
             "mgc_sabre_copy_mask",
         )
+        sabreNoiseStrengthProgram = linkProgram(
+            GlesMgcRawSabreShaders.noiseStrength,
+            "mgc_sabre_noise_strength",
+        )
+        initNoiseStrengthPackProgram()
         sabreCopyAlphaProgram = linkProgram(
             GlesMgcRawSabreShaders.copyAlpha,
             "mgc_sabre_copy_alpha",
@@ -3849,7 +3947,7 @@ internal class GlesMgcRawSpatialStacker(
             GlesMgcSpatialRgbMergeShaders.packFixed16,
             "mgc_spatial_rgb_fixed16",
         )
-        if (MultiFrameConfig.ENABLE_MGC_SPATIAL_DEFAULT_DENOISE) {
+        if (requiresSpatialOutputNoise) {
             spatialNoiseSignalProgram = linkProgram(
                 GlesMgcSpatialSignalShaders.downsample, "mgc_spatial_noise_signal",
             )
@@ -3865,10 +3963,14 @@ internal class GlesMgcRawSpatialStacker(
             spatialNoiseStrengthProgram = linkProgram(
                 GlesMgcSpatialNoiseStrengthShader.fragment, "mgc_spatial_noise_strength",
             )
-            spatialNoisePackProgram = linkProgram(
-                GlesMgcSpatialNoiseReductionShaders.packStrength, "mgc_spatial_noise_pack",
-            )
+            initNoiseStrengthPackProgram()
         }
+    }
+
+    private fun initNoiseStrengthPackProgram() {
+        noiseStrengthPackProgram = linkProgram(
+            GlesMgcSpatialNoiseReductionShaders.packStrength, "mgc_noise_strength_pack",
+        )
     }
 
     private fun createRgbOutputAssembler(
@@ -6268,7 +6370,7 @@ internal class GlesMgcRawSpatialStacker(
         capture: StrengthCapture,
         fixed16: Int,
         fixed16Layout: MgcSpatialStrengthAtlasLayout,
-    ): SpatialNoiseReadback {
+    ): NoiseStrengthReadback {
         check(capture.captured.all { it }) { "Incomplete Spatial noise capture" }
         if (RawStackRuntimeDebug.mgcSpatialInputDiagnosticsEnabled) {
             logSpatialNoiseInputs(capture)
@@ -6388,27 +6490,15 @@ internal class GlesMgcRawSpatialStacker(
 
             val packedWidth = ceilDiv(gridWidth, 8)
             val packed = texture(packedWidth, gridHeight, GLES30.GL_RGBA32UI)
-            program = spatialNoisePackProgram
-            GLES30.glUseProgram(program)
-            bindTexture(program, "uStrength", 0, strength)
-            uniform1i(program, "uWidth", gridWidth)
-            draw(program, packedWidth, gridHeight, intArrayOf(packed))
+            renderPackedNoiseStrength(strength, gridWidth, packed, packedWidth, gridHeight)
             release(strength)
 
             val packedBytes = packedWidth * gridHeight * 4 * Int.SIZE_BYTES
             val byteCount = packedBytes + 16 * Float.SIZE_BYTES
-            val buffer = allocateSpatialNoiseReadback(byteCount)
+            val buffer = allocateNoiseReadback(byteCount, "MGC Spatial result")
             try {
                 GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
-                GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
-                GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
-                GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
-                GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
-                bindRenderTargets(intArrayOf(packed), "MGC Spatial Q8 result")
-                GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
-                GLES30.glReadPixels(
-                    0, 0, packedWidth, gridHeight, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, 0,
-                )
+                readPackedNoiseStrength(packed, packedWidth, gridHeight, "MGC Spatial Q8 result")
                 bindRenderTargets(summary, "MGC Spatial noise statistics")
                 for (index in summary.indices) {
                     GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0 + index)
@@ -6428,7 +6518,7 @@ internal class GlesMgcRawSpatialStacker(
                     "signal=${tileWidth}x$tileHeight strength=${gridWidth}x$gridHeight " +
                     "resultBytes=$byteCount submitMs=${elapsedMs(startNs)}",
             )
-            return SpatialNoiseReadback(buffer, byteCount, gridWidth, gridHeight, packedWidth)
+            return NoiseStrengthReadback(buffer, byteCount, gridWidth, gridHeight, packedWidth)
         } finally {
             detachRenderTargets()
             scratch.forEach { releaseOwnedTexture(it, "MGC Spatial noise scratch") }
@@ -6521,28 +6611,79 @@ internal class GlesMgcRawSpatialStacker(
         )
     }
 
-    private fun allocateSpatialNoiseReadback(byteCount: Int): Int {
+    private fun renderPackedNoiseStrength(
+        strength: Int,
+        strengthWidth: Int,
+        packed: Int,
+        packedWidth: Int,
+        height: Int,
+    ) {
+        val program = noiseStrengthPackProgram
+        GLES30.glUseProgram(program)
+        bindTexture(program, "uStrength", 0, strength)
+        uniform1i(program, "uWidth", strengthWidth)
+        draw(program, packedWidth, height, intArrayOf(packed))
+    }
+
+    private fun readPackedNoiseStrength(packed: Int, packedWidth: Int, height: Int, label: String) {
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
+        GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
+        bindRenderTargets(intArrayOf(packed), label)
+        GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
+        GLES30.glReadPixels(
+            0, 0, packedWidth, height, GLES30.GL_RGBA_INTEGER, GLES30.GL_UNSIGNED_INT, 0,
+        )
+        checkGlError("queue $label")
+    }
+
+    private fun allocateNoiseReadback(byteCount: Int, label: String): Int {
         val ids = IntArray(1)
         GLES30.glGenBuffers(1, ids, 0)
         val buffer = ids[0]
-        check(buffer != 0) { "Could not allocate MGC Spatial result buffer" }
+        check(buffer != 0) { "Could not allocate $label buffer" }
         buffers += buffer
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, buffer)
         try {
             GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, byteCount, null, GLES30.GL_STREAM_READ)
-            checkGlError("allocate MGC Spatial result")
+            checkGlError("allocate $label")
         } finally {
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
         }
         return buffer
     }
 
-    private fun resolveSpatialNoise(readback: SpatialNoiseReadback): MgcSpatialNoiseStatistics {
+    private fun resolveSpatialNoise(readback: NoiseStrengthReadback): MgcSpatialNoiseStatistics =
+        consumeNoiseReadback(readback, "MGC Spatial result") { result, strength ->
+            val summaryStart = readback.packedWidth * 4 * Int.SIZE_BYTES * readback.height
+            val summary = Array(4) { index ->
+                FloatArray(3) { channel ->
+                    result.getFloat(summaryStart + (index * 4 + channel) * Float.SIZE_BYTES)
+                }
+            }
+            check(summary.all { tuple -> tuple.all { it.isFinite() && it >= 0f } } &&
+                (0..2).all { channel -> summary[0][channel] > 0f || summary[1][channel] > 0f }
+            ) { "Invalid MGC Spatial noise statistics: ${summary.contentDeepToString()}" }
+            MgcSpatialNoiseStatistics(
+                strength,
+                outputReadNoise = summary[0],
+                outputShotNoise = summary[1],
+                outputWeightsSumTotalDiag0 = summary[2],
+                outputWeightsSumTotalDiag1 = summary[3],
+            )
+        }
+
+    private inline fun <T> consumeNoiseReadback(
+        readback: NoiseStrengthReadback,
+        label: String,
+        consume: (ByteBuffer, MgcSpatialStrengthMap) -> T,
+    ): T {
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, readback.buffer)
         try {
             val result = GLES30.glMapBufferRange(
                 GLES30.GL_PIXEL_PACK_BUFFER, 0, readback.byteCount, GLES30.GL_MAP_READ_BIT,
-            ) as? ByteBuffer ?: error("Could not map MGC Spatial result")
+            ) as? ByteBuffer ?: error("Could not map $label")
             try {
                 result.order(ByteOrder.nativeOrder())
                 val strengths = ShortArray(readback.width * readback.height)
@@ -6552,25 +6693,10 @@ internal class GlesMgcRawSpatialStacker(
                     shortBuffer.position(row * rowStride)
                     shortBuffer.get(strengths, row * readback.width, readback.width)
                 }
-                val summaryStart = rowStride * readback.height * Short.SIZE_BYTES
-                val summary = Array(4) { index ->
-                    FloatArray(3) { channel ->
-                        result.getFloat(summaryStart + (index * 4 + channel) * Float.SIZE_BYTES)
-                    }
-                }
-                check(summary.all { tuple -> tuple.all { it.isFinite() && it >= 0f } } &&
-                    (0..2).all { channel -> summary[0][channel] > 0f || summary[1][channel] > 0f }
-                ) { "Invalid MGC Spatial noise statistics: ${summary.contentDeepToString()}" }
-                return MgcSpatialNoiseStatistics(
-                    MgcSpatialStrengthMap(readback.width, readback.height, strengths),
-                    outputReadNoise = summary[0],
-                    outputShotNoise = summary[1],
-                    outputWeightsSumTotalDiag0 = summary[2],
-                    outputWeightsSumTotalDiag1 = summary[3],
-                )
+                return consume(result, MgcSpatialStrengthMap(readback.width, readback.height, strengths))
             } finally {
                 check(GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)) {
-                    "Invalidated MGC Spatial result buffer"
+                    "Invalidated $label buffer"
                 }
             }
         } finally {
@@ -6961,7 +7087,7 @@ internal class GlesMgcRawSpatialStacker(
         cameraWhite: FloatArray,
         referenceWhite: Float,
         ultrashortWeight: Int,
-    ): SpatialNoiseReadback? {
+    ): NoiseStrengthReadback? {
         require(referenceBlack.size == 4)
         // Offset of the red site; the AOT merges in a virtual RGGB frame anchored there.
         val (redX, redY) = when (cfaPattern) {

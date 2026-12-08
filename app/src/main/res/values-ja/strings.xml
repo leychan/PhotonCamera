@@ -79,6 +79,7 @@
     <!-- Frame Watermark -->
     <string name="frame">フレーム</string>
     <string name="none">なし</string>
+    <string name="lut_clear_filter">フィルターを解除</string>
     <string name="show_app_branding">アプリのブランディングを表示</string>
     <string name="import_photo">インポート</string>
     <string name="import_from_photo_library">フォトライブラリ</string>
@@ -117,6 +118,9 @@
     <string name="grid_style_golden_spiral">黄金螺旋</string>
     <string name="settings_use_live_photo">ライブフォト</string>
     <string name="settings_use_live_photo_description">写真と一緒に短い動画を撮影し、動きのあるライブフォト効果を作成します。</string>
+    <string name="settings_live_photo_format">ライブフォト形式</string>
+    <string name="settings_live_photo_format_auto">自動（端末の形式）</string>
+    <string name="settings_live_photo_format_google">Google モーションフォト</string>
     <string name="settings_develop_animation_description">撮影後に写真アニメーションを表示します。</string>
     <string name="settings_develop_animation_style">アニメーションスタイル</string>
     <string name="settings_develop_animation_style_description">選択したフレームでフィルム現像または写真プリントの効果を選択します。</string>
@@ -829,9 +833,11 @@
     <string name="settings_raw_photon_hdr">ダイナミックレンジ最適化</string>
     <string name="settings_raw_photon_hdr_edit_description">読み込んだDNGにHDRNetのダイナミックレンジ最適化を適用</string>
     <string name="settings_raw_adaptive_exposure_mode">ダイナミックレンジ最適化</string>
+    <string name="settings_raw_tuning_modified">変更済み</string>
+    <string name="settings_raw_tuning_reapply">再適用</string>
     <string name="settings_raw_adaptive_exposure_mode_description">プロモードのライブプレビューと RAW 現像で、露出と局所的な階調を調整します。</string>
     <string name="settings_raw_adaptive_exposure_mode_qualcomm_adrc">Qualcomm ADRC</string>
-    <string name="settings_raw_adaptive_exposure_mode_photon_hdr">HDRNet</string>
+    <string name="settings_raw_adaptive_exposure_mode_hdrnet">HDRNet</string>
     <string name="settings_raw_agx_white_relative_exposure">AgX 白側相対露光</string>
     <string name="settings_raw_agx_black_relative_exposure">AgX 黒側相対露光</string>
     <string name="settings_raw_filmic_white_relative_exposure">Filmic 白側相対露光</string>
@@ -957,6 +963,17 @@
     <string name="depth_model_apple_download_description">モデルをダウンロードして検証した後、アプリの専用領域に保存します。</string>
     <string name="depth_model_apple_research_notice">非商用の科学研究および学術開発にのみ使用できます。</string>
     <string name="depth_model_apple_license_action">Apple のモデルライセンスを表示</string>
+    <string name="depth_model_import_action">モデルをインポート…</string>
+    <string name="depth_model_import_title">深度モデルをインポート</string>
+    <string name="depth_model_import_requirements">ImageNet の正規化を適用する固定サイズの RGB 入力（NCHW または NHWC）を 1 つと、1 チャンネルの深度出力を持つ .tflite モデルを使用してください。float32 および量子化された uint8、int8 テンソルに対応しています。</string>
+    <string name="depth_model_output_depth">深度（値が大きいほど遠い）</string>
+    <string name="depth_model_output_inverse_depth">逆深度（値が大きいほど近い）</string>
+    <string name="depth_model_importing">モデルをインポートして検証中…</string>
+    <string name="depth_model_import_failed">モデルをインポートできませんでした。ファイルを開けることと、モデルの要件を満たしていることを確認してください。</string>
+    <string name="depth_model_unavailable">この深度モデルは利用できません。モデルをインポートするか、別の深度モデルを選択してください。</string>
+    <string name="depth_model_delete_title">「%1$s」を削除しますか？</string>
+    <string name="depth_model_delete_message">保存済みのボケ処理結果は残ります。ボケを再計算するには、このモデルを再インポートするか、別のモデルを選択してください。</string>
+    <string name="depth_model_delete_failed">深度モデルを削除できませんでした。</string>
     <string name="depth_model_download_action">ダウンロード</string>
     <string name="depth_model_downloading">モデルをダウンロード中…</string>
     <string name="depth_model_downloading_progress">モデルをダウンロード中… %1$d%%</string>
@@ -1369,4 +1386,17 @@
     <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
     <string name="video_hlg10_profile">HLG10 HDR</string>
     <string name="video_slow_motion_badge">スロー</string>
+    <string name="settings_photo_capture_template">撮影テンプレート</string>
+    <string name="settings_photo_capture_template_description">選択した Camera2 テンプレートで写真の撮影リクエストを作成します。非対応のテンプレートを選択した場合は「静止画撮影」が使われます。</string>
+    <string name="settings_photo_capture_intent">撮影用途</string>
+    <string name="settings_photo_capture_intent_description">写真の撮影リクエストの用途をカメラに指定します。非対応の用途を選択した場合はテンプレートに従います。</string>
+    <string name="settings_photo_capture_option_default">テンプレートに従う</string>
+    <string name="settings_photo_capture_option_preview">プレビュー</string>
+    <string name="settings_photo_capture_option_still_capture">静止画撮影</string>
+    <string name="settings_photo_capture_option_video_record">動画撮影</string>
+    <string name="settings_photo_capture_option_video_snapshot">動画撮影中の静止画</string>
+    <string name="settings_photo_capture_option_zero_shutter_lag">シャッターラグなし</string>
+    <string name="settings_photo_capture_option_manual">マニュアル</string>
+    <string name="settings_photo_capture_option_custom">カスタム</string>
+    <string name="settings_photo_capture_option_motion_tracking">モーショントラッキング</string>
 </resources>

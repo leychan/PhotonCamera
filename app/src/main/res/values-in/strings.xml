@@ -74,6 +74,7 @@
     <!-- Frame Watermark -->
     <string name="frame">Bingkai</string>
     <string name="none">Tidak ada</string>
+    <string name="lut_clear_filter">Hapus filter</string>
     <string name="show_app_branding">Tampilkan Branding Aplikasi</string>
     <string name="import_photo">Impor</string>
     <string name="import_from_photo_library">Galeri Foto</string>
@@ -111,6 +112,9 @@
     <string name="grid_style_golden_spiral">Spiral Emas</string>
     <string name="settings_use_live_photo">Foto Live</string>
     <string name="settings_use_live_photo_description">Tangkap klip video pendek bersama foto Anda untuk efek foto live yang dinamis.</string>
+    <string name="settings_live_photo_format">Format Foto Live</string>
+    <string name="settings_live_photo_format_auto">Otomatis (format perangkat)</string>
+    <string name="settings_live_photo_format_google">Google Motion Photo</string>
     <string name="settings_develop_animation_description">Tampilkan animasi foto setelah mengambil gambar.</string>
     <string name="settings_develop_animation_style">Gaya animasi</string>
     <string name="settings_develop_animation_style_description">Pilih efek pengembangan film atau cetak foto dengan bingkai yang dipilih.</string>
@@ -294,6 +298,8 @@
     <string name="refresh_failed">Gagal menyegarkan pratinjau</string>
     <string name="settings_dro_mode">Pengoptimal Rentang Dinamis RAW (DRO)</string>
     <string name="settings_raw_adaptive_exposure_mode">Pengoptimalan rentang dinamis</string>
+    <string name="settings_raw_tuning_modified">Diubah</string>
+    <string name="settings_raw_tuning_reapply">Terapkan ulang</string>
     <string name="settings_dro_off">Mati</string>
     <string name="settings_dro_dr100">DR100</string>
     <string name="settings_dro_dr200">DR200</string>
@@ -531,4 +537,28 @@
     <string name="settings_video_audio_bitrate_value">%1$d kbps</string>
     <string name="video_hlg10_profile">HLG10 HDR</string>
     <string name="video_slow_motion_badge">GERAK LAMBAT</string>
+    <string name="depth_model_import_action">Impor model…</string>
+    <string name="depth_model_import_title">Impor model kedalaman</string>
+    <string name="depth_model_import_requirements">Gunakan model .tflite dengan satu input RGB berukuran tetap yang dinormalisasi dengan ImageNet (NCHW atau NHWC) dan output kedalaman satu kanal. Jenis tensor yang didukung adalah float32 serta uint8 atau int8 terkuantisasi.</string>
+    <string name="depth_model_output_depth">Kedalaman (nilai lebih besar berarti lebih jauh)</string>
+    <string name="depth_model_output_inverse_depth">Kedalaman invers (nilai lebih besar berarti lebih dekat)</string>
+    <string name="depth_model_importing">Mengimpor dan memverifikasi model…</string>
+    <string name="depth_model_import_failed">Model tidak dapat diimpor. Pastikan file dapat dibuka dan memenuhi persyaratan model.</string>
+    <string name="depth_model_unavailable">Model kedalaman ini tidak tersedia. Impor model tersebut atau pilih model kedalaman lain.</string>
+    <string name="depth_model_delete_title">Hapus “%1$s”?</string>
+    <string name="depth_model_delete_message">Hasil efek buram yang telah disimpan akan tetap tersimpan. Untuk menghitung ulang efek buram, impor kembali model ini atau pilih model lain.</string>
+    <string name="depth_model_delete_failed">Model kedalaman tidak dapat dihapus.</string>
+    <string name="settings_photo_capture_template">Templat pengambilan</string>
+    <string name="settings_photo_capture_template_description">Memulai permintaan foto dengan templat Camera2 yang dipilih. Jika templat tidak didukung, Pengambilan foto akan digunakan.</string>
+    <string name="settings_photo_capture_intent">Tujuan pengambilan</string>
+    <string name="settings_photo_capture_intent_description">Memberi tahu kamera tujuan permintaan foto. Jika tujuan tidak didukung, tujuan dari templat akan digunakan.</string>
+    <string name="settings_photo_capture_option_default">Ikuti templat</string>
+    <string name="settings_photo_capture_option_preview">Pratinjau</string>
+    <string name="settings_photo_capture_option_still_capture">Pengambilan foto</string>
+    <string name="settings_photo_capture_option_video_record">Perekaman video</string>
+    <string name="settings_photo_capture_option_video_snapshot">Foto saat merekam video</string>
+    <string name="settings_photo_capture_option_zero_shutter_lag">Tanpa jeda rana</string>
+    <string name="settings_photo_capture_option_manual">Manual</string>
+    <string name="settings_photo_capture_option_custom">Kustom</string>
+    <string name="settings_photo_capture_option_motion_tracking">Pelacakan gerakan</string>
 </resources>

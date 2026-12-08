@@ -214,6 +214,7 @@ internal object MgcGlesProgramCache {
             GlesMgcRawSpatialShaders.dilateRejection to "mgc_sabre_dilate_rejection",
             GlesMgcRawSabreShaders.merge to "mgc_sabre_merge",
             GlesMgcRawSabreShaders.copyMask to "mgc_sabre_copy_mask",
+            GlesMgcRawSabreShaders.noiseStrength to "mgc_sabre_noise_strength",
             GlesMgcRawSabreShaders.copyAlpha to "mgc_sabre_copy_alpha",
             GlesMgcRawSabreShaders.dehomogenize to "mgc_sabre_dehomogenize",
             GlesMgcSabreResolveShaders.convertToInt to "mgc_sabre_resolve_convert_to_int",

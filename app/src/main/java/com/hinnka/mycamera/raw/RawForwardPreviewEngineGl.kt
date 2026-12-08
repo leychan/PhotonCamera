@@ -2,6 +2,8 @@ package com.hinnka.mycamera.raw
 
 import android.content.Context
 import android.opengl.GLES30
+import com.hinnka.mycamera.lut.VideoRenderTiming
+import com.hinnka.mycamera.lut.cpu
 import com.hinnka.mycamera.utils.PLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +17,7 @@ import kotlinx.coroutines.withContext
 /** Develops demosaicked RAW on the preview GL context. Only the static assets load off-thread. */
 internal class RawForwardPreviewEngineGl(
     context: Context,
+    private val timing: VideoRenderTiming? = null,
     private val onResultAvailable: () -> Unit,
 ) {
     class PreparedFrame internal constructor(
@@ -53,7 +56,7 @@ internal class RawForwardPreviewEngineGl(
     @Volatile private var selection: Selection? = null
     private var loadJob: Job? = null
     private var closed = false
-    private var gl = Gl()
+    private var gl = Gl(timing)
     private var colorAssets: RawEnginePreviewAssets? = null
     private var colorMetadata: RawMetadata? = null
     private var frameColor: FrameColor? = null
@@ -110,14 +113,16 @@ internal class RawForwardPreviewEngineGl(
                 cached.frame.toneInput.width == width && cached.frame.toneInput.height == height
             ) return cached.frame
         }
-        val color = try {
-            frameColor(assets, metadata)
-        } catch (failure: RuntimeException) {
-            reportFailure(failure)
-            return null
-        }
-        return prepare(cameraTextureId, width, height, color)?.also {
-            preparedCache = PreparedCache(assets, metadata, cameraTextureId, it)
+        return timing.cpu("raw.develop.prepare") {
+            val color = try {
+                timing.cpu("raw.develop.profileMetadata") { frameColor(assets, metadata) }
+            } catch (failure: RuntimeException) {
+                reportFailure(failure)
+                return@cpu null
+            }
+            prepare(cameraTextureId, width, height, color)?.also {
+                preparedCache = PreparedCache(assets, metadata, cameraTextureId, it)
+            }
         }
     }
 
@@ -133,33 +138,36 @@ internal class RawForwardPreviewEngineGl(
             val resources = color.resources
             val dcp = resources.dcpRenderPlan
             val hncs = color.hncsCameraDomain
-            gl.profile.ensure(width, height)
-            gl.tone.ensure(width, height)
-            gl.enterEngine(resources.colorEngine)
+            timing.cpu("raw.develop.targets") {
+                gl.profile.ensure(width, height)
+                gl.tone.ensure(width, height)
+                gl.enterEngine(resources.colorEngine)
+            }
             bindDrawState()
-            val profile = gl.linear.render(
-                RawLinearRcdPass.Input(
-                    textureId = cameraTextureId,
-                    targetFramebufferId = gl.profile.framebuffer,
-                    targetTextureId = gl.profile.texture,
-                    width = width,
-                    height = height,
-                    colorCorrectionMatrix = hncs?.cameraToWorkingMatrix ?: color.cameraToProfile,
-                    cameraWhite = color.cameraWhite,
-                    exposureGain = 1f,
-                    hncsCameraDomainGain = hncs?.normalizedGain,
-                    hncsInputEv = hncs?.inputEv ?: 1f,
-                    hncsHighlightTruncation = hncs?.hrTrunc ?: 1f,
-                    hncsHighlightMaximum = hncs?.hrMax ?: 1f,
-                    clampProfileRgb = resources.colorEngine == RawRenderingEngine.AdobeCurve,
-                    hueSatMapSupportsOverrange = dcp?.supportsOverrange == true,
-                    preserveRawExposureCoverage = true,
-                    bindHueSatMap = { program ->
-                        bindLinearHueSatMap(program, dcp?.hueSatMap?.takeUnless { resources.applyDcpHueSatMap })
-                    },
-                    label = "RawPreviewCameraToProfile",
-                ),
-            ) ?: return null
+            val profileInput = RawLinearRcdPass.Input(
+                textureId = cameraTextureId,
+                targetFramebufferId = gl.profile.framebuffer,
+                targetTextureId = gl.profile.texture,
+                width = width,
+                height = height,
+                colorCorrectionMatrix = hncs?.cameraToWorkingMatrix ?: color.cameraToProfile,
+                cameraWhite = color.cameraWhite,
+                exposureGain = 1f,
+                hncsCameraDomainGain = hncs?.normalizedGain,
+                hncsInputEv = hncs?.inputEv ?: 1f,
+                hncsHighlightTruncation = hncs?.hrTrunc ?: 1f,
+                hncsHighlightMaximum = hncs?.hrMax ?: 1f,
+                clampProfileRgb = resources.colorEngine == RawRenderingEngine.AdobeCurve,
+                hueSatMapSupportsOverrange = dcp?.supportsOverrange == true,
+                preserveRawExposureCoverage = true,
+                bindHueSatMap = { program ->
+                    bindLinearHueSatMap(program, dcp?.hueSatMap?.takeUnless { resources.applyDcpHueSatMap })
+                },
+                label = "RawPreviewCameraToProfile",
+            )
+            val profile = gl.pass("raw.develop.cameraToProfile") {
+                gl.linear.render(profileInput)
+            } ?: return null
             PreparedFrame(
                 textureId = profile.textureId,
                 profileToLinearSrgb = PROFILE_TO_LINEAR_SRGB,
@@ -199,8 +207,8 @@ internal class RawForwardPreviewEngineGl(
     }
 
     /** [workingTextureId] is the prepared ProPhoto frame after optional dynamic-range mapping. */
-    fun render(prepared: PreparedFrame, workingTextureId: Int = prepared.textureId): Int {
-        return try {
+    fun render(prepared: PreparedFrame, workingTextureId: Int = prepared.textureId): Int = timing.cpu("raw.develop.render") {
+        try {
             bindDrawState()
             val adaptiveProfileExposure = prepared.adaptiveProfileExposure.takeIf {
                 workingTextureId != prepared.textureId
@@ -210,26 +218,27 @@ internal class RawForwardPreviewEngineGl(
                 profileExposure = adaptiveProfileExposure ?: prepared.toneInput.profileExposure,
             )
             if (input.colorEngine == RawRenderingEngine.DarktableFilmic) {
-                val reconstructed = gl.reconstructFilmicHighlights(input) ?: return 0
+                val reconstructed = gl.pass("raw.develop.filmicHighlights") {
+                    gl.reconstructFilmicHighlights(input)
+                } ?: return@cpu 0
                 input = input.copy(
                     textureId = reconstructed.textureId,
                     profileExposure = RawProfileExposureGl.Uniforms.NEUTRAL,
                     profileToEngineTransform = IDENTITY,
                 )
             }
-            val output = gl.engine.render(input) ?: return 0
+            val output = gl.pass("raw.develop.tone") { gl.engine.render(input) } ?: return@cpu 0
             val linearOutput = if (input.colorEngine.isHncs) {
                 gl.postTone.ensure(output.width, output.height)
-                gl.hncs.render(
-                    HncsOutputLinearPass.Input(
-                        textureId = output.textureId,
-                        targetFramebufferId = gl.postTone.framebuffer,
-                        targetTextureId = gl.postTone.texture,
-                        outputTransform = input.outputTransform,
-                        width = output.width,
-                        height = output.height,
-                    ),
-                )?.textureId ?: return 0
+                val outputInput = HncsOutputLinearPass.Input(
+                    textureId = output.textureId,
+                    targetFramebufferId = gl.postTone.framebuffer,
+                    targetTextureId = gl.postTone.texture,
+                    outputTransform = input.outputTransform,
+                    width = output.width,
+                    height = output.height,
+                )
+                gl.pass("raw.develop.hncsOutput") { gl.hncs.render(outputInput) }?.textureId ?: return@cpu 0
             } else {
                 output.textureId
             }
@@ -238,19 +247,20 @@ internal class RawForwardPreviewEngineGl(
                 // HNCS already consumed the engine texture while converting to linear sRGB.
                 val target = if (input.colorEngine.isHncs) gl.tone else gl.postTone
                 target.ensure(output.width, output.height)
-                gl.adjustment.render(
-                    RawAdjustmentPass.Input(
-                        textureId = linearOutput,
-                        targetFramebufferId = target.framebuffer,
-                        targetTextureId = target.texture,
-                        width = output.width,
-                        height = output.height,
-                        highlights = adjustments.highlights,
-                        shadows = adjustments.shadows,
-                        blacks = adjustments.blacks,
-                        whites = adjustments.whites,
-                    ),
-                )?.textureId ?: return 0
+                val adjustmentInput = RawAdjustmentPass.Input(
+                    textureId = linearOutput,
+                    targetFramebufferId = target.framebuffer,
+                    targetTextureId = target.texture,
+                    width = output.width,
+                    height = output.height,
+                    highlights = adjustments.highlights,
+                    shadows = adjustments.shadows,
+                    blacks = adjustments.blacks,
+                    whites = adjustments.whites,
+                )
+                gl.pass("raw.develop.adjustments") {
+                    gl.adjustment.render(adjustmentInput)
+                }?.textureId ?: return@cpu 0
             } else {
                 if (!input.colorEngine.isHncs) gl.postTone.release()
                 linearOutput
@@ -353,7 +363,7 @@ internal class RawForwardPreviewEngineGl(
         ) else null
         val resources = assets.colorResources(
             profile, profileExposure, engineWhite, metadata.iso,
-            applyDcpHueSatMap = tone.usePhotonHdr,
+            applyDcpHueSatMap = tone.usePhotonHdr || tone.useGoogleLtm,
         )
         return FrameColor(
             cameraToProfile, cameraWhite, profileToEngine, hncsDomain,
@@ -399,7 +409,7 @@ internal class RawForwardPreviewEngineGl(
     }
 
     fun resetAfterContextLoss() {
-        gl = Gl()
+        gl = Gl(timing)
         preparedCache = null
     }
 
@@ -420,8 +430,8 @@ internal class RawForwardPreviewEngineGl(
         worker.cancel()
     }
 
-    private class Gl {
-        private val quad = RawFullscreenQuad()
+    private class Gl(private val timing: VideoRenderTiming?) {
+        private val quad = RawFullscreenQuad(timing)
         val dcp = DcpTextureResources()
         private val curves = RawCurveTextureResources()
         val linear = RawLinearRcdPass(quad)
@@ -450,6 +460,17 @@ internal class RawForwardPreviewEngineGl(
         val postTone get() = active.postTone
         private var neutralGain = 0
         private var activeEngine: RawRenderingEngine? = null
+
+        inline fun <T> pass(stage: String, block: () -> T): T {
+            if (timing == null) return block()
+            val previousStage = quad.timingStage
+            quad.timingStage = stage
+            try {
+                return timing.cpu(stage, block)
+            } finally {
+                quad.timingStage = previousStage
+            }
+        }
 
         fun enterEngine(next: RawRenderingEngine) {
             val previous = activeEngine

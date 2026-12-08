@@ -283,10 +283,7 @@ object GalleryMediaStore {
             rawChromaDenoiseValue = metadata.rawChromaDenoiseValue,
             rawExposureCompensation = metadata.rawExposureCompensation,
             rawAutoExposure = false,
-            rawAutoExposureMode = RawAdaptiveExposureMode.resolve(
-                usePhotonHdr = metadata.rawToneMappingParameters.usePhotonHdr,
-                useQualcommAdrc = metadata.rawToneMappingParameters.useQualcommAdrc,
-            ).persistedValue,
+            rawAutoExposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode.persistedValue,
             rawHighlightsAdjustment = metadata.rawHighlightsAdjustment,
             rawShadowsAdjustment = metadata.rawShadowsAdjustment,
             rawBlackPointCorrection = metadata.rawBlackPointCorrection,
@@ -539,8 +536,9 @@ object GalleryMediaStore {
     }
 
     private fun GalleryMediaEntity.toMetadata(): MediaMetadata {
-        val isQualcommAdrcMode = rawAutoExposureMode
-            ?.equals(RawAdaptiveExposureMode.QUALCOMM_ADRC.persistedValue, true) == true
+        val rawExposureMode = RawAdaptiveExposureMode.parsePersistedValue(rawAutoExposureMode)
+        val isGoogleLtmMode = rawExposureMode == RawAdaptiveExposureMode.GOOGLE_LTM
+        val isQualcommAdrcMode = rawExposureMode == RawAdaptiveExposureMode.QUALCOMM_ADRC
         val resolvedRawAutoExposure = false
         return MediaMetadata(
             version = version.takeIf { it > 0 } ?: MediaMetadata().version,
@@ -593,8 +591,10 @@ object GalleryMediaStore {
                 hncsColorMatchingEnabled = rawHncsColorMatchingEnabled,
                 canonUseR5ColorMatrix = rawCanonUseR5ColorMatrix,
                 leicaUseM9ColorMatrix = rawLeicaUseM9ColorMatrix,
+                useGoogleLtm = isGoogleLtmMode,
                 useQualcommAdrc = isQualcommAdrcMode,
-                usePhotonHdr = !isQualcommAdrcMode && (rawPhotonHdr || legacyPhotonToneMap)
+                usePhotonHdr = !isGoogleLtmMode && !isQualcommAdrcMode &&
+                    (rawExposureMode == RawAdaptiveExposureMode.HDR_NET || rawPhotonHdr || legacyPhotonToneMap)
             ).normalized(),
             frameId = frameId,
             width = width,

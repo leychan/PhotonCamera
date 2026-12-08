@@ -4,7 +4,6 @@ import com.hinnka.mycamera.lut.SharedEisRgbFrameChannel
 import com.hinnka.mycamera.camera.PreviewYuvFrameChannel
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.PointF
 import android.graphics.SurfaceTexture
 import android.opengl.GLSurfaceView
 import android.util.AttributeSet
@@ -15,11 +14,14 @@ import com.hinnka.mycamera.camera.PreviewRawFrameChannel
 import com.hinnka.mycamera.lut.LutConfig
 import com.hinnka.mycamera.lut.LutRenderer
 import com.hinnka.mycamera.lut.RawThumbnailSnapshot
+import com.hinnka.mycamera.raw.RawEnginePreviewPlan
 import com.hinnka.mycamera.raw.RawEnginePreviewSettings
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
+import com.hinnka.mycamera.processor.PhotonExposureMeteringTuning
 import com.hinnka.mycamera.preview.EyeFocusPreviewFrame
 import com.hinnka.mycamera.preview.EyeFocusProcessingTiming
 import com.hinnka.mycamera.lut.PreviewCaptureSource
+import com.hinnka.mycamera.lut.PreviewRenderRequest
 import com.hinnka.mycamera.model.ColorRecipeParams
 import com.hinnka.mycamera.screencapture.PhantomPipCrop
 import com.hinnka.mycamera.stabilization.DEFAULT_VIDEO_STABILIZATION_LOOKAHEAD
@@ -57,16 +59,27 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     var onHistogramUpdated: ((IntArray) -> Unit)? = null
     var onMeteringUpdated: ((Double, Double) -> Unit)? = null
     var onHighlightPointUpdated: ((Float, Float) -> Unit)? = null
+    private var eyeFocusListenerGeneration = 0L
     var onEyeFocusInputAvailable: ((EyeFocusPreviewFrame) -> Unit)? = null
         set(value) {
+            val wasEnabled = field != null
             field = value
-            renderer.onEyeFocusInputAvailable = if (value == null) {
+            if (value == null) {
+                if (wasEnabled) eyeFocusListenerGeneration++
+                renderer.onEyeFocusInputAvailable = null
                 renderer.isEyeFocusBusy = false
-                null
-            } else {
-                { frame ->
-                    post {
-                        field?.invoke(frame) ?: frame.bitmap.recycle()
+            } else if (!wasEnabled) {
+                // AndroidView updates the callback on recomposition. Keep its GL identity
+                // stable while enabled so an outstanding readback still belongs to this listener.
+                val generation = ++eyeFocusListenerGeneration
+                renderer.onEyeFocusInputAvailable = { frame ->
+                    val posted = post {
+                        val callback = field.takeIf { generation == eyeFocusListenerGeneration }
+                        callback?.invoke(frame) ?: frame.bitmap.recycle()
+                    }
+                    if (!posted) {
+                        frame.bitmap.recycle()
+                        renderer.isEyeFocusBusy = false
                     }
                 }
             }
@@ -124,6 +137,24 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         preserveEGLContextOnPause = true
 
         PLog.d(TAG, "CameraGLSurfaceView initialized")
+    }
+
+    private fun requestPreviewDraw(reason: PreviewRenderRequest) {
+        renderer.recordPreviewRenderRequest(reason)
+        requestRender()
+    }
+
+    private fun requestSettingDraw(changed: Boolean) {
+        if (changed) {
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
+        } else {
+            renderer.recordPreviewRenderRequest(PreviewRenderRequest.UNCHANGED_SETTINGS)
+        }
+    }
+
+    private inline fun updatePreviewSetting(changed: Boolean, update: () -> Unit) {
+        if (changed) update()
+        requestSettingDraw(changed)
     }
 
     /**
@@ -187,7 +218,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         currentFrameOpticalInversionResolver = resolver
         queueEvent {
             renderer.frameOpticalInversionResolver = resolver
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
@@ -228,7 +259,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         currentSharedEisRgbFrames = channel
         queueEvent {
             renderer.setSharedEisRgbFrames(channel)
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
@@ -240,7 +271,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         queueEvent {
             renderer.drainPreviewYuvImports()
             renderer.setPreviewYuvChannel(channel)
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
@@ -249,7 +280,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         currentStabilizationCoordinator = coordinator
         queueEvent {
             renderer.setStabilizationCoordinator(coordinator)
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
@@ -273,16 +304,12 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         currentPreviewStabilizationLookahead = normalizedLookahead
         queueEvent {
             renderer.setPreviewStabilization(useCase, normalizedStrength, normalizedLookahead)
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
-    fun setMeteringPoint(point: PointF?) {
-        renderer.meteringPoint = point
-    }
-
-    fun setMeteringMode(mode: MeteringMode) {
-        renderer.meteringMode = mode
+    fun setPreviewMetering(point: Pair<Float, Float>?, mode: MeteringMode, followsEye: Boolean) {
+        renderer.setPreviewMetering(point, mode, followsEye)
     }
 
     fun setMeteringEnabled(enabled: Boolean) {
@@ -298,22 +325,41 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         lastCreativeLut = lutConfig
         lastCreativeRecipe = recipe
         queueEvent {
-            renderer.setLut(lutConfig)
-            renderer.lutEnabled = lutConfig != null
-            renderer.setRecipeParams(recipe)
-            renderer.colorRecipeEnabled = !recipe.isDefault()
-            requestRender()
+            requestSettingDraw(renderer.setCreativeLook(lutConfig, recipe))
+        }
+    }
+
+    internal fun setCameraPreviewLooks(
+        baselineLut: LutConfig?,
+        baselineRecipe: ColorRecipeParams,
+        creativeLut: LutConfig?,
+        creativeRecipe: ColorRecipeParams,
+    ) {
+        queueEvent {
+            val baselineChanged = renderer.setBaselineLook(baselineLut, baselineRecipe)
+            val creativeChanged = renderer.setCreativeLook(creativeLut, creativeRecipe)
+            requestSettingDraw(baselineChanged || creativeChanged)
         }
     }
 
     private var currentEnginePreviewSettings: RawEnginePreviewSettings? = null
+    private var currentYuvEnginePreviewPlan: RawEnginePreviewPlan? = null
 
     fun setEnginePreview(settings: RawEnginePreviewSettings?) {
         if (currentEnginePreviewSettings == settings) return
         currentEnginePreviewSettings = settings
         queueEvent {
             renderer.setEnginePreview(settings)
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
+        }
+    }
+
+    internal fun setYuvEnginePreview(plan: RawEnginePreviewPlan?) {
+        if (currentYuvEnginePreviewPlan === plan) return
+        currentYuvEnginePreviewPlan = plan
+        queueEvent {
+            renderer.setYuvEnginePreview(plan)
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
@@ -323,48 +369,24 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         if (lastPreviewRawChannel == channel) return
         lastPreviewRawChannel = channel
         queueEvent {
-            renderer.setPreviewRawChannel(channel)
-            requestRender()
+            requestSettingDraw(renderer.setPreviewRawChannel(channel))
         }
     }
 
-    private var lastAdaptivePreviewMode: Pair<RawAdaptiveExposureMode, Float>? = null
-
-    fun setAdaptivePreviewMode(mode: RawAdaptiveExposureMode, maxHdrRatio: Float) {
-        val next = mode to maxHdrRatio
-        if (lastAdaptivePreviewMode == next) return
-        lastAdaptivePreviewMode = next
-        renderer.setAdaptivePreviewMode(mode, maxHdrRatio)
-        requestRender()
-    }
-
-    private var lastBaselineLut: LutConfig? = null
-
-    fun setBaselineLut(lutConfig: LutConfig?) {
-        if (lastBaselineLut === lutConfig) return
-        lastBaselineLut = lutConfig
-        queueEvent {
-            renderer.setBaselineLut(lutConfig)
-            requestRender()
-        }
-    }
-
-    fun setBaselineLutEnabled(enabled: Boolean) {
-        if (renderer.baselineLutEnabled == enabled) return
-        renderer.baselineLutEnabled = enabled
-        requestRender()
+    fun setAdaptivePreviewMode(
+        mode: RawAdaptiveExposureMode,
+        maxHdrRatio: Float,
+        meteringTuning: PhotonExposureMeteringTuning,
+    ) {
+        requestSettingDraw(renderer.setAdaptivePreviewMode(mode, maxHdrRatio, meteringTuning))
     }
 
     fun setAutoFocus(auto: Boolean) {
-        if (renderer.isAutoFocus == auto) return
-        renderer.isAutoFocus = auto
-        requestRender()
+        updatePreviewSetting(renderer.isAutoFocus != auto) { renderer.isAutoFocus = auto }
     }
 
     fun setFocusPeakingEnabled(enabled: Boolean) {
-        if (renderer.focusPeakingEnabled == enabled) return
-        renderer.focusPeakingEnabled = enabled
-        requestRender()
+        updatePreviewSetting(renderer.focusPeakingEnabled != enabled) { renderer.focusPeakingEnabled = enabled }
     }
 
     fun setFocusMagnifierTopInset(topInsetPx: Int?) {
@@ -372,14 +394,12 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         currentFocusMagnifierTopInset = topInsetPx
         queueEvent {
             renderer.setFocusMagnifierTopInset(topInsetPx)
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SETTINGS)
         }
     }
 
     fun setEyeFocusBusy(busy: Boolean) {
-        if (renderer.isEyeFocusBusy == busy) return
-        renderer.isEyeFocusBusy = busy
-        requestRender()
+        updatePreviewSetting(renderer.isEyeFocusBusy != busy) { renderer.isEyeFocusBusy = busy }
     }
 
     fun updateEyeFocusTiming(timing: EyeFocusProcessingTiming) {
@@ -396,26 +416,11 @@ class CameraGLSurfaceView @JvmOverloads constructor(
      */
     fun isLutEnabled(): Boolean = renderer.lutEnabled
 
-    fun setBaselineColorRecipeEnabled(enabled: Boolean) {
-        if (renderer.baselineColorRecipeEnabled == enabled) return
-        renderer.baselineColorRecipeEnabled = enabled
-        requestRender()
-    }
-
-    private var lastBaselineParams: ColorRecipeParams? = null
-
-    fun setBaselineParams(params: ColorRecipeParams) {
-        if (lastBaselineParams == params) return
-        lastBaselineParams = params
-        renderer.updateBaselineRecipeParams(params)
-        requestRender()
-    }
-
     /**
      * 请求渲染帧
      */
     fun requestRenderFrame() {
-        requestRender()
+        requestPreviewDraw(PreviewRenderRequest.EXPLICIT)
     }
 
     /**
@@ -431,8 +436,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         if (lastSourceCrop == crop) return
         lastSourceCrop = crop
         queueEvent {
-            renderer.setSourceCrop(crop)
-            requestRender()
+            requestSettingDraw(renderer.setSourceCrop(crop))
         }
     }
 
@@ -463,7 +467,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     fun captureRenderedPreviewFrame(callback: (Bitmap) -> Unit) {
         queueEvent {
             renderer.captureRenderedPreviewFrame { bitmap -> post { callback(bitmap) } }
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.CAPTURE)
         }
     }
 
@@ -494,7 +498,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
                 queueEvent {
                     if (continuation.isActive) {
                         renderer.onPreviewFrameRendered = callback
-                        requestRender()
+                        requestPreviewDraw(PreviewRenderRequest.CAPTURE)
                     }
                 }
             }
@@ -513,7 +517,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
             renderer.captureOriginalPreviewFrame { bitmap, raw ->
                 post { callback(bitmap, raw) }
             }
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.CAPTURE)
         }
     }
 
@@ -545,7 +549,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
                     renderer.capturePreviewFrame(source = PreviewCaptureSource.Original, onCaptured = originalCallback)
                 }
             }
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.CAPTURE)
         }
     }
 
@@ -568,7 +572,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
                 renderer.capturePreviewFrame(source = source, onCaptured = onCaptured)
             }
             if (requestRenderImmediately) {
-                requestRender()
+                requestPreviewDraw(PreviewRenderRequest.CAPTURE)
             }
         }
     }
@@ -592,9 +596,7 @@ class CameraGLSurfaceView @JvmOverloads constructor(
     }
 
     fun setVideoLogProfile(profile: VideoLogProfile) {
-        if (renderer.videoLogProfile == profile) return
-        renderer.videoLogProfile = profile
-        requestRender()
+        updatePreviewSetting(renderer.videoLogProfile != profile) { renderer.videoLogProfile = profile }
     }
 
     override fun onPause() {
@@ -610,14 +612,14 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         renderer.setRenderingPaused(false)
         super.onResume()
         // Resume redraws independently of whether the CPU engine plan changed.
-        requestRender()
+        requestPreviewDraw(PreviewRenderRequest.SURFACE)
         PLog.d(TAG, "onResume")
     }
 
     fun restoreRenderStateAfterResume() {
         queueEvent {
             renderer.restoreLutTexturesAfterResume()
-            requestRender()
+            requestPreviewDraw(PreviewRenderRequest.SURFACE)
         }
     }
 
@@ -649,9 +651,6 @@ class CameraGLSurfaceView @JvmOverloads constructor(
         lastCreativeLut = null
         lastCreativeRecipe = null
         lastPreviewRawChannel = null
-        lastAdaptivePreviewMode = null
-        lastBaselineLut = null
-        lastBaselineParams = null
         lastSourceCrop = null
     }
 }
